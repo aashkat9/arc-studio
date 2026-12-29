@@ -12,7 +12,9 @@ mod swap;
 
 use daw_dsp::{ProcessConfig, ramp_frames};
 use daw_math::{db_to_gain, pan_gains};
-use daw_model::{AuditionNote, DeviceId, GAIN_DB_RANGE, PAN_RANGE, ParamId, TrackId};
+use daw_model::{DeviceId, GAIN_DB_RANGE, PAN_RANGE, ParamId, TrackId};
+
+use crate::engine::HeldNotes;
 
 pub(crate) use self::delay::DelayLine;
 use self::midi::MidiPlayer;
@@ -171,16 +173,16 @@ impl Graph {
             .set_target(right, frames);
     }
 
-    /// Sounds `note` on the instruments of its track, in place of the note auditioned before.
-    /// Does not allocate.
-    pub(crate) fn set_audition(&mut self, note: Option<AuditionNote>) {
+    /// Sounds `notes` on the instruments of their track, in place of the notes sounded from
+    /// outside the clips before. Does not allocate.
+    pub(crate) fn set_audition(&mut self, notes: Option<HeldNotes>) {
         for midi in self.pool.slots.iter_mut().filter_map(|s| s.midi.as_mut()) {
             midi.set_audition(None);
         }
-        let Some(note) = note else {
+        let Some(notes) = notes else {
             return;
         };
-        let Some(&node) = self.schedule.track_nodes.get(&note.track) else {
+        let Some(&node) = self.schedule.track_nodes.get(&notes.track) else {
             return;
         };
         for entry in &self.schedule.nodes[node].chain {
@@ -190,9 +192,18 @@ impl Graph {
                 .get_mut(entry.slot)
                 .and_then(|slot| slot.midi.as_mut());
             if let Some(midi) = midi {
-                midi.set_audition(Some((note.pitch, note.velocity)));
+                midi.set_audition(Some((notes.keys, notes.velocity)));
             }
         }
+    }
+
+    /// Whether any device can make sound while the song is stopped. Does not allocate.
+    pub(crate) fn wants_to_run(&self) -> bool {
+        self.pool
+            .slots
+            .iter()
+            .filter_map(|slot| slot.processor.as_ref())
+            .any(|processor| processor.wants_to_run())
     }
 
     /// How long an instrument can sound on after its note is released, including delay

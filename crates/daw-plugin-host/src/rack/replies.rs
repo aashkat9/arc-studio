@@ -82,6 +82,7 @@ impl PluginRack {
             | Reply::Editor { key, .. }
             | Reply::Rescanned { key, .. }
             | Reply::EditorFailed { key, .. }
+            | Reply::Key { key, .. }
             | Reply::Retired { key }
             | Reply::RestartRequested { key } => key,
         };
@@ -152,6 +153,11 @@ impl PluginRack {
                 });
             }
             Reply::Captured { .. } => {}
+            Reply::Key { typed, pressed, .. } => self.changes.push(RackChange::Key {
+                device,
+                key: typed,
+                pressed,
+            }),
             Reply::Texts { texts, .. } => {
                 for (id, text) in texts {
                     match text {

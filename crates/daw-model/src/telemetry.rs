@@ -218,6 +218,15 @@ pub enum AudioEvent {
         /// How many takes were added to the project.
         takes: usize,
     },
+    /// A typing-keyboard key went down or up in a plugin's own window.
+    PluginKey {
+        /// The plugin's device.
+        device: DeviceId,
+        /// The key's letter on a US layout.
+        key: char,
+        /// Down rather than up.
+        pressed: bool,
+    },
     /// A third-party plugin is missing, disabled or not working. Sent once.
     PluginFailed {
         /// The plugin's name.

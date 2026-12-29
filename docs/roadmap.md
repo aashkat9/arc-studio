@@ -206,6 +206,7 @@ Small additions to the main window from the compact design. They have no phase y
 #### Phase 19: Live MIDI Hardware I/O (`midir`)
 
 * **Goal:** Support live MIDI controllers for playing/monitoring instruments and recording performances into MIDI clips.
+* **Done early:** ✅ Typing keyboard (the computer keys play the selected instrument, without recording), and plugin windows' on-screen keyboards are heard while stopped.
 * **Deliverables:**
   * Add `midir` device enumeration, selection, and hot-plug/error handling mirroring the `cpal` pattern in `daw-audio`, `daw-core/src/engine/devices.rs`, and `daw-gui/src/dialogs/`.
   * Bridge incoming MIDI messages from the `midir` callback into `AudioEngine::fill` over a lock-free `rtrb` ring buffer for live monitoring on armed tracks (feeding stock instruments and hosted plugin instruments).

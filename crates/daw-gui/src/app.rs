@@ -11,7 +11,10 @@ use daw_model::{
     EditorState, ExternalDeviceStatus, PlacementId, PluginCatalog, RuntimeAction, Telemetry, Tick,
     TickRange, TrackId, TrackKind, bar_beat_sixteenth, bar_start,
 };
-use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::keyboard::{
+    self, Key, Modifiers,
+    key::{Named, Physical},
+};
 use iced::widget::canvas::Cache;
 use iced::widget::{Space, column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task, event, mouse, time, window};
@@ -31,6 +34,7 @@ use crate::menus;
 use crate::meter_ballistics::StereoMeter;
 use crate::timeline_math::{EXIT_SECONDS, Snap, SnapSetting, Viewport};
 use crate::toolbar::Tool;
+use crate::typing_keyboard::{TypingKeyboard, typing_key};
 use crate::{
     control_bar, dock, inspector, menu_bar, prefs, save, theme, timeline, toolbar, tracks,
 };
@@ -40,6 +44,7 @@ const DEFAULT_LOOP_END_BAR: u64 = 5;
 const IDLE_TICK: Duration = Duration::from_millis(250);
 /// While a plugin's own window is open, so the card follows what the user does in it.
 const EDITOR_TICK: Duration = Duration::from_millis(33);
+const TYPING_TICK: Duration = Duration::from_millis(5);
 /// How often unsaved work is written to `backups/` in case the app dies before the next save.
 const NO_ARMED_TRACK: &str = "No track is armed. Arm one with its R button to record.";
 /// How long a message card stays on screen.
@@ -104,6 +109,13 @@ pub enum Transport {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
+    /// A key of the typing keyboard, in Arc's own window.
+    TypedKey {
+        key: char,
+        pressed: bool,
+    },
+    ToggleTypingKeyboard,
+    ReleaseTypedKeys,
     Autosave,
     Transport(Transport),
     /// Arms or disarms a track for recording.
@@ -351,6 +363,7 @@ impl TimelineCaches {
 
 pub struct App {
     pub(crate) session: Option<Session>,
+    pub(crate) typing: TypingKeyboard,
     pub(crate) view: ViewState,
     /// The library panel, which stays as it is from one project to the next.
     pub(crate) browser: Browser,
@@ -410,6 +423,7 @@ impl App {
             telemetry: None,
             meters: HashMap::new(),
             last_tick: None,
+            typing: TypingKeyboard::default(),
             status: None,
             toasts: Vec::new(),
             plugin_suspects: Vec::new(),
@@ -772,6 +786,9 @@ impl App {
     fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => return self.tick(),
+            Message::TypedKey { key, pressed } => self.typed_key(key, pressed),
+            Message::ToggleTypingKeyboard => self.toggle_typing_keyboard(),
+            Message::ReleaseTypedKeys => self.release_typed_keys(),
             Message::Autosave => self.autosave(),
             Message::Transport(action) => self.transport(action),
             Message::ToggleArm(track) => self.toggle_arm(track),
@@ -910,6 +927,15 @@ impl App {
         self.telemetry = self.session.as_mut().and_then(Session::telemetry);
         let mut follow_up = Task::none();
         for event in events {
+            if let AudioEvent::PluginKey {
+                device,
+                key,
+                pressed,
+            } = event
+            {
+                self.typed_in_plugin(device, key, pressed);
+                continue;
+            }
             if event == AudioEvent::DeviceLost {
                 follow_up = self.device_lost();
                 continue;
@@ -1108,7 +1134,13 @@ impl App {
         let ticks = if self.needs_frames() {
             window::frames().map(|_| Message::Tick)
         } else if self.has_open_editor() {
-            time::every(EDITOR_TICK).map(|_| Message::Tick)
+            // Keys typed in a plugin's window are read by the tick, so it sets their delay.
+            let tick = if self.typing.on {
+                TYPING_TICK
+            } else {
+                EDITOR_TICK
+            };
+            time::every(tick).map(|_| Message::Tick)
         } else {
             time::every(IDLE_TICK).map(|_| Message::Tick)
         };
@@ -1125,6 +1157,30 @@ impl App {
         } else if self.view.generator_picker.is_some() {
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed { key, modifiers, .. } => picker_key(&key, modifiers),
+                _ => None,
+            })
+        } else if self.typing.on && self.enter_uses_sound() {
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    repeat,
+                    ..
+                } => typed(physical_key, modifiers, repeat)
+                    .unwrap_or_else(|| sound_shortcut(&key, modifiers, repeat)),
+                _ => None,
+            })
+        } else if self.typing.on {
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    repeat,
+                    ..
+                } => typed(physical_key, modifiers, repeat)
+                    .unwrap_or_else(|| shortcut(&key, modifiers)),
                 _ => None,
             })
         } else if self.enter_uses_sound() {
@@ -1178,6 +1234,24 @@ impl App {
         } else {
             Subscription::none()
         };
+        // Read like Escape: a release must arrive whatever took the focus meanwhile.
+        let typed_releases = if self.typing.on {
+            event::listen_with(|event, _status, _window| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+                    typing_key(physical_key).map(|key| Message::TypedKey {
+                        key,
+                        pressed: false,
+                    })
+                }
+                // A key let go in another window is never heard of.
+                iced::Event::Window(window::Event::Focused | window::Event::Unfocused) => {
+                    Some(Message::ReleaseTypedKeys)
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         let close = window::close_requests().map(|_| Message::CloseRequested);
         // Not reported on Wayland, where the library's buttons add files instead.
         let resized = window::events().filter_map(|(_, event)| match event {
@@ -1196,6 +1270,7 @@ impl App {
             arrows,
             browser_arrows,
             escape,
+            typed_releases,
             close,
             autosave,
             resized,
@@ -1393,6 +1468,8 @@ fn describe_audio_event(event: &AudioEvent) -> String {
         AudioEvent::PluginStateNotSaved { name, reason } => {
             format!("The newest state of {name} was not saved: {reason}")
         }
+        // The tick plays it, and it is not a status.
+        AudioEvent::PluginKey { .. } => String::new(),
     }
 }
 
@@ -1403,6 +1480,16 @@ pub(crate) fn window_height(app: &App) -> f32 {
     } else {
         layout::WINDOW_SIZE.height
     }
+}
+
+/// What a key does as a note. `None` leaves it to the shortcuts, which keep every key with a
+/// modifier.
+fn typed(physical: Physical, modifiers: Modifiers, repeat: bool) -> Option<Option<Message>> {
+    if !modifiers.is_empty() {
+        return None;
+    }
+    let key = typing_key(physical)?;
+    Some((!repeat).then_some(Message::TypedKey { key, pressed: true }))
 }
 
 fn instrument_step(key: &Key, modifiers: Modifiers) -> Option<Message> {
@@ -1452,6 +1539,8 @@ fn keeps_browser_focus(message: &Message) -> bool {
         | Message::PeaksLoaded(..)
         | Message::WindowResized(_)
         | Message::PluginsScanned(_)
+        | Message::TypedKey { .. }
+        | Message::ReleaseTypedKeys
         | Message::Browser(_)
         | Message::Drag(_) => true,
         Message::Dock(dock) => matches!(
@@ -1474,6 +1563,8 @@ fn keeps_generator_picker(message: &Message) -> bool {
         | Message::WindowResized(_)
         | Message::PluginsScanned(_)
         | Message::InstrumentStep(_)
+        | Message::TypedKey { .. }
+        | Message::ReleaseTypedKeys
         | Message::Drag(_)
         | Message::Browser(BrowserMessage::ResizeHover(_)) => true,
         Message::Dock(dock) => matches!(

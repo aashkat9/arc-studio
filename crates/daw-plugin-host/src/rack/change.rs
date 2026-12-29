@@ -32,6 +32,13 @@ pub enum RackChange {
         /// The values the plugin had when it was activated.
         params: BTreeMap<u32, f64>,
     },
+    /// A typing-keyboard key went down or up in the device's editor.
+    Key {
+        device: DeviceId,
+        /// Its letter on a US layout.
+        key: char,
+        pressed: bool,
+    },
     /// Take the device's node out of the engine and drop it.
     Withdraw { device: DeviceId },
     /// What a device's plugin saved, for the state it was opened from.

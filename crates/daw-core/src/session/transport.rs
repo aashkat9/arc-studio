@@ -7,7 +7,9 @@ use crate::engine::render::{RenderOptions, RenderReport, render_mixdown_cancella
 use crate::engine::telemetry;
 use crate::error::CoreError;
 use crate::library::Sample;
-use daw_model::{AudioEvent, AudioOutputSettings, ProjectState, RuntimeAction, Telemetry};
+use daw_model::{
+    AudioEvent, AudioOutputSettings, AuditionNote, ProjectState, RuntimeAction, Telemetry,
+};
 use std::sync::atomic::AtomicBool;
 
 /// What [`Session::run`] hands back.
@@ -84,6 +86,20 @@ impl Session {
             | RuntimeAction::TransportStop
             | RuntimeAction::TransportSeek { .. } => self.finish_recording_if_running()?,
             RuntimeAction::AuditionNote { note: Some(note) } => note.check()?,
+            RuntimeAction::HoldKeys {
+                track,
+                pitches,
+                velocity,
+            } => {
+                for &pitch in pitches {
+                    AuditionNote {
+                        track: *track,
+                        pitch,
+                        velocity: *velocity,
+                    }
+                    .check()?;
+                }
+            }
             _ => {}
         }
         let engine = self
@@ -98,6 +114,16 @@ impl Session {
             RuntimeAction::TransportSeek { tick } => controller.seek(*tick),
             RuntimeAction::SetLoop { range } => controller.set_loop(*range),
             RuntimeAction::AuditionNote { note } => controller.audition(*note),
+            RuntimeAction::HoldKeys {
+                track,
+                pitches,
+                velocity,
+            } => {
+                let keys = pitches
+                    .iter()
+                    .fold(0, |keys, pitch| keys | (1u128 << pitch));
+                controller.hold_keys(*track, keys, *velocity);
+            }
             RuntimeAction::InspectState
             | RuntimeAction::RenderMixdown { .. }
             | RuntimeAction::PluginRetry { .. }

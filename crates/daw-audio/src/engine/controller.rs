@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use daw_dsp::{AudioProcessor, ProcessConfig};
 use daw_math::db_to_gain;
 use daw_model::{AuditionNote, StockDevice, TrackId};
+
+use super::HeldNotes;
 use rtrb::{Consumer, Producer};
 use triple_buffer::Output;
 
@@ -96,7 +98,7 @@ pub struct EngineController {
     spectra: Spectra,
     nodes: PluginNodes,
     /// The latest audition that did not fit in the queue.
-    pending_audition: Option<Option<AuditionNote>>,
+    pending_audition: Option<Option<HeldNotes>>,
     /// A second `Arc` to every sound the audio thread may still hold, so it never frees one.
     previews: Vec<Arc<[f32]>>,
     /// The sound card input, when one is open.
@@ -172,7 +174,25 @@ impl EngineController {
     /// Sounds `note` on its track's instrument, in place of the last, or releases it. A full
     /// queue keeps the latest request for the next [`EngineController::maintain`].
     pub fn audition(&mut self, note: Option<AuditionNote>) {
-        self.pending_audition = Some(note);
+        self.send_notes(note.map(|note| HeldNotes {
+            track: note.track,
+            keys: 1 << (note.pitch & 127),
+            velocity: note.velocity,
+        }));
+    }
+
+    /// Like [`EngineController::audition`] for several keys at once, one bit of `keys` for each
+    /// MIDI key. They take the same place: no keys releases whatever was sounding.
+    pub fn hold_keys(&mut self, track: TrackId, keys: u128, velocity: u8) {
+        self.send_notes((keys != 0).then_some(HeldNotes {
+            track,
+            keys,
+            velocity,
+        }));
+    }
+
+    fn send_notes(&mut self, notes: Option<HeldNotes>) {
+        self.pending_audition = Some(notes);
         self.flush_audition();
     }
 

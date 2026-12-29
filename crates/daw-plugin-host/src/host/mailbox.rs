@@ -52,6 +52,12 @@ pub(crate) enum Reply {
         key: u64,
         reason: String,
     },
+    /// A typing-keyboard key in the instance's editor went down or up.
+    Key {
+        key: u64,
+        typed: char,
+        pressed: bool,
+    },
     /// What the plugin saved, `None` when it cannot save its state.
     Captured {
         key: u64,

@@ -1222,6 +1222,50 @@ fn a_paused_chord_stays_silent_during_an_audition_and_returns_on_play() {
 }
 
 #[test]
+fn held_keys_sound_together_and_are_released_one_by_one() {
+    let mut rig = MidiRig::new(&[], &[]);
+    let keys = |pitches: &[u8]| pitches.iter().fold(0u128, |keys, &key| keys | 1 << key);
+
+    rig.controller.hold_keys(rig.track, keys(&[60, 64]), 100);
+    assert_eq!(rig.run(1), [(0, on(60)), (0, on(64))]);
+    rig.controller.hold_keys(rig.track, keys(&[64, 67]), 100);
+    assert_eq!(rig.run(1), [(0, off(60)), (0, on(67))]);
+    rig.controller.hold_keys(rig.track, 0, 100);
+    assert_eq!(rig.run(1), [(0, off(64)), (0, off(67))]);
+    assert!(held_keys(&rig.log).is_empty());
+}
+
+/// Sounds on its own, as a plugin does when a key of its own window is pressed.
+struct OwnKeys;
+
+impl AudioProcessor for OwnKeys {
+    fn prepare(&mut self, _config: ProcessConfig) {}
+
+    fn reset(&mut self) {}
+
+    fn wants_to_run(&self) -> bool {
+        true
+    }
+
+    fn process(&mut self, _ctx: &mut ProcessContext, buffers: &mut AudioBuffers) {
+        buffers.left.fill(0.5);
+        buffers.right.fill(0.5);
+    }
+}
+
+#[test]
+fn a_processor_that_wants_to_run_is_heard_while_stopped() {
+    for output_rate in [SAMPLE_RATE, 44_100] {
+        let (project, _, _) = synth_project();
+        let (mut controller, mut engine) = start_at(&project, output_rate, QueueSizes::default());
+        controller.set_processor_factory(|_| Box::new(OwnKeys));
+        controller.sync(&project.state, &project.assets).unwrap();
+
+        assert!(peak(&fill_left(&mut engine, 8)) > 0.05, "{output_rate}");
+    }
+}
+
+#[test]
 fn a_new_audition_releases_the_old_and_an_unknown_track_plays_nothing() {
     let mut rig = MidiRig::new(&[], &[]);
     rig.controller.audition(audition_of(rig.track, 60));

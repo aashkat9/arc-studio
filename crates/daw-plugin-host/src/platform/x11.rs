@@ -10,6 +10,7 @@ use x11rb::connection::Connection;
 use x11rb::errors::ConnectionError;
 use x11rb::properties::{AspectRatio, WmHints, WmSizeHints};
 use x11rb::protocol::Event;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
     WindowClass,
@@ -81,13 +82,17 @@ impl Windows {
         let scale = dpi
             .filter(|dpi| dpi.is_finite() && *dpi > 0.0)
             .map_or(1.0, |dpi| dpi / BASE_DPI);
-        Ok(Self {
+        let windows = Self {
             connection,
             screen,
             atoms,
             scale,
             settling: RefCell::default(),
-        })
+        };
+        if let Err(error) = windows.watch_keys() {
+            tracing::warn!(%error, "plugin windows cannot take the typing keyboard");
+        }
+        Ok(windows)
     }
 
     /// What to wait for. [`Windows::take_events`] then has something to read.
@@ -221,6 +226,53 @@ impl Windows {
         let _ = self.connection.sync();
     }
 
+    /// Asks for every key press and release, also those a plugin's own window gets.
+    fn watch_keys(&self) -> Result<(), ReplyOrIdError> {
+        let connection = &self.connection;
+        connection.xinput_xi_query_version(2, 1)?.reply()?;
+        let root = connection.setup().roots[self.screen].root;
+        let mask = xinput::EventMask {
+            deviceid: xinput::Device::ALL_MASTER.into(),
+            mask: vec![xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::RAW_KEY_RELEASE],
+        };
+        connection.xinput_xi_select_events(root, &[mask])?.check()?;
+        Ok(())
+    }
+
+    /// The window with the keyboard focus, then each window around it, up to the root.
+    fn focus_chain(&self) -> Vec<WindowId> {
+        let mut chain = Vec::new();
+        let Ok(Ok(focus)) = self
+            .connection
+            .get_input_focus()
+            .map(|cookie| cookie.reply())
+        else {
+            return chain;
+        };
+        let mut window = focus.focus;
+        // 0 and 1 stand for no window and for whatever is under the pointer.
+        while window > 1 {
+            chain.push(window);
+            let Ok(Ok(tree)) = self
+                .connection
+                .query_tree(window)
+                .map(|cookie| cookie.reply())
+            else {
+                break;
+            };
+            window = tree.parent;
+        }
+        chain
+    }
+
+    fn key_event(&self, keycode: u32, pressed: bool) -> Option<WindowEvent> {
+        Some(WindowEvent::Key {
+            key: typing_key(keycode)?,
+            pressed,
+            focus: self.focus_chain(),
+        })
+    }
+
     /// What happened to the windows since the last call: of each window only the last size. Has
     /// to be called again before waiting, until it returns nothing, because an event may have
     /// been read already.
@@ -251,6 +303,12 @@ impl Windows {
                     events.push(WindowEvent::CloseRequested {
                         window: event.window,
                     });
+                }
+                Ok(Some(Event::XinputRawKeyPress(event))) => {
+                    events.extend(self.key_event(event.detail, true));
+                }
+                Ok(Some(Event::XinputRawKeyRelease(event))) => {
+                    events.extend(self.key_event(event.detail, false));
                 }
                 Ok(Some(Event::Error(error))) => {
                     tracing::warn!(?error, "the X server refused a request");
@@ -294,4 +352,30 @@ fn size_limits(size: (i32, i32), hints: Option<ResizeHints>) -> WmSizeHints {
         limits.aspect = Some((ratio, ratio));
     }
     limits
+}
+
+/// The typing keyboard's letter for an X11 keycode (the evdev code plus 8).
+fn typing_key(keycode: u32) -> Option<char> {
+    Some(match keycode {
+        25 => 'w',
+        26 => 'e',
+        28 => 't',
+        29 => 'y',
+        30 => 'u',
+        32 => 'o',
+        33 => 'p',
+        38 => 'a',
+        39 => 's',
+        40 => 'd',
+        41 => 'f',
+        42 => 'g',
+        43 => 'h',
+        44 => 'j',
+        45 => 'k',
+        46 => 'l',
+        47 => ';',
+        52 => 'z',
+        53 => 'x',
+        _ => return None,
+    })
 }

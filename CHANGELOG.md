@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- A plugin window's own on-screen keyboard now makes sound while the song is stopped.
+- Typing Keyboard (Ctrl+K, the Keys button, or the Transport menu) plays the selected instrument from your computer keys. A to ; are the notes, and Z and X change the octave. On Linux it also works while a plugin window has the focus. Played notes are not recorded.
+- Each release now comes with `SHA256SUMS` and a GitHub attestation for every package, so you can check a download.
+
 ## 0.1.0
 
 The first public release: an early version, for Linux and Windows. Keep backups of projects you care about.

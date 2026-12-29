@@ -121,6 +121,12 @@ impl Instances {
                     self.close_editor(key);
                 }
             }
+            #[cfg(not(windows))]
+            WindowEvent::Key {
+                key,
+                pressed,
+                focus,
+            } => self.typed(key, pressed, &focus),
             #[cfg(windows)]
             WindowEvent::DragEnded { window } => {
                 self.for_editor_in(window, Editor::fit_window);
@@ -139,6 +145,32 @@ impl Instances {
                 }
             }
         }
+    }
+
+    /// Reports a key typed in an editor. A release is reported wherever the focus went, so
+    /// that no note is left sounding.
+    #[cfg(not(windows))]
+    fn typed(&self, key: char, pressed: bool, focus: &[u32]) {
+        let mut open = self
+            .live
+            .iter()
+            .filter_map(|(&id, instance)| Some((id, instance, instance.editor.as_ref()?)));
+        let focused = open
+            .clone()
+            .find(|(_, _, editor)| focus.iter().any(|&window| editor.is_in(window)));
+        let target = if pressed {
+            focused
+        } else {
+            focused.or_else(|| open.next())
+        };
+        let Some((id, instance, _)) = target else {
+            return;
+        };
+        let _ = instance.replies.send(Reply::Key {
+            key: id,
+            typed: key,
+            pressed,
+        });
     }
 
     #[cfg(windows)]

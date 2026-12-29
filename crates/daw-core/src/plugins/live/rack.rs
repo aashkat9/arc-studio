@@ -172,6 +172,15 @@ impl LivePlugins {
                         state,
                     });
                 }
+                RackChange::Key {
+                    device,
+                    key,
+                    pressed,
+                } => self.events.push(AudioEvent::PluginKey {
+                    device,
+                    key,
+                    pressed,
+                }),
                 RackChange::EditorFailed { name, reason } => {
                     self.events
                         .push(AudioEvent::PluginEditorFailed { name, reason });

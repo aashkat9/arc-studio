@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use daw_model::{AuditionNote, DeviceId, ParamId, TrackId};
+use daw_model::{DeviceId, ParamId, TrackId};
 
 use crate::graph::SwapPacket;
 
@@ -39,6 +39,15 @@ pub(crate) enum TransportCommand {
     SetLoop(Option<(u64, u64)>),
 }
 
+/// Notes held on a track from outside its clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldNotes {
+    pub(crate) track: TrackId,
+    /// One bit for each MIDI key, the lowest for key 0.
+    pub(crate) keys: u128,
+    pub(crate) velocity: u8,
+}
+
 pub(crate) enum EngineCommand {
     SetParam {
         device: DeviceId,
@@ -57,7 +66,7 @@ pub(crate) enum EngineCommand {
     /// Starts capturing the input, from the first block that plays after this.
     StartRecording,
     StopRecording,
-    Audition(Option<AuditionNote>),
+    Audition(Option<HeldNotes>),
     /// Plays a sound outside the song, at the output rate, or stops the last one for `None`.
     Preview {
         samples: Option<Arc<[f32]>>,
