@@ -53,6 +53,10 @@ pub(crate) enum Reply {
         reason: String,
     },
     /// A typing-keyboard key in the instance's editor went down or up.
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "plugin-window keys are read on X11 only")
+    )]
     Key {
         key: u64,
         typed: char,
