@@ -45,7 +45,7 @@ Milestones 1 to 5 of the phased plan (Phases 5–20). Milestone 0 (the MVP, Phas
 
 ### Milestone 2: CLAP Plugin Hosting
 
-✅ VST3 plugins are hosted too, with their own windows, on Linux and Windows: see [vst3_hosting_design_doc.md](vst3_hosting_design_doc.md).
+✅ VST3 plugins are hosted too, with their own windows, on Linux and Windows.
 
 #### Phase 8: Third-Party CLAP Hosting & Wrapper Card
 
@@ -71,9 +71,9 @@ Milestones 1 to 5 of the phased plan (Phases 5–20). Milestone 0 (the MVP, Phas
 
 ### Done outside the phases
 
-* ✅ **VST3 hosting** (0.6.0): the same scanning, editing, saving, windows and crash handling as CLAP, through our own `daw-vst3` host.
-* ✅ **Sound library and Drum Kit** (0.7.0): two bundled kits, a browser panel with preview and drag and drop, and a sampler with velocity layers. See [browser_design_doc.md](browser_design_doc.md).
-* ✅ **Windows VST3 plugins on Linux** (0.7.2): run through vstbridge, which the user installs. Deeper integration is postponed.
+* ✅ **VST3 hosting**: the same scanning, editing, saving, windows and crash handling as CLAP, through our own `daw-vst3` host.
+* ✅ **Sound library and Drum Kit**: two bundled kits, a browser panel with preview and drag and drop, and a sampler with velocity layers.
+* ✅ **Windows VST3 plugins on Linux**: run through vstbridge, which the user installs. Deeper integration is postponed.
 
 ---
 
