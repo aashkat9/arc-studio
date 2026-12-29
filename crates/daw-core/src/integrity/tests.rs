@@ -1,0 +1,959 @@
+use super::devices::check_external_device;
+use super::devices::check_stock_device;
+use super::media::MAX_NEXT_ID;
+use super::media::MAX_SAMPLES;
+use super::scope::Scope;
+use super::scope::Selection;
+use daw_model::{
+    Asset, DeviceInstance, GainParams, MidiController, MidiNote, NoteId, ParametricEqParams,
+    Placement, SendEdge, SidechainEdge, Tick, TickRange, Track,
+};
+
+use super::*;
+use daw_model::{
+    AssetId, AudioClip, Clip, ClipId, DRUM_MAX_LAYERS, DeviceCategory, DeviceId, DeviceKind,
+    ExternalDevice, MAX_TICK, MidiClip, OutputTarget, PlacementId, StockDevice, TrackId, TrackKind,
+};
+use imbl::OrdMap;
+
+/// Five tracks (the fourth feeds the fifth, a bus), two assets, three clips, eight
+/// placements, six devices (a generator and an effect on the instrument track), a send and
+/// a sidechain. It passes the full check.
+fn base_project() -> ProjectState {
+    let mut state = ProjectState::new(48_000, 120.0).unwrap();
+    let mut assets = Vec::new();
+    for _ in 0..2 {
+        let id = AssetId::new(state.allocate_id());
+        state.assets.insert(
+            id,
+            Asset {
+                path: format!("audio/{id}.wav"),
+                sample_rate: 48_000,
+                channels: 2,
+                frames: 1_000,
+                sha256: "0".repeat(64),
+            },
+        );
+        assets.push(id);
+    }
+    let mut clips = Vec::new();
+    for asset in [assets[0], assets[0], assets[1]] {
+        let id = ClipId::new(state.allocate_id());
+        state.clips.insert(
+            id,
+            Clip::Audio(AudioClip {
+                asset,
+                source_start: 0,
+                source_length: 500,
+                gain_db: 0.0,
+            }),
+        );
+        clips.push(id);
+    }
+    let midi = ClipId::new(state.allocate_id());
+    let note = NoteId::new(state.allocate_id());
+    let point = |tick| MidiController {
+        tick: Tick(tick),
+        channel: 0,
+        controller: 64,
+        value: 127,
+    };
+    state.clips.insert(
+        midi,
+        Clip::Midi(MidiClip {
+            grown_from: None,
+            length: Tick(3_840),
+            notes: OrdMap::unit(
+                note,
+                MidiNote {
+                    start: Tick(0),
+                    length: Tick(480),
+                    pitch: 60,
+                    velocity: 100,
+                    channel: 0,
+                },
+            ),
+            controllers: vec![point(0), point(960)],
+        }),
+    );
+    clips.push(midi);
+    let mut tracks = Vec::new();
+    for index in 0..5 {
+        let id = TrackId::new(state.allocate_id());
+        state
+            .tracks
+            .insert(id, Track::new(format!("T{index}"), OutputTarget::Master));
+        state.track_order.push(id);
+        tracks.push(id);
+    }
+    // The fourth track holds the MIDI placements.
+    state.tracks.get_mut(&tracks[3]).unwrap().kind = TrackKind::Instrument;
+    state.tracks.get_mut(&tracks[3]).unwrap().output = OutputTarget::Bus(tracks[4]);
+    for index in 0..8_u64 {
+        let id = PlacementId::new(state.allocate_id());
+        state.placements.insert(
+            id,
+            Placement {
+                clip: clips[index as usize % 4],
+                track: tracks[index as usize % 4],
+                range: TickRange {
+                    start: Tick(index * 1_000),
+                    end: Tick(index * 1_000 + 500),
+                },
+                source_offset_samples: 0,
+                source_offset_ticks: 0,
+            },
+        );
+    }
+    let kinds = [
+        StockDevice::Gain(GainParams::default()),
+        StockDevice::ParametricEq(ParametricEqParams::default()),
+        StockDevice::Gain(GainParams::default()),
+        StockDevice::ParametricEq(ParametricEqParams::default()),
+    ];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let id = DeviceId::new(state.allocate_id());
+        state.devices.insert(
+            id,
+            DeviceInstance {
+                id,
+                name: format!("D{index}"),
+                bypassed: false,
+                kind: DeviceKind::Stock(kind),
+            },
+        );
+        match index {
+            3 => state.master.device_chain.push(id),
+            _ => state
+                .tracks
+                .get_mut(&tracks[index])
+                .unwrap()
+                .device_chain
+                .push(id),
+        }
+    }
+    for kind in [
+        StockDevice::Synth(Default::default()),
+        StockDevice::Gain(GainParams::default()),
+    ] {
+        let id = DeviceId::new(state.allocate_id());
+        state.devices.insert(
+            id,
+            DeviceInstance {
+                id,
+                name: "Keys".to_owned(),
+                bypassed: false,
+                kind: DeviceKind::Stock(kind),
+            },
+        );
+        state
+            .tracks
+            .get_mut(&tracks[3])
+            .unwrap()
+            .device_chain
+            .push(id);
+    }
+    state.routing.sends.push(SendEdge {
+        from_track: tracks[1],
+        to_bus: tracks[4],
+        gain_db: -6.0,
+        pre_fader: false,
+    });
+    let sidechain_target = *state.devices.keys().nth(1).unwrap();
+    state.routing.sidechains.push(SidechainEdge {
+        from_track: tracks[2],
+        to_device: sidechain_target,
+        port: 0,
+    });
+    check(&state).unwrap();
+    state
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+
+    fn key<K: Copy + Ord, V>(&mut self, registry: &OrdMap<K, V>) -> Option<K> {
+        if registry.is_empty() {
+            return None;
+        }
+        registry.keys().nth(self.below(registry.len())).copied()
+    }
+
+    fn float(&mut self) -> f32 {
+        [0.0, -3.0, 12.0, 30.0, -200.0, f32::NAN, f32::INFINITY][self.below(7)]
+    }
+}
+
+/// One random change to the project: some keep it valid, some break one rule.
+#[expect(clippy::too_many_lines, reason = "a flat menu of mutations")]
+fn mutate(state: &mut ProjectState, rng: &mut Rng) {
+    match rng.below(37) {
+        36 => {
+            if let Some(id) = rng.key(&state.tracks) {
+                let track = state.tracks.get_mut(&id).unwrap();
+                track.kind = match track.kind {
+                    TrackKind::Audio => TrackKind::Instrument,
+                    TrackKind::Instrument => TrackKind::Audio,
+                };
+            }
+        }
+        0 => {
+            if let Some(id) = rng.key(&state.assets) {
+                state.assets.remove(&id);
+            }
+        }
+        1 => {
+            if let Some(id) = rng.key(&state.clips) {
+                state.clips.remove(&id);
+            }
+        }
+        2 => {
+            if let Some(id) = rng.key(&state.tracks) {
+                state.tracks.remove(&id);
+            }
+        }
+        3 => {
+            if let Some(id) = rng.key(&state.tracks) {
+                state.tracks.remove(&id);
+                state.track_order.retain(|track| *track != id);
+            }
+        }
+        4 => {
+            if let Some(id) = rng.key(&state.placements) {
+                state.placements.remove(&id);
+            }
+        }
+        5 => {
+            if let Some(id) = rng.key(&state.devices) {
+                state.devices.remove(&id);
+            }
+        }
+        6 => {
+            let target = match rng.below(4) {
+                0 => OutputTarget::Master,
+                1 => OutputTarget::Bus(rng.key(&state.tracks).unwrap_or(TrackId::new(1))),
+                2 => OutputTarget::Bus(TrackId::new(9_999)),
+                _ => OutputTarget::Bus(rng.key(&state.tracks).unwrap_or(TrackId::new(1))),
+            };
+            if let Some(id) = rng.key(&state.tracks) {
+                state.tracks.get_mut(&id).unwrap().output = target;
+            }
+        }
+        7 => {
+            if let Some(id) = rng.key(&state.tracks) {
+                state.tracks.get_mut(&id).unwrap().gain_db = rng.float();
+            }
+        }
+        8 => {
+            if let Some(id) = rng.key(&state.tracks) {
+                state.tracks.get_mut(&id).unwrap().pan = rng.float() / 30.0;
+            }
+        }
+        9 => {
+            if let Some(id) = rng.key(&state.clips)
+                && let Clip::Audio(clip) = state.clips.get_mut(&id).unwrap()
+            {
+                clip.gain_db = rng.float();
+            }
+        }
+        10 => state.master.gain_db = rng.float(),
+        11 => match rng.below(3) {
+            0 if state.track_order.len() > 1 => {
+                let (a, b) = (
+                    rng.below(state.track_order.len()),
+                    rng.below(state.track_order.len()),
+                );
+                state.track_order.swap(a, b);
+            }
+            1 => state.track_order.push(TrackId::new(9_999)),
+            _ => {
+                state.track_order.pop();
+            }
+        },
+        12..=15 => mutate_chains(state, rng),
+        16 => {
+            if let Some(id) = rng.key(&state.devices) {
+                let value = rng.float();
+                match &mut state.devices.get_mut(&id).unwrap().kind {
+                    DeviceKind::Stock(StockDevice::Gain(params)) => params.gain_db = value,
+                    DeviceKind::Stock(StockDevice::ParametricEq(params)) => {
+                        params.bands[rng.below(8)].freq_hz = value * 1_000.0;
+                    }
+                    DeviceKind::Stock(StockDevice::Synth(params)) => params.cutoff_hz = value,
+                    DeviceKind::Stock(StockDevice::DrumKit(kit)) => kit.pads.clear(),
+                    DeviceKind::External(_) => {}
+                }
+            }
+        }
+        17 => {
+            if let Some(id) = rng.key(&state.devices) {
+                state.devices.get_mut(&id).unwrap().id = DeviceId::new(9_999);
+            }
+        }
+        18 => {
+            let (from, to) = (rng.key(&state.tracks), rng.key(&state.tracks));
+            let to = if rng.below(4) == 0 {
+                Some(TrackId::new(9_999))
+            } else {
+                to
+            };
+            if let (Some(from_track), Some(to_bus)) = (from, to) {
+                state.routing.sends.push(SendEdge {
+                    from_track,
+                    to_bus,
+                    gain_db: -3.0,
+                    pre_fader: rng.below(2) == 0,
+                });
+            }
+        }
+        19 => {
+            if !state.routing.sends.is_empty() {
+                let index = rng.below(state.routing.sends.len());
+                state.routing.sends.remove(index);
+            }
+        }
+        20 => {
+            let device = if rng.below(4) == 0 {
+                Some(DeviceId::new(9_999))
+            } else {
+                rng.key(&state.devices)
+            };
+            if let (Some(from_track), Some(to_device)) = (rng.key(&state.tracks), device) {
+                state.routing.sidechains.push(SidechainEdge {
+                    from_track,
+                    to_device,
+                    port: 0,
+                });
+            }
+        }
+        21 => {
+            if !state.routing.sends.is_empty() {
+                let index = rng.below(state.routing.sends.len());
+                state.routing.sends[index].gain_db = rng.float();
+            }
+        }
+        22 => {
+            if let Some(id) = rng.key(&state.placements) {
+                let placement = state.placements.get_mut(&id).unwrap();
+                match rng.below(4) {
+                    0 => placement.range.end = placement.range.start,
+                    1 => placement.clip = daw_model::ClipId::new(9_999),
+                    2 => placement.track = TrackId::new(9_999),
+                    _ => {
+                        let length = placement.range.length();
+                        placement.range.start = Tick(placement.range.start.0 + 77);
+                        placement.range.end = Tick(placement.range.start.0 + length);
+                    }
+                }
+            }
+        }
+        23 => {
+            if let Some(id) = rng.key(&state.clips)
+                && let Clip::Audio(clip) = state.clips.get_mut(&id).unwrap()
+            {
+                match rng.below(4) {
+                    0 => clip.source_length = 0,
+                    1 => clip.source_start = u64::MAX,
+                    2 => clip.asset = AssetId::new(9_999),
+                    _ => clip.source_length = 400,
+                }
+            }
+        }
+        24 => {
+            if let Some(id) = rng.key(&state.assets) {
+                let asset = state.assets.get_mut(&id).unwrap();
+                match rng.below(3) {
+                    0 => asset.frames = 0,
+                    1 => asset.frames = 100,
+                    _ => asset.channels = 0,
+                }
+            }
+        }
+        25 => state.next_id = 3,
+        26 => state.project_sample_rate = 0,
+        27 => {
+            let id = TrackId::new(state.allocate_id());
+            state
+                .tracks
+                .insert(id, Track::new("New".to_owned(), OutputTarget::Master));
+            if rng.below(5) != 0 {
+                state.track_order.push(id);
+            }
+        }
+        28 => {
+            if let (Some(clip), Some(track)) = (rng.key(&state.clips), rng.key(&state.tracks)) {
+                let id = PlacementId::new(state.allocate_id());
+                state.placements.insert(
+                    id,
+                    Placement {
+                        clip,
+                        track,
+                        range: TickRange {
+                            start: Tick(5),
+                            end: Tick(50),
+                        },
+                        source_offset_samples: 0,
+                        source_offset_ticks: 0,
+                    },
+                );
+            }
+        }
+        29 => {
+            let id = DeviceId::new(state.allocate_id());
+            state.devices.insert(
+                id,
+                DeviceInstance {
+                    id,
+                    name: "New".to_owned(),
+                    bypassed: false,
+                    kind: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
+                },
+            );
+            if rng.below(4) != 0
+                && let Some(track) = rng.key(&state.tracks)
+            {
+                state.tracks.get_mut(&track).unwrap().device_chain.push(id);
+            }
+        }
+        30 => {
+            if let Some(id) = rng.key(&state.tracks) {
+                state.tracks.get_mut(&id).unwrap().name.push('!');
+            }
+        }
+        31 => {
+            state.tempo_map.set(Tick(960), 90.0).unwrap();
+        }
+        32 => {
+            if let Some(id) = rng.key(&state.devices) {
+                state.devices.get_mut(&id).unwrap().bypassed ^= true;
+            }
+        }
+        33 => {
+            if let Some(id) = rng.key(&state.clips)
+                && let Clip::Midi(clip) = state.clips.get_mut(&id).unwrap()
+            {
+                match rng.below(6) {
+                    0 => clip.length = Tick(0),
+                    1 => clip.controllers.reverse(),
+                    2 => clip.controllers.push(clip.controllers[0]),
+                    3 => clip.length = Tick(960),
+                    4 => clip.controllers[0].value = 200,
+                    _ => {
+                        for (_, note) in clip.notes.iter_mut() {
+                            note.pitch = 200;
+                        }
+                    }
+                }
+            }
+        }
+        34 => {
+            if let Some(id) = rng.key(&state.placements) {
+                state.placements.get_mut(&id).unwrap().source_offset_ticks = u64::MAX;
+            }
+        }
+        _ => state.master.mute ^= true,
+    }
+}
+
+/// Moves, duplicates, drops and invents entries in the device chains.
+fn mutate_chains(state: &mut ProjectState, rng: &mut Rng) {
+    let Some(device) = rng.key(&state.devices) else {
+        return;
+    };
+    let destination = rng.key(&state.tracks);
+    match rng.below(4) {
+        0 => {
+            for track in state.tracks.clone().keys() {
+                state
+                    .tracks
+                    .get_mut(track)
+                    .unwrap()
+                    .device_chain
+                    .retain(|id| *id != device);
+            }
+            state.master.device_chain.retain(|id| *id != device);
+            match destination {
+                Some(track) if rng.below(3) != 0 => {
+                    state
+                        .tracks
+                        .get_mut(&track)
+                        .unwrap()
+                        .device_chain
+                        .push(device);
+                }
+                _ => state.master.device_chain.push(device),
+            }
+        }
+        1 => {
+            if let Some(track) = destination {
+                state
+                    .tracks
+                    .get_mut(&track)
+                    .unwrap()
+                    .device_chain
+                    .push(device);
+            }
+        }
+        2 => {
+            for track in state.tracks.clone().keys() {
+                state
+                    .tracks
+                    .get_mut(track)
+                    .unwrap()
+                    .device_chain
+                    .retain(|id| *id != device);
+            }
+            state.master.device_chain.retain(|id| *id != device);
+        }
+        _ => {
+            if let Some(track) = destination {
+                state
+                    .tracks
+                    .get_mut(&track)
+                    .unwrap()
+                    .device_chain
+                    .push(DeviceId::new(9_999));
+            }
+        }
+    }
+}
+
+#[test]
+fn checking_only_what_changed_agrees_with_checking_everything() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut before = base_project();
+    let (mut valid, mut invalid) = (0, 0);
+
+    for trial in 0..20_000 {
+        let mut after = before.clone();
+        for _ in 0..=rng.below(3) {
+            mutate(&mut after, &mut rng);
+        }
+
+        let incremental = check_scope(&after, &Scope::of_changes(&before, &after));
+        let full = check(&after);
+        assert_eq!(
+            incremental.is_ok(),
+            full.is_ok(),
+            "trial {trial}: incremental {incremental:?}, full {full:?}"
+        );
+
+        if full.is_ok() {
+            valid += 1;
+            before = after;
+        } else {
+            invalid += 1;
+            before = base_project();
+        }
+    }
+
+    assert!(valid > 2_000, "only {valid} trials stayed valid");
+    assert!(invalid > 2_000, "only {invalid} trials were invalid");
+}
+
+#[test]
+fn an_edit_that_changes_nothing_has_nothing_to_check() {
+    let before = base_project();
+    let after = before.clone();
+
+    let scope = Scope::of_changes(&before, &after);
+
+    assert!(matches!(&scope.tracks, Selection::Only(ids) if ids.is_empty()));
+    assert!(matches!(&scope.devices, Selection::Only(ids) if ids.is_empty()));
+    assert!(matches!(&scope.placements, Selection::Only(ids) if ids.is_empty()));
+    assert!(!scope.chains && !scope.routing && !scope.track_order);
+}
+
+#[test]
+fn a_mixer_edit_looks_at_that_track_alone() {
+    let before = base_project();
+    let mut after = before.clone();
+    let track = *after.tracks.keys().nth(2).unwrap();
+    after.tracks.get_mut(&track).unwrap().gain_db = -4.0;
+
+    let scope = Scope::of_changes(&before, &after);
+
+    assert!(matches!(&scope.tracks, Selection::Only(ids) if ids == &[track]));
+    assert!(!scope.chains && !scope.routing && !scope.track_order);
+}
+
+/// `OrdMap` equality and diffs skip subtrees two maps share, so they treat a value as
+/// equal to itself even when it holds NaN. That is harmless only while no registry value
+/// can hold a non-finite number, which is what this test pins down for every float field.
+#[test]
+fn a_non_finite_number_in_any_registry_value_is_refused() {
+    let poisoned = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    type Poison = fn(&mut ProjectState, f32);
+    let edits: [(&str, Poison); 8] = [
+        ("track gain", |state, value| {
+            let id = *state.tracks.keys().next().unwrap();
+            state.tracks.get_mut(&id).unwrap().gain_db = value;
+        }),
+        ("track pan", |state, value| {
+            let id = *state.tracks.keys().next().unwrap();
+            state.tracks.get_mut(&id).unwrap().pan = value;
+        }),
+        ("clip gain", |state, value| {
+            let id = *state.clips.keys().next().unwrap();
+            if let Clip::Audio(clip) = state.clips.get_mut(&id).unwrap() {
+                clip.gain_db = value;
+            }
+        }),
+        ("gain device gain", |state, value| {
+            edit_gain_device(state, |params| params.gain_db = value);
+        }),
+        ("gain device pan", |state, value| {
+            edit_gain_device(state, |params| params.pan = value);
+        }),
+        ("eq band frequency", |state, value| {
+            edit_eq_band(state, |band| band.freq_hz = value);
+        }),
+        ("eq band gain", |state, value| {
+            edit_eq_band(state, |band| band.gain_db = value);
+        }),
+        ("eq band q", |state, value| {
+            edit_eq_band(state, |band| band.q = value);
+        }),
+    ];
+
+    for (name, edit) in edits {
+        for value in poisoned {
+            let before = base_project();
+            let mut after = before.clone();
+            edit(&mut after, value);
+
+            assert!(check(&after).is_err(), "{name} = {value} passed the check");
+            assert!(
+                check_scope(&after, &Scope::of_changes(&before, &after)).is_err(),
+                "{name} = {value} passed the incremental check"
+            );
+        }
+    }
+}
+
+fn edit_gain_device(state: &mut ProjectState, edit: impl FnOnce(&mut GainParams)) {
+    let id = state
+        .devices
+        .iter()
+        .find(|(_, device)| matches!(device.kind, DeviceKind::Stock(StockDevice::Gain(_))))
+        .map(|(id, _)| *id)
+        .unwrap();
+    if let DeviceKind::Stock(StockDevice::Gain(params)) =
+        &mut state.devices.get_mut(&id).unwrap().kind
+    {
+        edit(params);
+    }
+}
+
+fn edit_eq_band(state: &mut ProjectState, edit: impl FnOnce(&mut daw_model::EqBand)) {
+    let id = state
+        .devices
+        .iter()
+        .find(|(_, device)| matches!(device.kind, DeviceKind::Stock(StockDevice::ParametricEq(_))))
+        .map(|(id, _)| *id)
+        .unwrap();
+    if let DeviceKind::Stock(StockDevice::ParametricEq(params)) =
+        &mut state.devices.get_mut(&id).unwrap().kind
+    {
+        edit(&mut params.bands[0]);
+    }
+}
+
+#[test]
+fn a_damaged_plugin_device_is_refused() {
+    let damage: [fn(&mut ExternalDevice); 11] = [
+        |device| device.plugin_id.clear(),
+        |device| device.state.sha256 = Some("A".repeat(64)),
+        |device| device.params.get_mut(&1).unwrap().info.min = 2.0,
+        |device| device.params.get_mut(&1).unwrap().info.max = f64::INFINITY,
+        |device| device.params.get_mut(&1).unwrap().value = Some(f64::NAN),
+        |device| device.params.get_mut(&1).unwrap().info.id = 9,
+        |device| device.pinned_params = vec![2],
+        |device| device.pinned_params = vec![1, 1],
+        |device| device.params.get_mut(&1).unwrap().info.step = Some(0.0),
+        |device| device.params.get_mut(&1).unwrap().info.step = Some(-1.0),
+        |device| device.params.get_mut(&1).unwrap().info.step = Some(f64::NAN),
+    ];
+    for (index, damage) in damage.into_iter().enumerate() {
+        let mut device = plugin_device();
+        assert!(check_external_device(DeviceId::new(1), &device).is_ok());
+        damage(&mut device);
+        assert!(
+            check_external_device(DeviceId::new(1), &device).is_err(),
+            "case {index}"
+        );
+    }
+}
+
+fn plugin_device() -> ExternalDevice {
+    let info = daw_model::PluginParamInfo {
+        id: 1,
+        name: "Gain".to_owned(),
+        module: String::new(),
+        min: 0.0,
+        max: 1.0,
+        default: 0.5,
+        step: None,
+        read_only: false,
+        hidden: false,
+        automatable: true,
+        modulatable: false,
+    };
+    ExternalDevice {
+        format: daw_model::PluginFormat::Clap,
+        plugin_id: "test.plugin".to_owned(),
+        plugin_name: "Test".to_owned(),
+        vendor: String::new(),
+        plugin_version: String::new(),
+        category: DeviceCategory::Effect,
+        bundle_hint: None,
+        state: daw_model::PluginStateRef::default(),
+        params: [(1_u32, daw_model::ExternalParam { info, value: None })]
+            .into_iter()
+            .collect(),
+        pinned_params: vec![1],
+    }
+}
+
+#[test]
+fn removing_the_audio_of_a_pad_is_caught_by_the_incremental_check() {
+    let mut before = ProjectState::new(48_000, 120.0).unwrap();
+    let asset = AssetId::new(before.allocate_id());
+    before.assets.insert(
+        asset,
+        Asset {
+            path: "audio/abc_kick.wav".to_owned(),
+            sample_rate: 48_000,
+            channels: 1,
+            frames: 1,
+            sha256: "0".repeat(64),
+        },
+    );
+    let pad = drum_pad(vec![daw_model::PadLayer {
+        asset,
+        file: "kick.wav".to_owned(),
+        from: 1,
+    }]);
+    let device = DeviceId::new(before.allocate_id());
+    before.devices.insert(
+        device,
+        DeviceInstance {
+            id: device,
+            name: "Drum Kit".to_owned(),
+            bypassed: false,
+            kind: DeviceKind::Stock(StockDevice::DrumKit(daw_model::DrumKit {
+                pads: [(36, pad)].into_iter().collect(),
+            })),
+        },
+    );
+    before.master.device_chain.push(device);
+    let mut after = before.clone();
+    after.assets.remove(&asset);
+
+    let error = check_changes(&before, &after).unwrap_err();
+
+    assert!(error.to_string().contains("missing asset"), "{error}");
+}
+
+fn drum_pad(layers: Vec<daw_model::PadLayer>) -> daw_model::Pad {
+    daw_model::Pad {
+        name: "Kick".to_owned(),
+        layers,
+        gain_db: 0.0,
+        pan: 0.0,
+        tune_semitones: 0.0,
+        choke: 0,
+        start: 0.0,
+        length: 1.0,
+        decay_s: 0.0,
+        gate: false,
+    }
+}
+
+type Damage = fn(&mut ProjectState);
+
+fn first_audio_clip(state: &mut ProjectState) -> &mut AudioClip {
+    let id = *state.clips.keys().next().unwrap();
+    let Some(Clip::Audio(clip)) = state.clips.get_mut(&id) else {
+        panic!("the first clip is audio");
+    };
+    clip
+}
+
+fn first_asset(state: &mut ProjectState) -> &mut Asset {
+    let id = *state.assets.keys().next().unwrap();
+    state.assets.get_mut(&id).unwrap()
+}
+
+fn first_placement(state: &mut ProjectState) -> &mut Placement {
+    let id = *state.placements.keys().next().unwrap();
+    state.placements.get_mut(&id).unwrap()
+}
+
+fn midi_clip(state: &mut ProjectState) -> &mut MidiClip {
+    let id = *state.clips.keys().nth(3).unwrap();
+    let Some(Clip::Midi(clip)) = state.clips.get_mut(&id) else {
+        panic!("the fourth clip is MIDI");
+    };
+    clip
+}
+
+fn assert_each_refused(damages: &[Damage]) {
+    for (index, damage) in damages.iter().enumerate() {
+        let mut state = base_project();
+        damage(&mut state);
+        assert!(check(&state).is_err(), "case {index}");
+    }
+}
+
+fn assert_each_accepted(changes: &[Damage]) {
+    for (index, change) in changes.iter().enumerate() {
+        let mut state = base_project();
+        change(&mut state);
+        let result = check(&state);
+        assert!(result.is_ok(), "case {index}: {result:?}");
+    }
+}
+
+#[test]
+fn damaged_media_is_refused() {
+    assert_each_refused(&[
+        |state| first_audio_clip(state).source_length = 0,
+        |state| first_audio_clip(state).source_start = u64::MAX,
+        |state| first_audio_clip(state).source_length = 1_001,
+        |state| first_audio_clip(state).asset = AssetId::new(9_999),
+        |state| first_asset(state).sample_rate = 0,
+        |state| first_asset(state).channels = 0,
+        |state| first_asset(state).frames = 0,
+        |state| {
+            let points = &mut midi_clip(state).controllers;
+            points[1] = points[0];
+        },
+        |state| {
+            let id = ClipId::new(state.allocate_id());
+            let empty = daw_model::EmptyClip { length_samples: 0 };
+            state.clips.insert(id, Clip::Empty(empty));
+        },
+        |state| {
+            let first = state.track_order[0];
+            state.track_order.push(first);
+        },
+    ]);
+}
+
+#[test]
+fn each_limit_accepts_its_edge_and_refuses_one_past_it() {
+    assert_each_accepted(&[
+        |state| first_asset(state).frames = MAX_SAMPLES,
+        |state| first_placement(state).source_offset_samples = MAX_SAMPLES,
+        |state| first_placement(state).source_offset_ticks = MAX_TICK,
+        |state| first_placement(state).range.end = Tick(MAX_TICK),
+        |state| state.tempo_map.set(Tick(MAX_TICK), 90.0).unwrap(),
+        |state| state.project_sample_rate = *SAMPLE_RATE_RANGE.start(),
+        |state| state.project_sample_rate = *SAMPLE_RATE_RANGE.end(),
+        |state| state.next_id = MAX_NEXT_ID,
+    ]);
+    assert_each_refused(&[
+        |state| first_asset(state).frames = MAX_SAMPLES + 1,
+        |state| first_placement(state).source_offset_samples = MAX_SAMPLES + 1,
+        |state| first_placement(state).source_offset_ticks = MAX_TICK + 1,
+        |state| first_placement(state).range.end = Tick(MAX_TICK + 1),
+        |state| state.tempo_map.set(Tick(MAX_TICK + 1), 90.0).unwrap(),
+        |state| state.project_sample_rate = *SAMPLE_RATE_RANGE.start() - 1,
+        |state| state.project_sample_rate = *SAMPLE_RATE_RANGE.end() + 1,
+        |state| state.next_id = MAX_NEXT_ID + 1,
+    ]);
+}
+
+/// Checks a Drum Kit with one pad on `note`, its layers starting at `starts`.
+fn check_pad(note: u8, starts: &[u8]) -> Result<(), CoreError> {
+    let state = base_project();
+    let asset = *state.assets.keys().next().unwrap();
+    let layers = starts
+        .iter()
+        .map(|&from| daw_model::PadLayer {
+            asset,
+            file: "kick.wav".to_owned(),
+            from,
+        })
+        .collect();
+    let mut kit = daw_model::DrumKit::default();
+    kit.pads.insert(note, drum_pad(layers));
+    check_stock_device(&state, DeviceId::new(1), &StockDevice::DrumKit(kit))
+}
+
+#[test]
+fn drum_pads_are_checked_at_their_limits() {
+    let most: Vec<u8> = (1..=DRUM_MAX_LAYERS as u8).collect();
+    assert!(check_pad(127, &[1, 127]).is_ok());
+    assert!(check_pad(36, &most).is_ok());
+
+    let too_many: Vec<u8> = (1..=DRUM_MAX_LAYERS as u8 + 1).collect();
+    assert!(check_pad(128, &[1]).is_err());
+    assert!(check_pad(36, &too_many).is_err());
+    assert!(check_pad(36, &[]).is_err());
+    assert!(check_pad(36, &[2]).is_err());
+    assert!(check_pad(36, &[1, 90, 60]).is_err());
+    assert!(check_pad(36, &[1, 60, 60]).is_err());
+    assert!(check_pad(36, &[1, 128]).is_err());
+}
+
+/// The base project with the fourth track's output and the second track's send going to
+/// a new bus that holds nothing else.
+fn project_with_two_buses() -> (ProjectState, TrackId, TrackId) {
+    let mut state = base_project();
+    let output_bus = TrackId::new(state.allocate_id());
+    let send_bus = TrackId::new(state.allocate_id());
+    for bus in [output_bus, send_bus] {
+        let track = Track::new("Bus".to_owned(), OutputTarget::Master);
+        state.tracks.insert(bus, track);
+        state.track_order.push(bus);
+    }
+    let fourth = state.track_order[3];
+    state.tracks.get_mut(&fourth).unwrap().output = OutputTarget::Bus(output_bus);
+    state.routing.sends[0].to_bus = send_bus;
+    assert!(check(&state).is_ok());
+    (state, output_bus, send_bus)
+}
+
+fn remove_track(state: &mut ProjectState, id: TrackId) {
+    state.tracks.remove(&id);
+    state.track_order.retain(|track| *track != id);
+}
+
+/// Debug builds also fail here when the incremental check misses what the full one finds.
+#[test]
+fn an_edit_that_breaks_what_depends_on_it_is_refused() {
+    let (before, output_bus, send_bus) = project_with_two_buses();
+    let refused = |after: &ProjectState| check_changes(&before, after).is_err();
+
+    let mut after = before.clone();
+    let midi = Clip::Midi(midi_clip(&mut after).clone());
+    let audio_clip = *after.clips.keys().next().unwrap();
+    after.clips.insert(audio_clip, midi);
+    assert!(refused(&after), "a placed clip changes kind");
+
+    let mut after = before.clone();
+    remove_track(&mut after, output_bus);
+    assert!(refused(&after), "a track's output is removed");
+
+    let mut after = before.clone();
+    remove_track(&mut after, send_bus);
+    assert!(refused(&after), "a send's bus is removed");
+
+    let mut after = before.clone();
+    let tapped = after.routing.sidechains[0].to_device;
+    after.devices.remove(&tapped);
+    for id in after.track_order.clone() {
+        let track = after.tracks.get_mut(&id).unwrap();
+        track.device_chain.retain(|device| *device != tapped);
+    }
+    assert!(refused(&after), "a sidechain's device is removed");
+}

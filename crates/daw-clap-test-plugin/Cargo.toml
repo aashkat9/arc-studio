@@ -1,0 +1,27 @@
+[package]
+name = "daw-clap-test-plugin"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# Also a cdylib, which the scanner tests copy to a `.clap` file.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+clack-extensions = { workspace = true, features = ["clack-plugin", "audio-ports", "gui", "latency", "note-ports", "params", "posix-fd", "state", "tail", "timer"] }
+clack-plugin.workspace = true
+serde_json.workspace = true
+
+# Not `workspace = true`: the workspace forbids unsafe code, and a module cannot lift that.
+# Keep these in step with `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+correctness = "deny"
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }

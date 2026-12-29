@@ -1,0 +1,169 @@
+//! Third-party plugins in a playing session. The engine has no sound card.
+
+mod common;
+
+use daw_test_plugins::{TestPlugins, both_formats};
+use std::sync::atomic::AtomicBool;
+
+use common::live::{NOTE, assert_level, centred, setup};
+use common::test_plugin;
+use daw_core::{Session, owner_file_for, render_mixdown_cancellable};
+use daw_model::{
+    AudioEvent, DeviceTarget, EditCommand, EditorState, ExternalDeviceStatus, ParamId,
+};
+
+fn plugins_load_and_follow_their_parameters(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let (mut engine, events) = setup.start();
+    assert_eq!(events, []);
+    assert!(matches!(
+        setup.status(),
+        Some(ExternalDeviceStatus::Loaded {
+            latency_samples: 0,
+            editor: EditorState::Absent,
+        })
+    ));
+    let full = setup.peak(&mut engine);
+    assert_level(full, centred(NOTE));
+
+    let quieter = EditCommand::SetDeviceParam {
+        device: setup.gain,
+        param: ParamId::Plugin(plugins.gain_param()),
+        value: plugins.gain_value(-6.0),
+    };
+    setup.session.apply(quieter).unwrap();
+
+    assert_level(setup.peak(&mut engine), full * 0.501);
+}
+
+fn plugins_off_loads_nothing(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    setup.session.set_play_plugins(false).unwrap();
+
+    let (mut engine, events) = setup.start();
+
+    assert_eq!(events, []);
+    assert!(matches!(
+        setup.status(),
+        Some(ExternalDeviceStatus::Disabled { .. })
+    ));
+    assert_eq!(setup.peak(&mut engine), 0.0);
+    assert!(!setup.session.render_options().play_plugins);
+}
+
+fn a_new_engine_gets_the_plugins_again(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let (mut engine, _) = setup.start();
+    let full = setup.peak(&mut engine);
+
+    drop(setup.session.detach_engine());
+    drop(engine);
+    let (mut engine, events) = setup.start();
+
+    assert_eq!(events, []);
+    assert_level(setup.peak(&mut engine), full);
+}
+
+fn plugins_count_as_loading_until_the_new_engine_has_them(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let (old_engine, _) = setup.start();
+    let old_handle = setup.session.detach_engine();
+
+    // The old engine still holds the nodes, however fast the plugin thread is.
+    let mut engine = setup.attach();
+    assert_eq!(setup.status(), Some(ExternalDeviceStatus::Loading));
+
+    drop(old_handle);
+    drop(old_engine);
+    setup.settle();
+    assert_level(setup.peak(&mut engine), centred(NOTE));
+}
+
+fn removing_a_device_closes_its_plugin_and_undo_brings_it_back(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let (mut engine, _) = setup.start();
+
+    setup
+        .session
+        .apply(EditCommand::DeviceRemove { device: setup.gain })
+        .unwrap();
+    setup.settle();
+    assert_eq!(setup.status(), None);
+
+    setup.session.undo().unwrap();
+    setup.settle();
+
+    assert!(matches!(
+        setup.status(),
+        Some(ExternalDeviceStatus::Loaded { .. })
+    ));
+    assert_level(setup.peak(&mut engine), centred(NOTE));
+}
+
+fn a_missing_plugin_is_reported_once(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let missing = {
+        let mut device = test_plugin(plugins, plugins.gain);
+        if let daw_model::DeviceKind::External(external) = &mut device {
+            external.plugin_id = "arc.test.absent".to_owned();
+        }
+        device
+    };
+    let insert = EditCommand::DeviceInsert {
+        target: DeviceTarget::Master,
+        index: None,
+        name: None,
+        device: missing,
+    };
+    setup.session.apply(insert).unwrap();
+
+    let (_engine, events) = setup.start();
+
+    assert!(
+        matches!(&events[..], [AudioEvent::PluginFailed { .. }]),
+        "{events:?}"
+    );
+    let other = EditCommand::DeviceRemove { device: setup.gain };
+    setup.session.apply(other).unwrap();
+    assert_eq!(setup.settle(), []);
+}
+
+fn export_skips_a_disabled_plugin(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    setup.session.save().unwrap();
+    let file = setup.session.file().to_path_buf();
+    let gain = setup.gain;
+    drop(setup.session);
+    let marker = owner_file_for(&file).with_file_name("loading-plugin");
+    std::fs::write(&marker, gain.get().to_string()).unwrap();
+
+    // A read-only session respects the marker too.
+    let mut session = Session::open_read_only(&file).unwrap();
+    let out = file.with_file_name("out.wav");
+    let options = session.render_options();
+    let report = render_mixdown_cancellable(
+        &file,
+        session.state(),
+        &out,
+        &options,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+
+    assert!(
+        report.warnings.iter().any(|w| w.contains("crashed Arc")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(marker.exists());
+}
+
+both_formats!(
+    plugins_load_and_follow_their_parameters,
+    plugins_off_loads_nothing,
+    a_new_engine_gets_the_plugins_again,
+    plugins_count_as_loading_until_the_new_engine_has_them,
+    removing_a_device_closes_its_plugin_and_undo_brings_it_back,
+    a_missing_plugin_is_reported_once,
+    export_skips_a_disabled_plugin,
+);

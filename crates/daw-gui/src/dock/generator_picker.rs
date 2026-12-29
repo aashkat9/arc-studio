@@ -1,0 +1,129 @@
+//! The pop-up that swaps an instrument track's generator. It sits above the Change button of
+//! the generator's card.
+
+use daw_model::TrackId;
+use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack};
+use iced::{Alignment, Color, Element, Length, Padding, Theme};
+
+use crate::app::{App, Message, window_height};
+use crate::dock::card_width;
+use crate::instruments::{self, InstrumentChoice};
+use crate::layout;
+use crate::theme::{self, Icon};
+use crate::track_style::track_color;
+
+use super::device_card::HEADER_MARGIN;
+use super::{DockMessage, device_row_scroll};
+
+const PANEL_WIDTH: f32 = 420.0;
+const PANEL_PADDING: f32 = 16.0;
+const GAP: f32 = 8.0;
+/// Between the panel and the button under it.
+const PANEL_LIFT: f32 = 4.0;
+/// The panel's title, search field, footer and padding, which surround the list.
+const PANEL_CHROME: f32 = 170.0;
+/// From the top of the dock's body to the top of the Change button.
+const BUTTON_TOP: f32 = layout::DOCK_PADDING + HEADER_MARGIN;
+
+/// An open picker: whose generator it changes, the row the keyboard is on and the search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratorPicker {
+    pub track: TrackId,
+    pub choice: InstrumentChoice,
+    pub search: String,
+}
+
+/// Always present over the page, empty while the picker is closed, so opening it never
+/// rebuilds the widgets below.
+pub fn layer(app: &App) -> Element<'_, Message> {
+    open_layer(app).unwrap_or_else(|| Space::new().into())
+}
+
+fn open_layer(app: &App) -> Option<Element<'_, Message>> {
+    let picker = app.view.generator_picker.as_ref()?;
+    let state = app.session.as_ref()?.state();
+    let track = state.tracks.get(&picker.track)?;
+    let generator = track
+        .device_chain
+        .first()
+        .and_then(|id| state.devices.get(id))?;
+    let color = track_color(state, picker.track);
+
+    let close = theme::icon_button(
+        Icon::X,
+        theme::flat_button(false),
+        Some(Message::Dock(DockMessage::CloseGeneratorPicker)),
+    );
+    let title = row![
+        theme::heading("Choose an instrument"),
+        Space::new().width(Length::Fill),
+        close,
+    ]
+    .align_y(Alignment::Center);
+
+    let list = instruments::view(instruments::List {
+        catalog: &app.plugin_catalog,
+        search: &picker.search,
+        picked: &picker.choice,
+        in_use: instruments::choice_of(&generator.kind),
+        scanning: app.scanning,
+        height: list_height(app),
+        on_search: |text| Message::Dock(DockMessage::SearchGenerators(text)),
+        on_pick: |choice| Message::Dock(DockMessage::ChooseGenerator(choice)),
+        on_submit: Message::Dock(DockMessage::ConfirmGenerator),
+    });
+
+    let rescan = button(theme::body("Rescan"))
+        .padding([5, 14])
+        .style(theme::flat_button(true))
+        .on_press_maybe((!app.scanning).then_some(Message::Dock(DockMessage::RescanPlugins)));
+    let footer = row![
+        theme::small("Notes and effects stay. The sound's settings reset; Undo restores them.")
+            .width(Length::Fill),
+        rescan,
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+
+    let panel = opaque(
+        container(column![title, list, footer].spacing(GAP))
+            .padding(PANEL_PADDING)
+            .width(PANEL_WIDTH)
+            .style(picker_panel(color)),
+    );
+
+    // The panel's right edge lines up with the button's, at the end of the card.
+    let button_right = layout::DOCK_PADDING + card_width(generator) - HEADER_MARGIN;
+    let left = app.browser_width() + (button_right - device_row_scroll(app) - PANEL_WIDTH).max(GAP);
+    let dock_height = app.dock_height();
+    let bottom = dock_height - BUTTON_TOP + PANEL_LIFT;
+    let placed = container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding {
+            left,
+            bottom,
+            ..Padding::ZERO
+        });
+    let catcher = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+        .on_press(Message::Dock(DockMessage::CloseGeneratorPicker));
+    Some(stack![catcher, placed].into())
+}
+
+/// The list's usual height, or what the window leaves above the dock, and always two rows.
+fn list_height(app: &App) -> f32 {
+    let above_dock = window_height(app) - app.dock_height();
+    instruments::LIST_HEIGHT
+        .min(above_dock - PANEL_CHROME)
+        .max(instruments::MIN_LIST_HEIGHT)
+}
+
+fn picker_panel(border: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let mut style = theme::card(theme::RAISED, 8.0)(theme);
+        style.border.color = border;
+        style.border.width = 1.0;
+        style
+    }
+}

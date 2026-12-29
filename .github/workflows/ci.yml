@@ -1,0 +1,306 @@
+name: ci
+
+# Runs the checks once per version of the code. packaging/ci-plan.sh explains how a later run on the
+# same code, such as the merge into main, finds the earlier result and skips the work.
+on:
+  pull_request:
+    # `edited` covers a pull request whose base branch changes.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+# A new push to a pull request stops the run it replaces. Runs on main never stop each other.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      checks_fingerprint: ${{ steps.plan.outputs.checks_fingerprint }}
+      packages_fingerprint: ${{ steps.plan.outputs.packages_fingerprint }}
+      version: ${{ steps.plan.outputs.version }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      needs_version: ${{ steps.plan.outputs.needs_version }}
+      run_checks: ${{ steps.plan.outputs.run_checks }}
+      build_packages: ${{ steps.plan.outputs.build_packages }}
+      packages_run: ${{ steps.plan.outputs.packages_run }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: bash packaging/ci-plan-test.sh
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_BRANCH: ${{ github.base_ref }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BEFORE: ${{ github.event.before }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/ci-plan.sh
+
+  # A change to the app merged into main needs a new version and a changelog section for it.
+  version:
+    needs: plan
+    if: needs.plan.outputs.needs_version == 'true'
+    runs-on: ubuntu-latest
+    env:
+      BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash packaging/check-version.sh "$BASE_VERSION" "$VERSION"
+      - run: bash packaging/release-notes.sh "v$VERSION"
+
+  linux:
+    needs: plan
+    if: needs.plan.outputs.run_checks == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # cpal's ALSA and PipeWire backends, its realtime-priority D-Bus call, and the clang that
+      # bindgen needs for the PipeWire bindings. Xvfb is the display for the plugin window tests.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang xvfb
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Includes the crate-layer check in crates/daw-cli/tests/workspace_layers.rs.
+      - run: cargo test --workspace --locked
+      - run: cargo test --doc --workspace --locked
+
+  # Advisories, licenses, duplicate versions and sources, as set in deny.toml.
+  deny:
+    needs: plan
+    if: needs.plan.outputs.run_checks == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  coverage:
+    # Turned off for now. Delete this line to bring the coverage floor back.
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang xvfb
+      # The floor covers the non-UI code. The GUI is left out, as are the two files that only run
+      # against a sound card: device/backend and the CLI's play.rs. Raise the floor as coverage rises.
+      - run: >
+          cargo llvm-cov --workspace --locked --summary-only --fail-under-lines 94
+          --ignore-filename-regex '(daw-gui/|daw-cli/src/play\.rs|daw-audio/src/device/backend)'
+
+  windows:
+    needs: plan
+    if: needs.plan.outputs.run_checks == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Audio goes through WASAPI, which ships with Windows: no system packages are needed.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # Remembers that this code passed, for later runs.
+  checks-passed:
+    needs: [plan, linux, deny, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checks-${{ needs.plan.outputs.checks_fingerprint }}
+          path: run.txt
+          overwrite: true
+
+  package-windows:
+    needs: [plan, version, linux, deny, windows]
+    # Runs when the jobs above passed or were skipped.
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the product names
+        shell: bash
+        run: |
+          source packaging/brand.sh
+          printf '%s\n' "APP_NAME=$APP_NAME" "PROJECT_EXTENSION=$PROJECT_EXTENSION" \
+            "CLI_NAME=$CLI_NAME" "APP_ID=$APP_ID" "GUI_BIN=$GUI_BIN" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p daw-gui -p daw-cli
+      # The pages of the installer come from the extension, which must match the version of wix.
+      - run: |
+          dotnet tool install --global wix --version 6.0.2
+          wix extension add --global WixToolset.UI.wixext/6.0.2
+      # -wx makes warnings errors: finding no sounds to pack is only a warning.
+      - name: Build the MSI
+        shell: bash
+        run: |
+          bash installer/license-rtf.sh > target/release/license.rtf
+          wix build installer/app.wxs -arch x64 -ext WixToolset.UI.wixext \
+            -d "Version=$VERSION" -d "BinDir=target\\release" -d "AssetsDir=crates\\daw-gui\\assets" \
+            -d "AppName=$APP_NAME" -d "GuiBin=$GUI_BIN" -d "CliName=$CLI_NAME" -d "Ext=$PROJECT_EXTENSION" \
+            -wx \
+            -o "$APP_ID-$VERSION-x64.msi"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_ID }}-windows-installer
+          path: ${{ env.APP_ID }}-*-x64.msi
+          retention-days: 14
+          overwrite: true
+
+  package-linux:
+    needs: [plan, version, linux, deny, windows]
+    # Runs when the jobs above passed or were skipped.
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the product names
+        shell: bash
+        run: |
+          source packaging/brand.sh
+          printf '%s\n' "APP_NAME=$APP_NAME" "PROJECT_EXTENSION=$PROJECT_EXTENSION" \
+            "CLI_NAME=$CLI_NAME" "APP_ID=$APP_ID" "GUI_BIN=$GUI_BIN" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang
+      - run: cargo build --release --locked -p daw-gui -p daw-cli
+      - name: Build the tarball
+        shell: bash
+        run: |
+          DIR="$APP_ID-$VERSION-x86_64-linux"
+          mkdir "$DIR"
+          cp "target/release/$GUI_BIN" "target/release/$CLI_NAME" "$DIR/"
+          cp crates/daw-gui/assets/InstrumentSans-OFL.txt crates/daw-gui/assets/Lucide-LICENSE.txt "$DIR/"
+          cp LICENSE crates/daw-vst3/THIRD_PARTY.md "$DIR/"
+          cp -r library "$DIR/"
+          tar -czf "$DIR.tar.gz" "$DIR"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_ID }}-linux-tarball
+          path: ${{ env.APP_ID }}-*-x86_64-linux.tar.gz
+          retention-days: 14
+          overwrite: true
+
+  package-arch:
+    needs: [plan, version, linux, deny, windows]
+    # Runs when the jobs above passed or were skipped.
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the product names
+        shell: bash
+        run: |
+          source packaging/brand.sh
+          printf '%s\n' "APP_NAME=$APP_NAME" "PROJECT_EXTENSION=$PROJECT_EXTENSION" \
+            "CLI_NAME=$CLI_NAME" "APP_ID=$APP_ID" "GUI_BIN=$GUI_BIN" >> "$GITHUB_ENV"
+      - run: pacman -Syu --noconfirm --needed rust clang alsa-lib dbus libpipewire libxkbcommon vulkan-icd-loader wayland
+      - name: Build the package
+        shell: bash
+        run: |
+          # makepkg refuses to run as root.
+          useradd --create-home builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          sed -i "s/^pkgver=.*/pkgver=$VERSION/" PKGBUILD
+          sudo -u builder APP_SRC="$GITHUB_WORKSPACE" PKGDEST="$GITHUB_WORKSPACE" makepkg --nodeps
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APP_ID }}-arch-package
+          path: ${{ env.APP_ID }}-*.pkg.tar.zst
+          retention-days: 14
+          overwrite: true
+
+  # Remembers which run holds the packages of this code. Expires before they do.
+  packages-built:
+    needs: [plan, package-windows, package-linux, package-arch]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > run.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ needs.plan.outputs.packages_fingerprint }}
+          path: run.txt
+          retention-days: 13
+          overwrite: true
+
+  # Publishes the version that was just merged, with the packages its pull request built.
+  release:
+    needs: [plan, version, linux, deny, windows, package-windows, package-linux, package-arch]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TAG: v${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the product names
+        shell: bash
+        run: |
+          source packaging/brand.sh
+          printf '%s\n' "APP_NAME=$APP_NAME" "APP_ID=$APP_ID" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: ${{ env.APP_ID }}-*
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.packages_run || github.run_id }}
+      - name: Check that all three packages of this version are there
+        run: ls -l "dist/$APP_ID-${TAG#v}-x64.msi" "dist/$APP_ID-${TAG#v}-x86_64-linux.tar.gz" "dist/$APP_ID-${TAG#v}"-*.pkg.tar.zst
+      - run: bash packaging/release-notes.sh "$TAG" > notes.md
+      # Pushed first: GitHub can refuse to create the tag itself when the commit changes a workflow.
+      - run: git tag "$TAG" && git push origin "refs/tags/$TAG"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "$APP_NAME $TAG" --notes-file notes.md
+
+  # The one check that main requires. It always runs, because GitHub counts a skipped job as passed.
+  ready:
+    needs: [plan, version, linux, deny, windows, package-windows, package-linux, package-arch]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PLAN: ${{ needs.plan.result }}
+          BLOCKED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [[ "$PLAN" != success || "$BLOCKED" != false ]]; then
+            echo "::error::a job this needs failed or was cancelled"
+            exit 1
+          fi

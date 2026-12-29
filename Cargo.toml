@@ -1,0 +1,73 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+assert_no_alloc = "1"
+audioadapter-buffers = "5"
+clap = { version = "4", features = ["derive", "env"] }
+clack-extensions = "0.2.0"
+clack-host = "0.2.0"
+clack-plugin = "0.2.0"
+hound = "3.5.1"
+imbl = { version = "7", features = ["serde"] }
+jiff = "1"
+libloading = "0.8"
+# iced's defaults without `linux-theme-detection`: the app has one theme of its own, and the
+# detection brings in zbus.
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland",
+    "canvas", "tokio", "advanced", "image-without-codecs",
+] }
+dirs = "6"
+cpal = { version = "0.18.2", features = ["pipewire"] }
+midly = { version = "0.5.3", default-features = false, features = ["std"] }
+no_denormals = "0.3"
+realfft = "3.5"
+rfd = "0.18"
+rtrb = "0.4.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rubato = "5.1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+symphonia = { version = "0.6.1", features = ["wav", "flac", "ogg", "vorbis", "mp3", "pcm"] }
+tempfile = "3"
+thiserror = "2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+triple_buffer = "9.0.1"
+vst3 = "=0.3.0"
+walkdir = "2.5"
+
+daw-audio = { path = "crates/daw-audio" }
+daw-clap-test-plugin = { path = "crates/daw-clap-test-plugin" }
+daw-core = { path = "crates/daw-core" }
+daw-dsp = { path = "crates/daw-dsp" }
+daw-math = { path = "crates/daw-math" }
+daw-model = { path = "crates/daw-model" }
+daw-plugin-host = { path = "crates/daw-plugin-host" }
+daw-vst3 = { path = "crates/daw-vst3" }
+daw-vst3-test-plugin = { path = "crates/daw-vst3-test-plugin" }
+daw-test-plugins = { path = "crates/daw-test-plugins" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+correctness = "deny"
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = "line-tables-only"

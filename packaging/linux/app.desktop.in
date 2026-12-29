@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=@APP_NAME@
+Comment=Digital audio workstation
+Exec=@GUI_BIN@ %f
+Icon=@APP_ID@
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+MimeType=application/x-@APP_ID@-project;

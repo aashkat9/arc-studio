@@ -1,0 +1,15 @@
+[package]
+name = "daw-dsp"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+daw-math.workspace = true
+daw-model.workspace = true
+rtrb.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

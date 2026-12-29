@@ -1,0 +1,25 @@
+{
+  "pads": [
+    {"note": 36, "name": "Kick", "layers": [{"file": "Kicks/Kick (soft).flac", "from": 1}, {"file": "Kicks/Kick (medium).flac", "from": 60}, {"file": "Kicks/Kick (hard).flac", "from": 100}]},
+    {"note": 37, "name": "Side Stick", "layers": [{"file": "Snares/Side Stick (soft).flac", "from": 1}, {"file": "Snares/Side Stick (medium).flac", "from": 60}, {"file": "Snares/Side Stick (hard).flac", "from": 100}]},
+    {"note": 38, "name": "Snare", "layers": [{"file": "Snares/Snare (soft).flac", "from": 1}, {"file": "Snares/Snare (medium).flac", "from": 60}, {"file": "Snares/Snare (hard).flac", "from": 100}]},
+    {"note": 39, "name": "Rimshot", "layers": [{"file": "Snares/Rimshot (soft).flac", "from": 1}, {"file": "Snares/Rimshot (medium).flac", "from": 60}, {"file": "Snares/Rimshot (hard).flac", "from": 100}]},
+    {"note": 40, "name": "Snare Edge", "layers": [{"file": "Snares/Snare Edge (soft).flac", "from": 1}, {"file": "Snares/Snare Edge (medium).flac", "from": 60}, {"file": "Snares/Snare Edge (hard).flac", "from": 100}]},
+    {"note": 41, "name": "Floor Tom 22", "layers": [{"file": "Toms/Floor Tom 22 (soft).flac", "from": 1}, {"file": "Toms/Floor Tom 22 (medium).flac", "from": 60}, {"file": "Toms/Floor Tom 22 (hard).flac", "from": 100}]},
+    {"note": 42, "name": "Closed Hat", "choke": 1, "layers": [{"file": "Hats/Closed Hat (soft).flac", "from": 1}, {"file": "Hats/Closed Hat (medium).flac", "from": 60}, {"file": "Hats/Closed Hat (hard).flac", "from": 100}]},
+    {"note": 43, "name": "Tom 18", "layers": [{"file": "Toms/Tom 18 (soft).flac", "from": 1}, {"file": "Toms/Tom 18 (medium).flac", "from": 60}, {"file": "Toms/Tom 18 (hard).flac", "from": 100}]},
+    {"note": 44, "name": "Pedal Hat", "choke": 1, "layers": [{"file": "Hats/Pedal Hat (soft).flac", "from": 1}, {"file": "Hats/Pedal Hat (medium).flac", "from": 60}, {"file": "Hats/Pedal Hat (hard).flac", "from": 100}]},
+    {"note": 45, "name": "Tom 15", "layers": [{"file": "Toms/Tom 15 (soft).flac", "from": 1}, {"file": "Toms/Tom 15 (medium).flac", "from": 60}, {"file": "Toms/Tom 15 (hard).flac", "from": 100}]},
+    {"note": 46, "name": "Open Hat", "choke": 1, "layers": [{"file": "Hats/Open Hat (soft).flac", "from": 1}, {"file": "Hats/Open Hat (medium).flac", "from": 60}, {"file": "Hats/Open Hat (hard).flac", "from": 100}]},
+    {"note": 47, "name": "Kick Open", "layers": [{"file": "Kicks/Kick Open (soft).flac", "from": 1}, {"file": "Kicks/Kick Open (medium).flac", "from": 60}, {"file": "Kicks/Kick Open (hard).flac", "from": 100}]},
+    {"note": 48, "name": "Tom 14", "layers": [{"file": "Toms/Tom 14 (soft).flac", "from": 1}, {"file": "Toms/Tom 14 (medium).flac", "from": 60}, {"file": "Toms/Tom 14 (hard).flac", "from": 100}]},
+    {"note": 49, "name": "Crash", "layers": [{"file": "Cymbals/Crash (soft).flac", "from": 1}, {"file": "Cymbals/Crash (medium).flac", "from": 60}, {"file": "Cymbals/Crash (hard).flac", "from": 100}]},
+    {"note": 50, "name": "Loose Hat", "choke": 1, "layers": [{"file": "Hats/Loose Hat (soft).flac", "from": 1}, {"file": "Hats/Loose Hat (medium).flac", "from": 60}, {"file": "Hats/Loose Hat (hard).flac", "from": 100}]},
+    {"note": 51, "name": "Ride", "layers": [{"file": "Cymbals/Ride (soft).flac", "from": 1}, {"file": "Cymbals/Ride (medium).flac", "from": 60}, {"file": "Cymbals/Ride (hard).flac", "from": 100}]},
+    {"note": 52, "name": "China", "layers": [{"file": "Cymbals/China (soft).flac", "from": 1}, {"file": "Cymbals/China (medium).flac", "from": 60}, {"file": "Cymbals/China (hard).flac", "from": 100}]},
+    {"note": 53, "name": "Ride Bell", "layers": [{"file": "Cymbals/Ride Bell (soft).flac", "from": 1}, {"file": "Cymbals/Ride Bell (medium).flac", "from": 60}, {"file": "Cymbals/Ride Bell (hard).flac", "from": 100}]},
+    {"note": 55, "name": "Stack", "layers": [{"file": "Cymbals/Stack (soft).flac", "from": 1}, {"file": "Cymbals/Stack (medium).flac", "from": 60}, {"file": "Cymbals/Stack (hard).flac", "from": 100}]},
+    {"note": 57, "name": "Sizzle Crash", "layers": [{"file": "Cymbals/Sizzle Crash (soft).flac", "from": 1}, {"file": "Cymbals/Sizzle Crash (medium).flac", "from": 60}, {"file": "Cymbals/Sizzle Crash (hard).flac", "from": 100}]},
+    {"note": 59, "name": "Sizzle Ride", "layers": [{"file": "Cymbals/Sizzle Ride (soft).flac", "from": 1}, {"file": "Cymbals/Sizzle Ride (medium).flac", "from": 60}, {"file": "Cymbals/Sizzle Ride (hard).flac", "from": 100}]}
+  ]
+}

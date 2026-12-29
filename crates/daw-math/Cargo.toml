@@ -1,0 +1,11 @@
+[package]
+name = "daw-math"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

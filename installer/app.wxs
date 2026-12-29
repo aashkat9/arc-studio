@@ -1,0 +1,162 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Per-machine installer. The names come from crates/daw-model/src/brand.rs through
+  packaging/brand.sh. Built by CI with:
+    source packaging/brand.sh
+    bash installer/license-rtf.sh > target/release/license.rtf
+    wix build installer/app.wxs -arch x64 -ext WixToolset.UI.wixext \
+        -d Version=1.2.3 -d BinDir=target\release \
+        -d AssetsDir=crates\daw-gui\assets -d AppName="$APP_NAME" -d GuiBin="$GUI_BIN" \
+        -d CliName="$CLI_NAME" -d Ext="$PROJECT_EXTENSION" -wx -o app.msi
+  Run it from the root of the repo: the paths below start there.
+  Keep the UpgradeCode: it lets a new build replace an older one, under any name.
+  banner.bmp and dialog.bmp are the logo on the installer's pages, at the sizes WixUI fixes.
+-->
+<?define RepoUrl = "https://github.com/aashkat9/arc-studio" ?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+    Name="$(AppName)"
+    Manufacturer="$(AppName)"
+    Version="$(Version)"
+    UpgradeCode="61F2F84D-6699-467D-AE82-BACA3061E87B"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of $(AppName) is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(AssetsDir)\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <!-- Shown for the app in Windows Settings. -->
+    <Property Id="ARPURLINFOABOUT" Value="$(RepoUrl)" />
+    <Property Id="ARPHELPLINK" Value="$(RepoUrl)/issues" />
+    <Property Id="ARPURLUPDATEINFO" Value="$(RepoUrl)/releases" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="$(AppName)" />
+    </StandardDirectory>
+
+    <!-- An update goes where the last version was put. A folder given on the command line wins,
+         which a search straight into INSTALLFOLDER would overwrite. -->
+    <Property Id="PREVIOUSFOLDER">
+      <RegistrySearch Id="PreviousFolder" Root="HKLM" Key="Software\$(AppName)" Name="InstallFolder" Type="raw" />
+    </Property>
+    <SetProperty
+      Id="INSTALLFOLDER"
+      Value="[PREVIOUSFOLDER]"
+      After="AppSearch"
+      Sequence="first"
+      Condition="PREVIOUSFOLDER AND NOT INSTALLFOLDER" />
+
+    <Feature
+      Id="App"
+      Title="$(AppName)"
+      Description="The app. Project files (.$(Ext)) open in it."
+      Level="1"
+      AllowAbsent="no"
+      AllowAdvertise="no"
+      Display="expand"
+      ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="AppFiles" />
+
+      <Feature Id="Sounds" Title="Drum kits" Level="1" AllowAdvertise="no"
+        Description="The drum sounds in the library. Without them, use your own.">
+        <ComponentGroupRef Id="Library" />
+      </Feature>
+      <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="1" AllowAdvertise="no"
+        Description="A shortcut to $(AppName) on the desktop.">
+        <ComponentRef Id="DesktopShortcut" />
+      </Feature>
+      <Feature Id="CommandLine" Title="Command-line tool" Level="1" AllowAdvertise="no"
+        Description="The $(CliName) command, for any terminal opened after this.">
+        <ComponentRef Id="CliExecutable" />
+      </Feature>
+    </Feature>
+
+    <!-- Pages: welcome, license, what to install and where, ready, done. -->
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(BinDir)\license.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="installer\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="installer\dialog.bmp" />
+
+    <!-- The last page offers to start the app. It runs from the pages, so without admin rights. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open $(AppName)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="OpenApp" FileRef="GuiExe" ExeCommand="" Return="asyncNoWait" />
+    <UI>
+      <Publish
+        Dialog="ExitDialog"
+        Control="Finish"
+        Event="DoAction"
+        Value="OpenApp"
+        Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="AppExecutable">
+        <File Id="GuiExe" Source="$(BinDir)\$(GuiBin).exe" KeyPath="yes">
+          <Shortcut
+            Id="StartMenuShortcut"
+            Directory="ProgramMenuFolder"
+            Name="$(AppName)"
+            WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+
+      <!-- One file per component: WiX can only generate the GUID of a multi-file component
+           when its keypath is a versioned file, and text files are unversioned. -->
+      <Component Id="AppLicense">
+        <File Id="AppLicense" Source="LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="FontLicense">
+        <File Id="FontLicense" Source="$(AssetsDir)\InstrumentSans-OFL.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="IconLicense">
+        <File Id="IconLicense" Source="$(AssetsDir)\Lucide-LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="ThirdPartyNotices">
+        <File Id="ThirdPartyNotices" Source="$(AssetsDir)\..\..\daw-vst3\THIRD_PARTY.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="InstallFolderRecord">
+        <RegistryValue Root="HKLM" Key="Software\$(AppName)" Name="InstallFolder" Type="string"
+          Value="[INSTALLFOLDER]" KeyPath="yes" />
+      </Component>
+
+      <!-- A project is a single file. Double-clicking one opens it in the app. -->
+      <Component Id="ProjectFileAssociation">
+        <RegistryKey Root="HKLM" Key="Software\Classes\.$(Ext)">
+          <RegistryValue Type="string" Value="$(AppName).Project" KeyPath="yes" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\$(AppName).Project">
+          <RegistryValue Type="string" Value="$(AppName) project" />
+          <RegistryKey Key="DefaultIcon">
+            <RegistryValue Type="string" Value="[INSTALLFOLDER]$(GuiBin).exe,0" />
+          </RegistryKey>
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]$(GuiBin).exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- The CLI goes on the system PATH, so it works in any terminal after a restart. -->
+    <Component Id="CliExecutable" Directory="INSTALLFOLDER">
+      <File Id="CliExe" Source="$(BinDir)\$(CliName).exe" KeyPath="yes" />
+      <Environment Id="CliOnPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcut" Directory="DesktopFolder">
+      <Shortcut Id="DesktopShortcut" Name="$(AppName)" Target="[#GuiExe]" WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKLM" Key="Software\$(AppName)" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- The bundled sounds, folders and all, one component per file. Unlike the other paths, this
+         one starts at the folder of this file. -->
+    <ComponentGroup Id="Library" Directory="INSTALLFOLDER" Subdirectory="library">
+      <Files Include="..\library\**" />
+    </ComponentGroup>
+  </Fragment>
+</Wix>

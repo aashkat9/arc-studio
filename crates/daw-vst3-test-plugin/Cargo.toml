@@ -1,0 +1,36 @@
+[package]
+name = "daw-vst3-test-plugin"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# Also a cdylib, which the tests copy into a `.vst3` bundle.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+libloading.workspace = true
+serde_json.workspace = true
+vst3.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Not `workspace = true`: the workspace forbids unsafe code, and a module cannot lift that.
+# Keep these in step with `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+correctness = "deny"
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }

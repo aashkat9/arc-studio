@@ -1,0 +1,136 @@
+use std::fmt::Display;
+use std::io::{self, Write};
+
+use daw_model::{Clip, DeviceId, DeviceKind, Placement, ProjectState, TrackKind};
+
+/// A short human-readable summary. `daw inspect --json` prints everything.
+pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<()> {
+    writeln!(out, "sample rate  {} Hz", state.project_sample_rate)?;
+    for (tick, bpm) in state.tempo_map.points() {
+        writeln!(out, "tempo        {bpm} bpm from tick {tick}")?;
+    }
+    for (tick, signature) in state.time_signatures.points() {
+        writeln!(
+            out,
+            "time sig     {}/{} from tick {tick}",
+            signature.numerator, signature.denominator
+        )?;
+    }
+
+    writeln!(out, "tracks       {}", state.track_order.len())?;
+    for id in &state.track_order {
+        let track = &state.tracks[id];
+        writeln!(
+            out,
+            "  {id} {:?}  {} track, {} dB, pan {}{}{}, output {}",
+            track.name,
+            match track.kind {
+                TrackKind::Audio => "audio",
+                TrackKind::Instrument => "instrument",
+            },
+            track.gain_db,
+            track.pan,
+            flag(track.mute, ", muted"),
+            flag(track.solo, ", solo"),
+            track.output,
+        )?;
+        print_chain(out, state, "    ", &track.device_chain)?;
+    }
+    writeln!(
+        out,
+        "master       {} dB{}",
+        state.master.gain_db,
+        flag(state.master.mute, ", muted")
+    )?;
+    print_chain(out, state, "    ", &state.master.device_chain)?;
+
+    writeln!(out, "assets       {}", state.assets.len())?;
+    for (id, asset) in &state.assets {
+        writeln!(
+            out,
+            "  {id} {}  {} Hz, {} ch, {} frames",
+            asset.path, asset.sample_rate, asset.channels, asset.frames
+        )?;
+    }
+    writeln!(out, "clips        {}", state.clips.len())?;
+    for (id, clip) in &state.clips {
+        match clip {
+            Clip::Audio(audio) => writeln!(
+                out,
+                "  {id} asset {}  frames {}+{}, {} dB",
+                audio.asset, audio.source_start, audio.source_length, audio.gain_db
+            )?,
+            Clip::Midi(midi) => writeln!(
+                out,
+                "  {id} midi  {} ticks, {} notes, {} controller points",
+                midi.length,
+                midi.notes.len(),
+                midi.controllers.len()
+            )?,
+            Clip::Empty(empty) => {
+                writeln!(out, "  {id} empty  {} samples", empty.length_samples)?;
+            }
+        }
+    }
+    writeln!(out, "placements   {}", state.placements.len())?;
+    for (id, placement) in &state.placements {
+        writeln!(
+            out,
+            "  {id} clip {} on track {}  ticks {}..{}{}",
+            placement.clip,
+            placement.track,
+            placement.range.start,
+            placement.range.end,
+            offset_note(placement)
+        )?;
+    }
+    writeln!(out, "sends        {}", state.routing.sends.len())?;
+    for send in &state.routing.sends {
+        writeln!(
+            out,
+            "  track {} -> track {}  {} dB{}",
+            send.from_track,
+            send.to_bus,
+            send.gain_db,
+            flag(send.pre_fader, ", pre-fader")
+        )?;
+    }
+    Ok(())
+}
+
+fn print_chain(
+    out: &mut impl Write,
+    state: &ProjectState,
+    indent: &str,
+    chain: &[DeviceId],
+) -> io::Result<()> {
+    for id in chain {
+        let device = &state.devices[id];
+        write!(out, "{indent}device {id} {:?}", device.name)?;
+        if let DeviceKind::External(external) = &device.kind {
+            write!(out, " plugin {}", external.plugin_id)?;
+        }
+        writeln!(out, "{}", flag(device.bypassed, " (bypassed)"))?;
+    }
+    Ok(())
+}
+
+fn offset_note(placement: &Placement) -> String {
+    if placement.source_offset_ticks > 0 {
+        return format!(
+            ", starts {} ticks into the clip",
+            placement.source_offset_ticks
+        );
+    }
+    if placement.source_offset_samples == 0 {
+        return String::new();
+    }
+    format!(
+        ", starts {} samples into the clip",
+        placement.source_offset_samples
+    )
+}
+
+fn flag(on: bool, text: &'static str) -> impl Display {
+    if on { text } else { "" }
+}

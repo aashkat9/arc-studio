@@ -1,0 +1,196 @@
+//! Stereo level meters. A mixer strip has two bars on one dark well that rise from the bottom;
+//! the control bar has two wells, one above the other, that fill from the left. Each bar has a
+//! thin hold line.
+
+use iced::widget::canvas::{self, Canvas, Geometry, Path};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
+
+use crate::meter_ballistics::{ChannelMeter, StereoMeter, meter_fraction};
+use crate::theme;
+
+pub const METER_WIDTH: f32 = 16.0;
+const WELL_RADIUS: f32 = 3.0;
+const WELL_PADDING: f32 = 2.0;
+const BAR_WIDTH: f32 = 5.0;
+const BAR_GAP: f32 = 2.0;
+const BAR_RADIUS: f32 = 1.0;
+const HOLD_LINE_HEIGHT: f32 = 1.0;
+const HOLD_LINE_ALPHA: f32 = 0.7;
+
+pub struct Meter {
+    levels: StereoMeter,
+}
+
+pub fn meter<'a, Message: 'a>(levels: StereoMeter) -> Element<'a, Message> {
+    Canvas::new(Meter { levels })
+        .width(METER_WIDTH)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The length of the bar for `db` in a well `inner_length` long.
+fn bar_length(db: f32, inner_length: f32) -> f32 {
+    meter_fraction(db) * inner_length
+}
+
+fn hold_color() -> Color {
+    Color {
+        a: HOLD_LINE_ALPHA,
+        ..theme::TEXT
+    }
+}
+
+impl Meter {
+    fn draw_channel(
+        frame: &mut canvas::Frame,
+        channel: &ChannelMeter,
+        left: f32,
+        bottom: f32,
+        inner_height: f32,
+    ) {
+        let height = bar_length(channel.level_db, inner_height);
+        if height > 0.0 {
+            let bar = Path::rounded_rectangle(
+                Point::new(left, bottom - height),
+                Size::new(BAR_WIDTH, height),
+                BAR_RADIUS.into(),
+            );
+            frame.fill(&bar, theme::PLAY);
+        }
+        let hold = bar_length(channel.hold_db, inner_height);
+        if hold > 0.0 {
+            let line = Path::rectangle(
+                Point::new(left, bottom - hold),
+                Size::new(BAR_WIDTH, HOLD_LINE_HEIGHT),
+            );
+            frame.fill(&line, hold_color());
+        }
+    }
+}
+
+impl<Message> canvas::Program<Message> for Meter {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let well = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), WELL_RADIUS.into());
+        frame.fill(&well, theme::CANVAS);
+
+        let inner_height = bounds.height - 2.0 * WELL_PADDING;
+        let bottom = bounds.height - WELL_PADDING;
+        let left_x = WELL_PADDING;
+        let right_x = WELL_PADDING + BAR_WIDTH + BAR_GAP;
+        Self::draw_channel(&mut frame, &self.levels.left, left_x, bottom, inner_height);
+        Self::draw_channel(
+            &mut frame,
+            &self.levels.right,
+            right_x,
+            bottom,
+            inner_height,
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+pub const MASTER_METER_WIDTH: f32 = 120.0;
+const BAR_METER_BAR_HEIGHT: f32 = 5.0;
+const PEAK_BAR_ALPHA: f32 = 0.4;
+const BAR_METER_BAR_GAP: f32 = 2.0;
+pub const BAR_METER_HEIGHT: f32 = 2.0 * BAR_METER_BAR_HEIGHT + BAR_METER_BAR_GAP;
+
+pub struct StereoBarMeter {
+    levels: StereoMeter,
+}
+
+/// Two thin bars, one for each channel: the master readout in the control bar and the level
+/// of a track in the inspector.
+pub fn stereo_bar_meter<'a, Message: 'a>(
+    levels: StereoMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    Canvas::new(StereoBarMeter { levels })
+        .width(width)
+        .height(BAR_METER_HEIGHT)
+        .into()
+}
+
+impl<Message> canvas::Program<Message> for StereoBarMeter {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let rows = [
+            (&self.levels.left, 0.0),
+            (&self.levels.right, BAR_METER_BAR_HEIGHT + BAR_METER_BAR_GAP),
+        ];
+        for (channel, top) in rows {
+            let well = Path::rounded_rectangle(
+                Point::new(0.0, top),
+                Size::new(bounds.width, BAR_METER_BAR_HEIGHT),
+                BAR_RADIUS.into(),
+            );
+            frame.fill(&well, theme::CANVAS);
+            // The peak is the pale bar behind; the solid bar in front is the RMS level.
+            let peak_length = bar_length(channel.level_db, bounds.width);
+            if peak_length > 0.0 {
+                let bar = Path::rounded_rectangle(
+                    Point::new(0.0, top),
+                    Size::new(peak_length, BAR_METER_BAR_HEIGHT),
+                    BAR_RADIUS.into(),
+                );
+                frame.fill(
+                    &bar,
+                    Color {
+                        a: PEAK_BAR_ALPHA,
+                        ..theme::PLAY
+                    },
+                );
+            }
+            let rms_length = bar_length(self.levels.rms_db, bounds.width);
+            if rms_length > 0.0 {
+                let bar = Path::rounded_rectangle(
+                    Point::new(0.0, top),
+                    Size::new(rms_length, BAR_METER_BAR_HEIGHT),
+                    BAR_RADIUS.into(),
+                );
+                frame.fill(&bar, theme::PLAY);
+            }
+            let hold = bar_length(channel.hold_db, bounds.width);
+            if hold > 0.0 {
+                let line = Path::rectangle(
+                    Point::new((hold - HOLD_LINE_HEIGHT).max(0.0), top),
+                    Size::new(HOLD_LINE_HEIGHT, BAR_METER_BAR_HEIGHT),
+                );
+                frame.fill(&line, hold_color());
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meter_ballistics::METER_FLOOR_DB;
+
+    #[test]
+    fn a_bar_rises_from_nothing_at_the_floor_to_the_whole_well_at_full_scale() {
+        assert_eq!(bar_length(METER_FLOOR_DB, 100.0), 0.0);
+        assert_eq!(bar_length(0.0, 100.0), 100.0);
+        assert!((bar_length(-30.0, 100.0) - 50.0).abs() < 1e-4);
+    }
+}

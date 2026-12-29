@@ -1,0 +1,40 @@
+# Builds from the checked-out repo, which CI passes in as APP_SRC. The names come from
+# crates/daw-model/src/brand.rs through packaging/brand.sh.
+source "$APP_SRC/packaging/brand.sh"
+
+pkgname=$APP_ID
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Digital audio workstation for Linux and Windows"
+arch=('x86_64')
+url="https://github.com/aashkat9/arc-studio"
+license=('GPL-3.0-only')
+depends=('alsa-lib' 'dbus' 'gcc-libs' 'glibc' 'libpipewire' 'libxkbcommon' 'vulkan-icd-loader' 'wayland')
+makedepends=('cargo' 'clang')
+options=('!lto' '!debug')
+
+build() {
+  cd "$APP_SRC"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked -p daw-gui -p daw-cli
+}
+
+# Fills the @NAME@ placeholders of a packaging/linux template.
+fill_template() {
+  sed -e "s/@APP_NAME@/$APP_NAME/g" -e "s/@APP_ID@/$APP_ID/g" -e "s/@GUI_BIN@/$GUI_BIN/g" \
+    -e "s/@PROJECT_EXTENSION@/$PROJECT_EXTENSION/g" "$APP_SRC/packaging/linux/$1"
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/$GUI_BIN" "$pkgdir/usr/bin/$GUI_BIN"
+  install -Dm755 "$srcdir/target/release/$CLI_NAME" "$pkgdir/usr/bin/$CLI_NAME"
+  fill_template app.desktop.in | install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/$APP_ID.desktop"
+  fill_template mime.xml.in | install -Dm644 /dev/stdin "$pkgdir/usr/share/mime/packages/$APP_ID.xml"
+  install -Dm644 "$APP_SRC/packaging/linux/app.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/$APP_ID.png"
+  install -Dm644 "$APP_SRC/LICENSE" "$pkgdir/usr/share/licenses/$APP_ID/LICENSE"
+  install -Dm644 "$APP_SRC/crates/daw-gui/assets/InstrumentSans-OFL.txt" "$pkgdir/usr/share/licenses/$APP_ID/InstrumentSans-OFL.txt"
+  install -Dm644 "$APP_SRC/crates/daw-gui/assets/Lucide-LICENSE.txt" "$pkgdir/usr/share/licenses/$APP_ID/Lucide-LICENSE.txt"
+  install -Dm644 "$APP_SRC/crates/daw-vst3/THIRD_PARTY.md" "$pkgdir/usr/share/licenses/$APP_ID/THIRD_PARTY.md"
+  # The bundled sounds, where the app looks for them from /usr/bin.
+  (cd "$APP_SRC/library" && find . -type f -exec install -Dm644 {} "$pkgdir/usr/share/$APP_ID/library/{}" \;)
+}

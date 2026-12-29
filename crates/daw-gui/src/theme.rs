@@ -1,0 +1,601 @@
+//! Colour tokens, type styles and icons.
+
+use iced::theme::Palette;
+use iced::widget::{Space, Text, button, center, container, slider, text, text_input};
+use iced::{Background, Border, Color, Element, Font, Length, Padding, Theme, border, font};
+
+use crate::layout;
+
+pub const SANS_REGULAR: &[u8] = include_bytes!("../assets/InstrumentSans-Regular.ttf");
+pub const SANS_MEDIUM: &[u8] = include_bytes!("../assets/InstrumentSans-Medium.ttf");
+pub const SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/InstrumentSans-SemiBold.ttf");
+pub const LUCIDE: &[u8] = include_bytes!("../assets/lucide.ttf");
+
+/// The app's logo, for its window and the About dialog.
+pub const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+pub const ICON_SIZE: u32 = 64;
+const _: () = assert!(ICON_RGBA.len() == (ICON_SIZE * ICON_SIZE * 4) as usize);
+
+const SANS: font::Family = font::Family::Name("Instrument Sans");
+
+pub const BODY_FONT: Font = Font {
+    family: SANS,
+    weight: font::Weight::Medium,
+    ..Font::DEFAULT
+};
+pub const SEMIBOLD_FONT: Font = Font {
+    family: SANS,
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+pub(crate) const ICON_FONT: Font = Font::with_name("lucide");
+
+pub const CANVAS: Color = Color::from_rgb8(0x18, 0x19, 0x1B);
+pub const WINDOW: Color = Color::from_rgb8(0x1F, 0x20, 0x22);
+pub const PANEL: Color = Color::from_rgb8(0x29, 0x2A, 0x2D);
+pub const RAISED: Color = Color::from_rgb8(0x37, 0x39, 0x3D);
+pub const LINE: Color = Color::from_rgb8(0x3B, 0x3D, 0x41);
+pub const SUBTLE_LINE: Color = Color::from_rgb8(0x26, 0x27, 0x2A);
+pub const TEXT: Color = Color::from_rgb8(0xF1, 0xF1, 0xF2);
+pub const TEXT_MUTED: Color = Color::from_rgb8(0xA6, 0xA8, 0xAD);
+pub const MUTE: Color = Color::from_rgb8(0x63, 0xA4, 0xF4);
+pub const CYCLE: Color = Color::from_rgb8(0xE9, 0xC5, 0x48);
+pub const PLAY: Color = Color::from_rgb8(0x5C, 0xC9, 0x87);
+pub const RECORD: Color = Color::from_rgb8(0xF2, 0x55, 0x55);
+
+/// The one color left over from the tracks and states, so it only ever means "effect".
+pub const EFFECT: Color = Color::from_rgb8(0xEC, 0x86, 0xBE);
+pub const EFFECT_HEADER: Color = Color::from_rgb8(0x4A, 0x36, 0x43);
+pub const EFFECT_LINE: Color = Color::from_rgb8(0x8A, 0x56, 0x73);
+pub const EFFECT_BUTTON: Color = Color::from_rgb8(0x33, 0x29, 0x2F);
+pub const SPACING: f32 = 4.0;
+pub const TEXT_ON_COLOR: Color = Color::from_rgb8(0x14, 0x15, 0x16);
+/// The darkest grey, which the wireframes use for the 1 px lines between zones.
+pub const ZONE_LINE: Color = CANVAS;
+
+#[must_use]
+pub fn theme() -> Theme {
+    Theme::custom(
+        daw_model::brand::APP_NAME,
+        Palette {
+            background: CANVAS,
+            text: TEXT,
+            primary: PLAY,
+            success: PLAY,
+            warning: CYCLE,
+            danger: RECORD,
+        },
+    )
+}
+
+/// Text sizes. A dialog's title is the only text with its own.
+pub const DISPLAY_SIZE: f32 = 14.0;
+pub const HEADING_SIZE: f32 = 12.5;
+pub const BODY_SIZE: f32 = 12.0;
+pub const LABEL_SIZE: f32 = 11.5;
+pub const SMALL_SIZE: f32 = 10.5;
+/// An icon, and one inside a button with a label or a raised background.
+pub const GLYPH_SIZE: f32 = 15.0;
+pub const SMALL_GLYPH_SIZE: f32 = 13.0;
+
+pub fn title<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(content).size(22).font(SEMIBOLD_FONT)
+}
+
+pub fn heading<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(content).size(HEADING_SIZE).font(SEMIBOLD_FONT)
+}
+
+pub fn display<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(content).size(DISPLAY_SIZE).font(SEMIBOLD_FONT)
+}
+
+/// Right padding of a scrolling list, so its scrollbar does not cover the rows.
+pub const SCROLLBAR_ROOM: f32 = 10.0;
+
+pub fn body<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(content).size(BODY_SIZE)
+}
+
+pub fn label<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(content).size(LABEL_SIZE).color(TEXT_MUTED)
+}
+
+pub fn small<'a>(content: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(content).size(SMALL_SIZE).color(TEXT_MUTED)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    SkipBack,
+    Play,
+    Pause,
+    Repeat,
+    Undo,
+    Redo,
+    TriangleAlert,
+    FolderOpen,
+    Plus,
+    AudioWaveform,
+    AudioLines,
+    MousePointer,
+    Pencil,
+    Scissors,
+    Import,
+    Magnet,
+    PanelLeft,
+    PanelRight,
+    Check,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    X,
+    SlidersVertical,
+    Share,
+    Mic,
+    Piano,
+    ArrowLeftRight,
+    FolderPlus,
+    FilePlus,
+    FolderInput,
+}
+
+impl Icon {
+    pub(crate) fn glyph(self) -> char {
+        match self {
+            Icon::SkipBack => '\u{e15f}',
+            Icon::Play => '\u{e13c}',
+            Icon::Pause => '\u{e12e}',
+            Icon::Repeat => '\u{e146}',
+            Icon::Undo => '\u{e2a1}',
+            Icon::Redo => '\u{e2a0}',
+            Icon::TriangleAlert => '\u{e193}',
+            Icon::FolderOpen => '\u{e247}',
+            Icon::Plus => '\u{e13d}',
+            Icon::AudioWaveform => '\u{e55b}',
+            Icon::AudioLines => '\u{e55a}',
+            Icon::MousePointer => '\u{e1c3}',
+            Icon::Pencil => '\u{e1f9}',
+            Icon::Scissors => '\u{e14e}',
+            Icon::Import => '\u{e22f}',
+            Icon::Magnet => '\u{e2b5}',
+            Icon::PanelLeft => '\u{e12a}',
+            Icon::PanelRight => '\u{e431}',
+            Icon::Check => '\u{e06c}',
+            Icon::ChevronLeft => '\u{e06e}',
+            Icon::ChevronRight => '\u{e06f}',
+            Icon::ChevronDown => '\u{e06d}',
+            Icon::ChevronUp => '\u{e070}',
+            Icon::X => '\u{e1b2}',
+            Icon::SlidersVertical => '\u{e162}',
+            Icon::Share => '\u{e155}',
+            Icon::Mic => '\u{e118}',
+            Icon::Piano => '\u{e561}',
+            Icon::FolderPlus => '\u{e0d9}',
+            Icon::FilePlus => '\u{e0c9}',
+            Icon::FolderInput => '\u{e334}',
+            Icon::ArrowLeftRight => '\u{e24a}',
+        }
+    }
+}
+
+#[must_use]
+pub fn icon<'a>(icon: Icon) -> Text<'a> {
+    text(icon.glyph().to_string())
+        .font(ICON_FONT)
+        .size(GLYPH_SIZE)
+}
+
+pub fn zone(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        text_color: Some(TEXT),
+        ..container::Style::default()
+    }
+}
+
+/// A rounded panel with a 1 px outline: dropdown menus, dialogs and tooltips.
+pub fn card(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        text_color: Some(TEXT),
+        border: Border {
+            color: LINE,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A box with a fixed corner radius and no outline.
+pub fn rounded(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        text_color: Some(TEXT),
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// [`rounded`], with a line around it while `outline` names its color.
+pub fn filled_outline(
+    fill: Color,
+    outline: Option<Color>,
+    radius: f32,
+) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let mut style = rounded(fill, radius)(theme);
+        if let Some(color) = outline {
+            style.border.color = color;
+            style.border.width = 2.0;
+        }
+        style
+    }
+}
+
+/// Only the line of [`filled_outline`], around whatever is inside.
+pub fn outlined(outline: Option<Color>, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let mut style = filled_outline(Color::TRANSPARENT, outline, radius)(theme);
+        style.background = None;
+        style.text_color = None;
+        style
+    }
+}
+
+/// A row that looks like a [`flat_button`], for one that has to report its own presses.
+pub fn flat_row(active: bool, hovered: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let status = if hovered {
+            button::Status::Hovered
+        } else {
+            button::Status::Active
+        };
+        let style = flat_button(active)(theme, status);
+        container::Style {
+            background: style.background,
+            text_color: Some(style.text_color),
+            border: style.border,
+            ..container::Style::default()
+        }
+    }
+}
+
+/// A box rounded on its top corners only: the header of a card, whose bottom edge meets the
+/// card body.
+pub fn rounded_top(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        text_color: Some(TEXT),
+        border: Border {
+            radius: border::Radius {
+                top_left: radius,
+                top_right: radius,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A 1 px outline with no fill, laid over a selected card.
+pub fn outline(radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        border: Border {
+            color: LINE,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The 1 px line between two zones.
+#[must_use]
+pub fn rule_horizontal<'a, Message: 'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(zone(ZONE_LINE))
+        .into()
+}
+
+#[must_use]
+pub fn rule_vertical<'a, Message: 'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(1)
+        .height(Length::Fill)
+        .style(zone(ZONE_LINE))
+        .into()
+}
+
+/// The content of a fixed-height button, centred vertically.
+pub fn centered<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content).center_y(Length::Fill).into()
+}
+
+/// A square button with a centred icon.
+pub fn icon_button<'a, Message: Clone + 'a>(
+    icon_name: Icon,
+    style: impl Fn(&Theme, button::Status) -> button::Style + 'a,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    sized_icon_button(layout::ICON_BUTTON_SIZE, icon_name, style, on_press)
+}
+
+/// The smaller one in a device's card.
+pub fn card_icon_button<'a, Message: Clone + 'a>(
+    icon_name: Icon,
+    style: impl Fn(&Theme, button::Status) -> button::Style + 'a,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    sized_icon_button(layout::CARD_ICON_BUTTON_SIZE, icon_name, style, on_press)
+}
+
+fn sized_icon_button<'a, Message: Clone + 'a>(
+    size: f32,
+    icon_name: Icon,
+    style: impl Fn(&Theme, button::Status) -> button::Style + 'a,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    button(center(icon(icon_name)))
+        .width(size)
+        .height(size)
+        .padding(0)
+        .style(style)
+        .on_press_maybe(on_press)
+        .into()
+}
+
+/// A button with no outline: every style below but the outlined chain slot.
+fn button_style(background: Option<Color>, text_color: Color, radius: f32) -> button::Style {
+    button::Style {
+        background: background.map(Background::Color),
+        text_color,
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A flat button; `active` paints it raised, for toggles and the selected row.
+pub fn flat_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = match (active, status) {
+            (true, _) => Some(RAISED),
+            (false, button::Status::Hovered | button::Status::Pressed) => Some(RAISED),
+            (false, _) => None,
+        };
+        let text_color = match status {
+            button::Status::Disabled => TEXT_MUTED,
+            _ => TEXT,
+        };
+        button_style(background, text_color, 6.0)
+    }
+}
+
+/// A tab of the dock bar: raised while it is the open one, muted otherwise.
+pub fn dock_tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, text_color) = match (active, status) {
+            (true, _) => (Some(RAISED), TEXT),
+            (false, button::Status::Hovered | button::Status::Pressed) => (None, TEXT),
+            (false, _) => (None, TEXT_MUTED),
+        };
+        button_style(background, text_color, 4.0)
+    }
+}
+
+/// A row of the inspector's device chain: raised, with a light outline while its device is
+/// the selected one.
+pub fn chain_slot(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let border_color = match (selected, status) {
+            (true, _) => TEXT,
+            (false, button::Status::Hovered | button::Status::Pressed) => LINE,
+            (false, _) => RAISED,
+        };
+        button::Style {
+            background: Some(Background::Color(RAISED)),
+            text_color: TEXT,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A transport button: filled with `fill` while it is on, raised on hover otherwise.
+pub fn transport_button(
+    active: bool,
+    fill: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = match (active, status) {
+            (true, _) => Some(fill),
+            (false, button::Status::Hovered | button::Status::Pressed) => Some(RAISED),
+            (false, _) => None,
+        };
+        let text_color = match status {
+            button::Status::Disabled => Color { a: 0.4, ..TEXT },
+            _ => TEXT,
+        };
+        button_style(background, text_color, 6.0)
+    }
+}
+
+/// The play button: always filled light green, stronger while playing or under the pointer.
+pub fn play_button(playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let lit = playing || matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let alpha = if lit { 0.4 } else { 0.22 };
+        button_style(Some(Color { a: alpha, ..PLAY }), TEXT, 6.0)
+    }
+}
+
+/// The filled call-to-action button of a dialog: light fill, dark text.
+#[must_use]
+pub fn primary_button(_: &Theme, status: button::Status) -> button::Style {
+    let (fill, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            (Color { a: 0.85, ..TEXT }, TEXT_ON_COLOR)
+        }
+        button::Status::Disabled => (
+            Color { a: 0.3, ..TEXT },
+            Color {
+                a: 0.5,
+                ..TEXT_ON_COLOR
+            },
+        ),
+        button::Status::Active => (TEXT, TEXT_ON_COLOR),
+    };
+    button_style(Some(fill), text_color, 6.0)
+}
+
+/// A call to action filled with a track color.
+pub fn accent_button(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let alpha = match status {
+            button::Status::Active => 1.0,
+            button::Status::Hovered | button::Status::Pressed => 0.85,
+            button::Status::Disabled => 0.3,
+        };
+        button_style(Some(Color { a: alpha, ..color }), TEXT_ON_COLOR, 6.0)
+    }
+}
+
+/// A small on/off button such as mute or solo; `color` fills it while it is on and `rest`
+/// is its colour while it is off.
+pub fn toggle_button(
+    active: bool,
+    color: Color,
+    rest: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, text_color) = match (active, status) {
+            (true, _) => (color, TEXT_ON_COLOR),
+            (false, button::Status::Hovered | button::Status::Pressed) => (LINE, TEXT),
+            (false, _) => (rest, TEXT_MUTED),
+        };
+        button_style(Some(background), text_color, 4.0)
+    }
+}
+
+/// A button with its own resting color, lightened under the pointer.
+pub fn filled_button(color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = match status {
+            button::Status::Hovered | button::Status::Pressed => LINE,
+            _ => color,
+        };
+        button_style(Some(background), TEXT, 4.0)
+    }
+}
+
+/// A filter pill: light while it is the chosen one.
+pub fn chip(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, text_color) = match (active, status) {
+            (true, _) => (TEXT, TEXT_ON_COLOR),
+            (false, button::Status::Hovered | button::Status::Pressed) => (LINE, TEXT),
+            (false, _) => (RAISED, TEXT),
+        };
+        button_style(Some(background), text_color, 12.0)
+    }
+}
+
+/// A title in the menu bar: muted until its menu is open.
+pub fn menu_title(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let active = open || matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let background = open.then_some(RAISED);
+        let text_color = match (active, status) {
+            (_, button::Status::Disabled) => Color {
+                a: 0.4,
+                ..TEXT_MUTED
+            },
+            (true, _) => TEXT,
+            (false, _) => TEXT_MUTED,
+        };
+        button_style(background, text_color, 5.0)
+    }
+}
+
+/// A row in a dropdown menu.
+#[must_use]
+pub fn menu_item(_: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => Some(WINDOW),
+        _ => None,
+    };
+    let text_color = match status {
+        button::Status::Disabled => Color { a: 0.4, ..TEXT },
+        _ => TEXT,
+    };
+    button_style(background, text_color, 5.0)
+}
+
+/// A 4 px rail with a muted filled part, `rest` after the handle, and a 12 px white handle.
+pub fn thin_slider(rest: Color) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_, _| slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(TEXT_MUTED), Background::Color(rest)),
+            width: 4.0,
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 6.0 },
+            background: Background::Color(TEXT),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// Padding of a closed dropdown: room above and below the value, and on the left of it. The
+/// icon sits flush right.
+pub const PICKER_PADDING: Padding = Padding {
+    top: 4.0,
+    right: 0.0,
+    bottom: 4.0,
+    left: 10.0,
+};
+
+/// A value shown in the display box, which is not outlined until it is being edited.
+#[must_use]
+pub fn display_input(_: &Theme, status: text_input::Status) -> text_input::Style {
+    let border = match status {
+        text_input::Status::Focused { .. } => Border {
+            color: LINE,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        _ => Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+    };
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border,
+        icon: TEXT_MUTED,
+        placeholder: TEXT_MUTED,
+        value: TEXT,
+        selection: Color { a: 0.35, ..PLAY },
+    }
+}

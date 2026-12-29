@@ -1,0 +1,50 @@
+[package]
+name = "daw-audio"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+assert_no_alloc.workspace = true
+audioadapter-buffers.workspace = true
+cpal.workspace = true
+daw-dsp.workspace = true
+daw-math.workspace = true
+daw-model.workspace = true
+daw-plugin-host.workspace = true
+hound.workspace = true
+no_denormals.workspace = true
+realfft.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+triple_buffer.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Realtime priority through rtkit, where it cannot be set directly. Needs libdbus.
+audio_thread_priority = "0.35.1"
+libc = "0.2"
+
+# WASAPI only. On Linux, src/device/realtime.rs raises the priority: cpal would always use rtkit.
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true, features = ["realtime"] }
+
+# Not `workspace = true`: the workspace forbids unsafe code, but src/denormals.rs and
+# src/device/realtime.rs need it. Keep these in step with `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+correctness = "deny"
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+daw-clap-test-plugin.workspace = true
+daw-test-plugins.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,15 @@
+/target
+/.delta
+
+# Symlinks into the private repo, made by its link.fish. No slash at the end: with one, git ignores
+# only real folders, and would add the links.
+/.claude/plans
+/.claude/plan_impl_notes
+/docs/design
+/docs/design_docs
+/docs/MVP
+/docs/code_evalutation
+/CLAUDE.local.md
+
+# Claude Code settings for one computer.
+/.claude/settings.local.json

@@ -1,0 +1,1094 @@
+//! The clap definitions. Every project edit is one leaf subcommand that maps onto one
+//! `EditCommand`; the model crate itself knows nothing about clap.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use daw_core::catalog_plugin;
+use daw_model::{
+    ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind, DeviceTarget,
+    DrumKit, EditCommand, ExternalDevice, GainParams, MonitorMode, NoteId, OutputTarget, ParamId,
+    ParametricEqParams, PlacementId, PluginFormat, StockDevice, SynthParams, Tick, TrackId,
+    TrackInput, TrackKind,
+};
+
+/// The environment variable that names the project file. A test checks it matches
+/// `brand::CLI_NAME`, because clap needs it as a literal.
+pub const PROJECT_ENV: &str = "ARC_PROJECT";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = daw_model::brand::CLI_NAME,
+    version,
+    about = "Edit a project without the GUI"
+)]
+pub struct Cli {
+    /// The project file
+    #[arg(short, long, env = PROJECT_ENV, global = true)]
+    pub project: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a new, empty project file
+    New {
+        #[arg(long, default_value_t = DEFAULT_SAMPLE_RATE)]
+        sample_rate: u32,
+        #[arg(long, default_value_t = DEFAULT_BPM)]
+        bpm: f64,
+    },
+    /// Print the project. Read-only, so it works while the GUI has the project open
+    Inspect {
+        /// Print the full project.json instead of a summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a JSON script of commands, all or nothing
+    ///
+    /// The script is an array of command objects such as
+    /// {"cmd":"track_add","name":"Drums","bind":"$drums"}. A "bind" names the ID the command
+    /// creates, and any later string value equal to that name is replaced by the ID. Every
+    /// other string starting with "$" is read as an alias; write "$$" for a literal "$" (so
+    /// "$$cash" stores "$cash"). {"cmd":"undo"} and {"cmd":"redo"} step
+    /// through this script's own history. If any entry fails, nothing is saved.
+    Batch { script: PathBuf },
+    /// Render the whole project to a 32-bit float stereo WAV. Read-only, so it works while the
+    /// GUI has the project open
+    Render {
+        /// The WAV file to write
+        #[arg(long)]
+        out: PathBuf,
+        /// Load no third-party plugins: the file is rendered without them
+        #[arg(long)]
+        no_plugins: bool,
+    },
+    /// Write a MIDI clip to a .mid file. Read-only, like `render`
+    ExportMidi {
+        clip: ClipId,
+        /// The .mid file to write
+        out: PathBuf,
+    },
+    /// Play the project through the sound card. Read-only, so it works while the GUI has the
+    /// project open. Press Ctrl+C to stop
+    Play {
+        /// Start at this tick
+        #[arg(long, default_value_t = 0)]
+        from: u64,
+        /// Repeat a range of ticks, written START..END
+        #[arg(long = "loop", value_name = "START..END")]
+        loop_range: Option<String>,
+        /// The audio host, such as `alsa`, `pipewire` or `wasapi`
+        #[arg(long)]
+        host: Option<String>,
+        /// The output device's name, from `devices`
+        #[arg(long)]
+        device: Option<String>,
+        /// Frames per sound card buffer
+        #[arg(long, default_value_t = 128)]
+        buffer: u32,
+        /// Load no third-party plugins: they are left out of playback
+        #[arg(long)]
+        no_plugins: bool,
+    },
+    /// Record the armed tracks from the sound card input, adding the takes to the project.
+    /// Press Enter to stop, or pass --seconds. Each track needs an input: see `track input`
+    Record {
+        /// A track to record. Repeat the flag for more tracks
+        #[arg(long = "track", required = true)]
+        tracks: Vec<TrackId>,
+        /// Start at this tick
+        #[arg(long, default_value_t = 0)]
+        from: u64,
+        /// Stop after this many seconds instead of waiting for Enter
+        #[arg(long)]
+        seconds: Option<f64>,
+        /// The audio host, such as `alsa`, `pipewire` or `wasapi`
+        #[arg(long)]
+        host: Option<String>,
+        /// The output device's name, from `devices`
+        #[arg(long)]
+        device: Option<String>,
+        /// The input device's name, from `devices --input`. Defaults to the host's default
+        #[arg(long)]
+        input_device: Option<String>,
+        /// Frames per sound card buffer
+        #[arg(long, default_value_t = 128)]
+        buffer: u32,
+    },
+    /// List the output devices, or the input devices with --input. Needs no project
+    Devices {
+        /// The audio host, such as `alsa`, `pipewire` or `wasapi`
+        #[arg(long)]
+        host: Option<String>,
+        /// List the input devices instead
+        #[arg(long)]
+        input: bool,
+    },
+    /// Find and describe the installed plugins. Needs no project
+    #[command(subcommand)]
+    Plugin(PluginCommands),
+    /// Look at the sounds that ship with the app. Needs no project
+    #[command(subcommand)]
+    Library(LibraryCommands),
+    /// Restore the autosave that is newer than the last save, then save it
+    Recover {
+        /// Set the pending autosaves aside instead, so the project can be edited again without
+        /// restoring them
+        #[arg(long)]
+        discard: bool,
+    },
+    #[command(flatten)]
+    Edit(EditCommands),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EditCommands {
+    /// Set the tempo from a tick on
+    Tempo {
+        bpm: f64,
+        #[arg(long, default_value_t = Tick(0))]
+        at: Tick,
+    },
+    /// Set the time signature from a tick on
+    TimeSignature {
+        numerator: u8,
+        denominator: u8,
+        #[arg(long, default_value_t = Tick(0))]
+        at: Tick,
+    },
+    /// Add, remove, reorder and mix tracks
+    #[command(subcommand)]
+    Track(TrackCommands),
+    /// Mix the master track
+    #[command(subcommand)]
+    Master(MasterCommands),
+    /// Import and edit clips
+    #[command(subcommand)]
+    Clip(ClipCommands),
+    /// Edit the notes of a MIDI clip
+    #[command(subcommand)]
+    Note(NoteCommands),
+    /// Edit the controller points of a MIDI clip
+    #[command(subcommand)]
+    Cc(CcCommands),
+    /// Put clips on the timeline
+    #[command(subcommand)]
+    Place(PlaceCommands),
+    /// Add, reorder and set up devices
+    #[command(subcommand)]
+    Device(DeviceCommands),
+    /// Route a track to a bus with a send
+    #[command(subcommand)]
+    Send(SendCommands),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrackCommands {
+    Add {
+        #[arg(long)]
+        name: String,
+        /// `master`, or the ID of a track to use as a bus
+        #[arg(long, default_value_t = OutputTarget::Master)]
+        output: OutputTarget,
+        /// What the track is for
+        #[arg(long, value_enum, default_value_t = TrackKindArg::Audio)]
+        kind: TrackKindArg,
+    },
+    Remove {
+        track: TrackId,
+    },
+    Rename {
+        track: TrackId,
+        name: String,
+    },
+    /// Move a track to a position in the track list, counting from 0
+    Move {
+        track: TrackId,
+        index: usize,
+    },
+    Mixer {
+        track: TrackId,
+        #[arg(long, allow_negative_numbers = true)]
+        gain_db: Option<f32>,
+        #[arg(long, allow_negative_numbers = true)]
+        pan: Option<f32>,
+        #[arg(long)]
+        mute: Option<bool>,
+        #[arg(long)]
+        solo: Option<bool>,
+    },
+    /// Route a track to `master` or to another track
+    Output {
+        track: TrackId,
+        output: OutputTarget,
+    },
+    /// Choose the sound card input channels that feed a track, counting from 0
+    Input {
+        track: TrackId,
+        /// The first channel
+        #[arg(long, required_unless_present = "none")]
+        channel: Option<u16>,
+        /// Use this channel and the next one as left and right
+        #[arg(long, conflicts_with = "none")]
+        stereo: bool,
+        /// Remove the track's input
+        #[arg(long)]
+        none: bool,
+    },
+    /// Choose when a track plays its input: `off`, `auto` (while armed and not playing) or `on`
+    Monitor {
+        track: TrackId,
+        #[arg(value_enum)]
+        mode: MonitorChoice,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum MonitorChoice {
+    Off,
+    Auto,
+    On,
+}
+
+impl From<MonitorChoice> for MonitorMode {
+    fn from(choice: MonitorChoice) -> Self {
+        match choice {
+            MonitorChoice::Off => MonitorMode::Off,
+            MonitorChoice::Auto => MonitorMode::Auto,
+            MonitorChoice::On => MonitorMode::On,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MasterCommands {
+    Mixer {
+        #[arg(long, allow_negative_numbers = true)]
+        gain_db: Option<f32>,
+        #[arg(long)]
+        mute: Option<bool>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClipCommands {
+    /// Copy an audio file into the project file and make a clip of it. Prints the clip ID
+    Import {
+        file: PathBuf,
+    },
+    /// Make a MIDI clip from a .mid file. Prints the clip ID
+    ImportMidi {
+        file: PathBuf,
+    },
+    /// Make an empty MIDI clip. Prints the clip ID
+    AddMidi {
+        /// How long it is, in ticks (960 per quarter note)
+        length: Tick,
+    },
+    /// Change how long a MIDI clip is. Notes past the end are kept but do not play
+    SetLength {
+        clip: ClipId,
+        /// The new length in ticks
+        length: Tick,
+    },
+    /// Limit a clip to a range of its source, in source frames
+    Trim {
+        clip: ClipId,
+        start: u64,
+        length: u64,
+    },
+    Gain {
+        clip: ClipId,
+        #[arg(allow_negative_numbers = true)]
+        gain_db: f32,
+    },
+    Remove {
+        clip: ClipId,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NoteCommands {
+    /// Add a note. Prints the note ID
+    Add {
+        clip: ClipId,
+        /// Ticks after the clip's start (960 per quarter note)
+        start: Tick,
+        /// How long it sounds, in ticks
+        length: Tick,
+        /// The MIDI key, 0 to 127. Middle C is 60
+        pitch: u8,
+        /// How hard the key is struck, 1 to 127
+        #[arg(long, default_value_t = 100)]
+        velocity: u8,
+        /// The MIDI channel, 0 to 15
+        #[arg(long, default_value_t = 0)]
+        channel: u8,
+    },
+    /// Change a note. A setting left out keeps its value. `inspect --json` shows the note IDs
+    Set {
+        clip: ClipId,
+        note: NoteId,
+        /// Ticks after the clip's start
+        #[arg(long)]
+        start: Option<Tick>,
+        /// How long it sounds, in ticks
+        #[arg(long)]
+        length: Option<Tick>,
+        /// The MIDI key, 0 to 127
+        #[arg(long)]
+        pitch: Option<u8>,
+        /// 1 to 127
+        #[arg(long)]
+        velocity: Option<u8>,
+        /// The MIDI channel, 0 to 15
+        #[arg(long)]
+        channel: Option<u8>,
+    },
+    Remove {
+        clip: ClipId,
+        note: NoteId,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CcCommands {
+    /// Set a controller's value from a tick on, replacing a point already there
+    Set {
+        clip: ClipId,
+        /// Ticks after the clip's start (960 per quarter note)
+        tick: Tick,
+        /// The controller number, 0 to 127. The sustain pedal is 64
+        controller: u8,
+        /// The value, 0 to 127
+        value: u8,
+        /// The MIDI channel, 0 to 15
+        #[arg(long, default_value_t = 0)]
+        channel: u8,
+    },
+    /// Remove a controller point
+    Remove {
+        clip: ClipId,
+        /// Ticks after the clip's start
+        tick: Tick,
+        controller: u8,
+        /// The MIDI channel, 0 to 15
+        #[arg(long, default_value_t = 0)]
+        channel: u8,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlaceCommands {
+    /// Put a clip on a track. Prints the placement ID
+    Add {
+        clip: ClipId,
+        track: TrackId,
+        /// Start position in ticks (960 per quarter note)
+        start: Tick,
+        /// End position in ticks. Defaults to the end of the whole clip
+        #[arg(long)]
+        end: Option<Tick>,
+    },
+    Move {
+        placement: PlacementId,
+        start: Tick,
+        #[arg(long)]
+        track: Option<TrackId>,
+    },
+    Remove {
+        placement: PlacementId,
+    },
+    /// Move a placement's edges. Edges stop at the clip's own audio; a MIDI clip loops instead
+    Resize {
+        placement: PlacementId,
+        start: Tick,
+        end: Tick,
+    },
+    /// Cut placements in two at a tick. Prints the ID of the last new half
+    Split {
+        /// The tick to cut at
+        at: Tick,
+        #[arg(required = true)]
+        placements: Vec<PlacementId>,
+    },
+    /// Place another use of a placement's clip. Prints the new placement ID
+    Duplicate {
+        placement: PlacementId,
+        track: TrackId,
+        start: Tick,
+    },
+    /// Place a new empty clip that makes no sound. Prints the placement ID
+    AddEmpty {
+        track: TrackId,
+        start: Tick,
+        end: Tick,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum TrackKindArg {
+    Audio,
+    Instrument,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EffectKind {
+    Gain,
+    Eq,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GeneratorKind {
+    Synth,
+    DrumKit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LibraryCommands {
+    /// List every sound, by kit and category
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginCommands {
+    /// Look for plugins and read the new and changed ones
+    Scan {
+        /// Read every plugin file again, the blocked ones included
+        #[arg(long)]
+        force: bool,
+    },
+    /// List the plugins the last scan found
+    List {
+        #[arg(long)]
+        kind: Option<PluginKind>,
+        #[arg(long)]
+        format: Option<FormatChoice>,
+        /// Print everything about each plugin as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one plugin's ports and parameters
+    Inspect {
+        /// The plugin's ID, from `plugin list`
+        plugin_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PluginKind {
+    Effect,
+    Generator,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FormatChoice {
+    Clap,
+    Vst3,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommands {
+    /// Add an effect to a track's chain, or to the master. Prints the device ID
+    #[command(
+        override_usage = "arc device insert <TARGET> <KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>>"
+    )]
+    Insert {
+        /// `master`, or a track ID
+        target: DeviceTarget,
+        #[command(flatten)]
+        effect: EffectChoice,
+        /// Position in the chain, counting from 0. Defaults to the end
+        #[arg(long)]
+        index: Option<usize>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Remove {
+        device: DeviceId,
+    },
+    /// Swap an instrument track's generator for a new one. Prints the device ID
+    #[command(
+        override_usage = "arc device change <TRACK> <KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>>"
+    )]
+    Change {
+        track: TrackId,
+        #[command(flatten)]
+        generator: GeneratorChoice,
+    },
+    /// Move a device to a position in its own chain
+    Move {
+        device: DeviceId,
+        index: usize,
+    },
+    Bypass {
+        device: DeviceId,
+        bypassed: bool,
+    },
+    Rename {
+        device: DeviceId,
+        name: String,
+    },
+    /// Set one parameter, e.g. `device set 7 eq.2.freq_hz 1200` or `device set 5 gain.gain_db -6`
+    Set {
+        device: DeviceId,
+        param: ParamId,
+        #[arg(allow_negative_numbers = true)]
+        value: f64,
+    },
+    /// List a device's parameters with their values and ranges
+    Params {
+        device: DeviceId,
+    },
+    /// Show a plugin parameter, e.g. `plugin.3`, as a knob on the device's card
+    Pin {
+        device: DeviceId,
+        param: ParamId,
+    },
+    /// Take a plugin parameter off the device's card
+    Unpin {
+        device: DeviceId,
+        param: ParamId,
+    },
+    /// Read or replace the state a plugin starts from
+    #[command(subcommand)]
+    State(StateCommands),
+    /// Fill or empty one pad of a Drum Kit
+    #[command(subcommand)]
+    Pad(PadCommands),
+    /// Put a whole kit on a Drum Kit's pads
+    #[command(subcommand)]
+    Kit(KitCommands),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LayerCommands {
+    /// Copy a sound into the project and add it as the hardest layer
+    Add {
+        device: DeviceId,
+        note: u8,
+        file: PathBuf,
+        /// The softest velocity that plays it; by default the upper half of the hardest layer
+        #[arg(long)]
+        from: Option<u8>,
+    },
+    /// Remove one layer
+    Remove {
+        device: DeviceId,
+        note: u8,
+        layer: usize,
+    },
+    /// Exchange the sounds of two layers, keeping the velocity ranges
+    Move {
+        device: DeviceId,
+        note: u8,
+        layer: usize,
+        to: usize,
+    },
+    /// Set the softest velocity that plays a layer above the softest
+    Split {
+        device: DeviceId,
+        note: u8,
+        layer: usize,
+        velocity: u8,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PadCommands {
+    /// Exchange two pads; onto an empty pad it moves
+    Swap {
+        device: DeviceId,
+        from: u8,
+        to: u8,
+    },
+    /// Edit the velocity layers of a filled pad. Layer 0 is the softest
+    #[command(subcommand)]
+    Layer(LayerCommands),
+    /// Copy a sound into the project and put it on the pad that `note` plays
+    Set {
+        device: DeviceId,
+        note: u8,
+        file: PathBuf,
+    },
+    Clear {
+        device: DeviceId,
+        note: u8,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KitCommands {
+    /// Replace the pads with the kit in a folder, as its `kit.json` lays it out
+    Load { device: DeviceId, folder: PathBuf },
+}
+
+/// A built-in effect or an installed plugin.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct EffectChoice {
+    kind: Option<EffectKind>,
+    /// An installed plugin's ID, from `plugin list`
+    #[arg(long, value_name = "PLUGIN_ID")]
+    clap: Option<String>,
+    /// An installed VST3 plugin's class ID, from `plugin list`
+    #[arg(long, value_name = "CLASS_ID")]
+    vst3: Option<String>,
+}
+
+/// A built-in generator or an installed plugin.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct GeneratorChoice {
+    kind: Option<GeneratorKind>,
+    /// An installed plugin's ID, from `plugin list`
+    #[arg(long, value_name = "PLUGIN_ID")]
+    clap: Option<String>,
+    /// An installed VST3 plugin's class ID, from `plugin list`
+    #[arg(long, value_name = "CLASS_ID")]
+    vst3: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StateCommands {
+    /// Write the device's saved state to a file
+    Export { device: DeviceId, file: PathBuf },
+    /// Load a state file into the device
+    Import { device: DeviceId, file: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SendCommands {
+    Add {
+        from: TrackId,
+        to: TrackId,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        gain_db: f32,
+        #[arg(long)]
+        pre_fader: bool,
+    },
+    Remove {
+        from: TrackId,
+        to: TrackId,
+    },
+    /// Change a send that already exists. A setting left out keeps its value.
+    Set {
+        from: TrackId,
+        to: TrackId,
+        #[arg(long, allow_negative_numbers = true)]
+        gain_db: Option<f32>,
+        #[arg(long)]
+        pre_fader: Option<bool>,
+    },
+}
+
+impl EditCommands {
+    /// # Errors
+    ///
+    /// Fails when the command names a plugin that is not in the catalog.
+    pub fn into_edit_command(self) -> Result<EditCommand> {
+        let command = match self {
+            EditCommands::Tempo { bpm, at } => EditCommand::SetTempo { tick: at, bpm },
+            EditCommands::TimeSignature {
+                numerator,
+                denominator,
+                at,
+            } => EditCommand::SetTimeSignature {
+                tick: at,
+                numerator,
+                denominator,
+            },
+            EditCommands::Track(command) => command.into_edit_command(),
+            EditCommands::Master(MasterCommands::Mixer { gain_db, mute }) => {
+                EditCommand::MasterSetMixer { gain_db, mute }
+            }
+            EditCommands::Clip(command) => command.into_edit_command(),
+            EditCommands::Note(command) => command.into_edit_command(),
+            EditCommands::Cc(command) => command.into_edit_command(),
+            EditCommands::Place(command) => command.into_edit_command(),
+            EditCommands::Device(command) => return command.into_edit_command(),
+            EditCommands::Send(command) => command.into_edit_command(),
+        };
+        Ok(command)
+    }
+}
+
+impl TrackCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            TrackCommands::Add { name, output, kind } => EditCommand::TrackAdd {
+                name,
+                output,
+                kind: match kind {
+                    TrackKindArg::Audio => TrackKind::Audio,
+                    TrackKindArg::Instrument => TrackKind::Instrument,
+                },
+            },
+            TrackCommands::Remove { track } => EditCommand::TrackRemove { track },
+            TrackCommands::Rename { track, name } => EditCommand::TrackRename { track, name },
+            TrackCommands::Move { track, index } => EditCommand::TrackMove { track, index },
+            TrackCommands::Mixer {
+                track,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            } => EditCommand::TrackSetMixer {
+                track,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            },
+            TrackCommands::Output { track, output } => {
+                EditCommand::TrackSetOutput { track, output }
+            }
+            TrackCommands::Input {
+                track,
+                channel,
+                stereo,
+                none,
+            } => {
+                let input = match (none, channel) {
+                    (false, Some(first_channel)) => Some(TrackInput {
+                        first_channel,
+                        stereo,
+                    }),
+                    _ => None,
+                };
+                EditCommand::TrackSetInput { track, input }
+            }
+            TrackCommands::Monitor { track, mode } => EditCommand::TrackSetMonitor {
+                track,
+                mode: mode.into(),
+            },
+        }
+    }
+}
+
+impl ClipCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            ClipCommands::Import { file } => EditCommand::ClipImport { path: file },
+            ClipCommands::ImportMidi { file } => EditCommand::MidiImport { path: file },
+            ClipCommands::AddMidi { length } => EditCommand::MidiClipAdd { length },
+            ClipCommands::SetLength { clip, length } => {
+                EditCommand::MidiClipSetLength { clip, length }
+            }
+            ClipCommands::Trim {
+                clip,
+                start,
+                length,
+            } => EditCommand::ClipSetTrim {
+                clip,
+                source_start: start,
+                source_length: length,
+            },
+            ClipCommands::Gain { clip, gain_db } => EditCommand::ClipSetGain { clip, gain_db },
+            ClipCommands::Remove { clip } => EditCommand::ClipRemove { clip },
+        }
+    }
+}
+
+impl NoteCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            NoteCommands::Add {
+                clip,
+                start,
+                length,
+                pitch,
+                velocity,
+                channel,
+            } => EditCommand::MidiNoteAdd {
+                clip,
+                start,
+                length,
+                pitch,
+                velocity,
+                channel,
+            },
+            NoteCommands::Set {
+                clip,
+                note,
+                start,
+                length,
+                pitch,
+                velocity,
+                channel,
+            } => EditCommand::MidiNoteSet {
+                clip,
+                note,
+                start,
+                length,
+                pitch,
+                velocity,
+                channel,
+            },
+            NoteCommands::Remove { clip, note } => EditCommand::MidiNoteRemove { clip, note },
+        }
+    }
+}
+
+impl CcCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            CcCommands::Set {
+                clip,
+                tick,
+                controller,
+                value,
+                channel,
+            } => EditCommand::MidiControllerSet {
+                clip,
+                tick,
+                channel,
+                controller,
+                value,
+            },
+            CcCommands::Remove {
+                clip,
+                tick,
+                controller,
+                channel,
+            } => EditCommand::MidiControllerRemove {
+                clip,
+                tick,
+                channel,
+                controller,
+            },
+        }
+    }
+}
+
+impl PlaceCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            PlaceCommands::Add {
+                clip,
+                track,
+                start,
+                end,
+            } => EditCommand::PlacementAdd {
+                clip,
+                track,
+                start,
+                end,
+            },
+            PlaceCommands::Move {
+                placement,
+                start,
+                track,
+            } => EditCommand::PlacementMove {
+                placement,
+                start,
+                track,
+            },
+            PlaceCommands::Remove { placement } => EditCommand::PlacementRemove { placement },
+            PlaceCommands::Resize {
+                placement,
+                start,
+                end,
+            } => EditCommand::PlacementResize {
+                placement,
+                start,
+                end,
+            },
+            PlaceCommands::Split { at, placements } => {
+                EditCommand::PlacementSplit { placements, at }
+            }
+            PlaceCommands::Duplicate {
+                placement,
+                track,
+                start,
+            } => EditCommand::PlacementDuplicate {
+                placement,
+                track,
+                start,
+            },
+            PlaceCommands::AddEmpty { track, start, end } => {
+                EditCommand::PlacementAddEmpty { track, start, end }
+            }
+        }
+    }
+}
+
+impl DeviceCommands {
+    fn into_edit_command(self) -> Result<EditCommand> {
+        let command = match self {
+            DeviceCommands::Insert {
+                target,
+                effect,
+                index,
+                name,
+            } => EditCommand::DeviceInsert {
+                target,
+                index,
+                name,
+                device: effect.new_device()?,
+            },
+            DeviceCommands::Remove { device } => EditCommand::DeviceRemove { device },
+            DeviceCommands::Change { track, generator } => EditCommand::GeneratorReplace {
+                track,
+                device: generator.new_device()?,
+            },
+            DeviceCommands::Move { device, index } => EditCommand::DeviceMove { device, index },
+            DeviceCommands::Bypass { device, bypassed } => {
+                EditCommand::DeviceSetBypass { device, bypassed }
+            }
+            DeviceCommands::Rename { device, name } => EditCommand::DeviceRename { device, name },
+            DeviceCommands::Set {
+                device,
+                param,
+                value,
+            } => EditCommand::SetDeviceParam {
+                device,
+                param,
+                value,
+            },
+            DeviceCommands::Pin { device, param } => EditCommand::DevicePinParam { device, param },
+            DeviceCommands::Unpin { device, param } => {
+                EditCommand::DeviceUnpinParam { device, param }
+            }
+            DeviceCommands::Pad(PadCommands::Set { device, note, file }) => {
+                EditCommand::DrumPadSet {
+                    device,
+                    note,
+                    path: file,
+                    name: None,
+                }
+            }
+            DeviceCommands::Pad(PadCommands::Layer(layers)) => match layers {
+                LayerCommands::Add {
+                    device,
+                    note,
+                    file,
+                    from,
+                } => EditCommand::DrumLayerAdd {
+                    device,
+                    note,
+                    path: file,
+                    from,
+                },
+                LayerCommands::Remove {
+                    device,
+                    note,
+                    layer,
+                } => EditCommand::DrumLayerRemove {
+                    device,
+                    note,
+                    layer,
+                },
+                LayerCommands::Move {
+                    device,
+                    note,
+                    layer,
+                    to,
+                } => EditCommand::DrumLayerMove {
+                    device,
+                    note,
+                    layer,
+                    to,
+                },
+                LayerCommands::Split {
+                    device,
+                    note,
+                    layer,
+                    velocity,
+                } => EditCommand::DrumLayerSplit {
+                    device,
+                    note,
+                    layer,
+                    from: velocity,
+                },
+            },
+            DeviceCommands::Pad(PadCommands::Swap { device, from, to }) => {
+                EditCommand::DrumPadSwap { device, from, to }
+            }
+            DeviceCommands::Pad(PadCommands::Clear { device, note }) => {
+                EditCommand::DrumPadClear { device, note }
+            }
+            DeviceCommands::Params { .. } | DeviceCommands::State(_) | DeviceCommands::Kit(_) => {
+                unreachable!("not edits, so they are handled before this")
+            }
+        };
+        Ok(command)
+    }
+}
+
+impl EffectChoice {
+    fn new_device(self) -> Result<DeviceKind> {
+        if let Some(id) = self.clap {
+            return installed_plugin(PluginFormat::Clap, &id, DeviceCategory::Effect);
+        }
+        if let Some(id) = self.vst3 {
+            return installed_plugin(PluginFormat::Vst3, &id, DeviceCategory::Effect);
+        }
+        let device = match self.kind.expect("clap requires a kind, --clap or --vst3") {
+            EffectKind::Gain => StockDevice::Gain(GainParams::default()),
+            EffectKind::Eq => StockDevice::ParametricEq(ParametricEqParams::default()),
+        };
+        Ok(DeviceKind::Stock(device))
+    }
+}
+
+impl GeneratorChoice {
+    fn new_device(self) -> Result<DeviceKind> {
+        if let Some(id) = self.clap {
+            return installed_plugin(PluginFormat::Clap, &id, DeviceCategory::Generator);
+        }
+        if let Some(id) = self.vst3 {
+            return installed_plugin(PluginFormat::Vst3, &id, DeviceCategory::Generator);
+        }
+        let device = match self.kind.expect("clap requires a kind, --clap or --vst3") {
+            GeneratorKind::Synth => StockDevice::Synth(SynthParams::default()),
+            GeneratorKind::DrumKit => StockDevice::DrumKit(DrumKit::default()),
+        };
+        Ok(DeviceKind::Stock(device))
+    }
+}
+
+fn installed_plugin(format: PluginFormat, id: &str, wanted: DeviceCategory) -> Result<DeviceKind> {
+    let plugin = catalog_plugin(format, id)?;
+    Ok(DeviceKind::External(ExternalDevice::new(&plugin, wanted)))
+}
+
+impl SendCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            SendCommands::Add {
+                from,
+                to,
+                gain_db,
+                pre_fader,
+            } => EditCommand::RoutingAddSend {
+                from_track: from,
+                to_bus: to,
+                gain_db,
+                pre_fader,
+            },
+            SendCommands::Remove { from, to } => EditCommand::RoutingRemoveSend {
+                from_track: from,
+                to_bus: to,
+            },
+            SendCommands::Set {
+                from,
+                to,
+                gain_db,
+                pre_fader,
+            } => EditCommand::RoutingSetSend {
+                from_track: from,
+                to_bus: to,
+                gain_db,
+                pre_fader,
+            },
+        }
+    }
+}

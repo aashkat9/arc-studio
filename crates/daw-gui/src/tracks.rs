@@ -1,0 +1,362 @@
+use daw_model::{EditCommand, ProjectState, Track, TrackId, TrackKind};
+use iced::widget::canvas::{self, Canvas, Geometry};
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::{
+    self, Space, button, center, column, container, mouse_area, row, scrollable, slider, text,
+    text_input, tooltip,
+};
+use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
+
+use crate::app::{App, Message};
+use crate::dock::external_card::clipped;
+use crate::inspector::gain_text;
+use crate::layout;
+use crate::theme::{self, Icon};
+use crate::track_style::{is_bus, track_color, track_icon};
+use crate::widgets::knob::knob;
+
+const KEY_BAR_WIDTH: f32 = 10.0;
+/// The row height the keys of [`KeyBar`] are drawn for.
+const KEY_BAR_DRAWN_HEIGHT: f32 = 72.0;
+/// The name line and the volume line of a header.
+const LINE_HEIGHT: f32 = 20.0;
+const LINE_GAP: f32 = 4.0;
+/// Centres the two lines, with the line under the row left out.
+const LINES_TOP: f32 = (layout::TRACK_ROW_HEIGHT - 1.0 - 2.0 * LINE_HEIGHT - LINE_GAP) / 2.0;
+const _: () = assert!(LINES_TOP >= 0.0, "both lines fit their row");
+
+/// The bar beside an instrument track: its color, notched like a piano keyboard.
+struct KeyBar(Color);
+
+impl canvas::Program<Message> for KeyBar {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.0);
+        let scale = bounds.height / KEY_BAR_DRAWN_HEIGHT;
+        // The black keys, then the lines between neighbouring white keys.
+        for y in [4.0, 12.0, 28.0, 36.0, 44.0, 60.0] {
+            frame.fill_rectangle(
+                Point::new(0.0, y * scale),
+                Size::new(6.0, 5.0 * scale),
+                theme::CANVAS,
+            );
+        }
+        for y in [7.0, 23.0, 55.0] {
+            let size = Size::new(KEY_BAR_WIDTH, 1.0);
+            frame.fill_rectangle(Point::new(0.0, y * scale), size, theme::CANVAS);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn headers_id() -> widget::Id {
+    widget::Id::new("track-headers")
+}
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let add = theme::icon_button(
+        Icon::Plus,
+        theme::flat_button(false),
+        app.session.is_some().then_some(Message::ShowAddTrack),
+    );
+    let top = container(
+        row![
+            theme::label("Tracks"),
+            Space::new().width(Length::Fill),
+            add
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding {
+        left: 12.0,
+        right: 6.0,
+        ..iced::Padding::ZERO
+    })
+    .width(Length::Fill)
+    .height(layout::RULER_HEIGHT)
+    .align_y(Alignment::Center);
+
+    let rows: Vec<Element<'_, Message>> = match &app.session {
+        Some(session) => {
+            let state = session.state();
+            state
+                .track_order
+                .iter()
+                .map(|id| header_row(app, state, *id))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let list: Element<'_, Message> = if rows.is_empty() {
+        container(theme::label("No tracks yet")).padding(12).into()
+    } else {
+        let hidden_scrollbar = Scrollbar::new().width(0).scroller_width(0);
+        let headers = scrollable(column(rows))
+            .id(headers_id())
+            .direction(Direction::Vertical(hidden_scrollbar))
+            .on_scroll(|viewport| Message::HeaderScrolled(viewport.absolute_offset().y))
+            .height(Length::Fill);
+        mouse_area(headers)
+            .on_move(|point| Message::ReorderMove(point.y))
+            .on_release(Message::ReorderEnd)
+            .into()
+    };
+
+    let column = container(column![top, list])
+        .width(layout::TRACK_HEADER_WIDTH)
+        .height(Length::Fill)
+        .style(theme::zone(theme::PANEL));
+    if app.session.is_none() {
+        return column.into();
+    }
+    mouse_area(column)
+        .on_move(Message::HeaderPointer)
+        .on_right_press(Message::OpenQuickMenu)
+        .into()
+}
+
+fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
+    let track = &state.tracks[&id];
+    let selected = app.view.selected_track == Some(id);
+    // Controls sit on a darker grey than the row, and a selected row is the lighter one.
+    let (background, rest) = if selected {
+        (theme::RAISED, theme::WINDOW)
+    } else {
+        (theme::PANEL, theme::RAISED)
+    };
+
+    let color = track_color(state, id);
+    // The piano-key bar is wider, so the content beside it starts a little further in.
+    let (bar, left_padding): (Element<'_, Message>, f32) = match track.kind {
+        TrackKind::Audio => (
+            container(Space::new())
+                .width(4)
+                .height(Length::Fill)
+                .style(theme::zone(color))
+                .into(),
+            10.0,
+        ),
+        TrackKind::Instrument => (
+            Canvas::new(KeyBar(color))
+                .width(KEY_BAR_WIDTH)
+                .height(Length::Fill)
+                .into(),
+            6.0,
+        ),
+    };
+
+    let top = name_row(app, state, id, rest);
+    let bottom = mixer_row(track, id, rest);
+
+    let content = column![top, bottom].spacing(LINE_GAP);
+    let body = container(row![
+        bar,
+        container(content)
+            .padding(iced::Padding {
+                top: LINES_TOP,
+                right: 8.0,
+                bottom: 0.0,
+                left: left_padding,
+            })
+            .width(Length::Fill)
+    ])
+    .height(layout::TRACK_ROW_HEIGHT)
+    .style(theme::zone(background));
+    mouse_area(body).on_press(Message::ReorderStart(id)).into()
+}
+
+fn mixer_edit(
+    track: TrackId,
+    gain_db: Option<f32>,
+    pan: Option<f32>,
+    mute: Option<bool>,
+    solo: Option<bool>,
+) -> EditCommand {
+    EditCommand::TrackSetMixer {
+        track,
+        gain_db,
+        pan,
+        mute,
+        solo,
+    }
+}
+
+/// The icon, the name (or the box renaming it) and the arm, mute and solo buttons.
+fn name_row<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    id: TrackId,
+    rest: iced::Color,
+) -> Element<'a, Message> {
+    let track = &state.tracks[&id];
+    let name: Element<'_, Message> = match &app.view.renaming {
+        Some((renaming, text)) if *renaming == id => text_input("Track name", text)
+            .on_input(Message::RenameChanged)
+            .on_submit(Message::RenameCommit)
+            .size(theme::BODY_SIZE)
+            .padding([0, 2])
+            .width(Length::Fill)
+            .into(),
+        _ => mouse_area(clipped(theme::body(track.name.as_str())))
+            .on_press(Message::ReorderStart(id))
+            .on_double_click(Message::RenameStart(id))
+            .into(),
+    };
+    let armed = app.is_armed(id);
+    let arm_message = track.input.is_some().then_some(Message::ToggleArm(id));
+    let arm_hint = if track.input.is_some() {
+        "Arm for recording"
+    } else {
+        "Choose an input in the inspector to arm"
+    };
+    // An instrument track records nothing, and neither does a bus with no input.
+    let can_arm = track.kind == TrackKind::Audio && (track.input.is_some() || !is_bus(state, id));
+    let arm: Option<Element<'_, Message>> = can_arm.then(|| {
+        tooltip(
+            arm_button(armed, rest, arm_message),
+            container(theme::small(arm_hint))
+                .padding(6)
+                .style(theme::card(theme::RAISED, 6.0)),
+            tooltip::Position::Top,
+        )
+        .into()
+    });
+    row![theme::icon(track_icon(state, id)), name]
+        .extend(arm)
+        .push(mute_solo_button(
+            "M",
+            track.mute,
+            theme::MUTE,
+            rest,
+            Message::Edit(mixer_edit(id, None, None, Some(!track.mute), None)),
+        ))
+        .push(mute_solo_button(
+            "S",
+            track.solo,
+            theme::CYCLE,
+            rest,
+            Message::Edit(mixer_edit(id, None, None, None, Some(!track.solo))),
+        ))
+        .spacing(layout::TOGGLE_GAP)
+        .height(LINE_HEIGHT)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// The volume slider and the pan knob.
+fn mixer_row<'a>(track: &Track, id: TrackId, rest: iced::Color) -> Element<'a, Message> {
+    let volume = slider(
+        layout::VOLUME_RANGE_DB.0..=layout::VOLUME_RANGE_DB.1,
+        track
+            .gain_db
+            .clamp(layout::VOLUME_RANGE_DB.0, layout::VOLUME_RANGE_DB.1),
+        move |value| {
+            Message::DragEdit(
+                "Track volume".to_owned(),
+                mixer_edit(id, Some(value), None, None, None),
+            )
+        },
+    )
+    .step(0.1_f32)
+    .on_release(Message::EndGesture)
+    .style(theme::thin_slider(rest))
+    .width(Length::Fill);
+    // The thumb stops at the slider's ends, so the tooltip is where a gain beyond them, which
+    // the CLI can set, shows its true value.
+    let volume = tooltip(
+        volume,
+        container(theme::small(gain_text(track.gain_db)))
+            .padding(6)
+            .style(theme::card(theme::RAISED, 6.0)),
+        tooltip::Position::Top,
+    );
+    let pan = knob(
+        track.pan,
+        rest,
+        move |value| {
+            Message::DragEdit(
+                "Track pan".to_owned(),
+                mixer_edit(id, None, Some(value), None, None),
+            )
+        },
+        Message::EndGesture,
+        Message::Edit(mixer_edit(id, None, Some(0.0), None, None)),
+    );
+    row![volume, pan]
+        .spacing(8)
+        .height(LINE_HEIGHT)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// The record-arm "R" button, which is disabled until the track has an input.
+fn arm_button(
+    armed: bool,
+    rest: iced::Color,
+    message: Option<Message>,
+) -> Element<'static, Message> {
+    button(center(
+        text("R").size(theme::SMALL_SIZE).font(theme::BODY_FONT),
+    ))
+    .width(layout::TOGGLE_SIZE)
+    .height(layout::TOGGLE_SIZE)
+    .padding(0)
+    .style(theme::toggle_button(armed, theme::RECORD, rest))
+    .on_press_maybe(message)
+    .into()
+}
+
+pub(crate) fn mute_solo_button(
+    letter: &'static str,
+    active: bool,
+    color: iced::Color,
+    rest: iced::Color,
+    message: Message,
+) -> Element<'static, Message> {
+    button(center(
+        text(letter).size(theme::SMALL_SIZE).font(theme::BODY_FONT),
+    ))
+    .width(layout::TOGGLE_SIZE)
+    .height(layout::TOGGLE_SIZE)
+    .padding(0)
+    .style(theme::toggle_button(active, color, rest))
+    .on_press(message)
+    .into()
+}
+
+/// "Bus: X and Y send here", with commas for three or more.
+pub(crate) fn bus_hint(sources: &[&str]) -> String {
+    match sources {
+        [] => String::new(),
+        [only] => format!("Bus: {only} sends here"),
+        [first, second] => format!("Bus: {first} and {second} send here"),
+        [rest @ .., last] => format!("Bus: {} and {last} send here", rest.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bus_hint;
+
+    #[test]
+    fn the_bus_hint_lists_its_sources() {
+        assert_eq!(bus_hint(&["Drums"]), "Bus: Drums sends here");
+        assert_eq!(
+            bus_hint(&["Drums", "Bass"]),
+            "Bus: Drums and Bass send here"
+        );
+        assert_eq!(
+            bus_hint(&["Drums", "Bass", "Keys"]),
+            "Bus: Drums, Bass and Keys send here"
+        );
+    }
+}

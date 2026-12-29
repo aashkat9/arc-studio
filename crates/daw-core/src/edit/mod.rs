@@ -1,0 +1,410 @@
+//! Applies one [`EditCommand`] to a [`ProjectState`]. This is pure state mutation: file work
+//! for imports happens in the session first. A command that fails may leave the state
+//! half-edited, so callers must discard the state on error (the session does).
+
+mod clip;
+mod device;
+mod drum;
+mod midi;
+mod placement;
+mod recording;
+mod track;
+
+pub(crate) use device::chain_owner;
+pub(crate) use drum::{drum_kit_mut, new_layer_start};
+pub(crate) use recording::{RecordedTake, add_recording};
+
+use crate::error::{CoreError, EntityKind};
+use crate::media::import::ImportedAsset;
+use clip::audio_clip_mut;
+use clip::import_clip;
+use clip::remove_clip;
+use clip::set_clip_trim;
+use daw_model::{
+    DeviceKind, DeviceTarget, EditCommand, GAIN_DB_RANGE, MidiClip, MidiController, MidiNote,
+    OutputTarget, ParamError, ParamId, PluginParamInfo, ProjectState, StockDevice, TimeSignature,
+    Track, TrackId, TrackKind, set_param,
+};
+use device::device_mut;
+use device::external_mut;
+use device::insert_device;
+use device::load_state;
+use device::move_device;
+use device::pin_param;
+use device::register_param;
+use device::remove_device;
+use device::replace_generator;
+use drum::add_layer;
+use drum::layered_pad;
+use drum::set_pad;
+use drum::split_layers;
+use drum::swap_pads;
+use midi::add_midi_clip;
+use midi::add_note;
+use midi::import_midi;
+use midi::midi_clip_mut;
+use midi::note_ref;
+use midi::remove_controller;
+use midi::set_controller;
+use placement::add_empty_placement;
+use placement::add_placement;
+use placement::duplicate_placement;
+use placement::move_placement;
+use placement::resize_placement;
+use placement::split_placements;
+use track::add_send;
+use track::move_track;
+use track::remove_send;
+use track::remove_track;
+use track::set_send;
+use track::set_track_mixer;
+
+/// The highest MIDI note.
+pub(crate) const MAX_NOTE: u8 = 127;
+
+/// What a command created, if anything. The CLI prints it and batch scripts can bind it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The ID of what the command made, if it made something.
+    pub created: Option<u64>,
+}
+
+impl Applied {
+    fn created(id: u64) -> Self {
+        Self { created: Some(id) }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one short arm per command; an exhaustive match the compiler checks"
+)]
+pub(crate) fn execute(
+    state: &mut ProjectState,
+    command: EditCommand,
+    imported: Option<ImportedAsset>,
+    new_param: Option<PluginParamInfo>,
+) -> Result<Applied, CoreError> {
+    match command {
+        EditCommand::SetTempo { tick, bpm } => {
+            state.tempo_map.set(tick, bpm)?;
+        }
+        EditCommand::SetTimeSignature {
+            tick,
+            numerator,
+            denominator,
+        } => {
+            let signature = TimeSignature::new(numerator, denominator)?;
+            state.time_signatures.set(tick, signature);
+        }
+
+        EditCommand::TrackAdd { name, output, kind } => {
+            let name = non_empty(name)?;
+            let id = TrackId::new(state.allocate_id());
+            let track = Track {
+                kind,
+                ..Track::new(name, output)
+            };
+            state.tracks.insert(id, track);
+            state.track_order.push(id);
+            if kind == TrackKind::Instrument {
+                let generator = StockDevice::generators().swap_remove(0);
+                let generator = DeviceKind::Stock(generator);
+                insert_device(state, DeviceTarget::Track(id), None, None, generator)?;
+            }
+            return Ok(Applied::created(id.get()));
+        }
+        EditCommand::TrackRemove { track } => remove_track(state, track)?,
+        EditCommand::TrackRename { track, name } => {
+            let name = non_empty(name)?;
+            track_mut(state, track)?.name = name;
+        }
+        EditCommand::TrackMove { track, index } => move_track(state, track, index)?,
+        EditCommand::TrackSetMixer {
+            track,
+            gain_db,
+            pan,
+            mute,
+            solo,
+        } => set_track_mixer(track_mut(state, track)?, gain_db, pan, mute, solo)?,
+        EditCommand::TrackSetOutput { track, output } => {
+            if let OutputTarget::Bus(bus) = output {
+                track_mut(state, bus)?;
+            }
+            track_mut(state, track)?.output = output;
+        }
+        EditCommand::TrackSetInput { track, input } => track_mut(state, track)?.input = input,
+        EditCommand::TrackSetMonitor { track, mode } => track_mut(state, track)?.monitor = mode,
+        EditCommand::MasterSetMixer { gain_db, mute } => {
+            if let Some(value) = gain_db {
+                state.master.gain_db = clamp("gain_db", value, GAIN_DB_RANGE)?;
+            }
+            if let Some(value) = mute {
+                state.master.mute = value;
+            }
+        }
+
+        EditCommand::ClipImport { .. } => return import_clip(state, imported),
+        EditCommand::DrumPadSet {
+            device,
+            note,
+            path,
+            name,
+        } => set_pad(state, device, note, &path, name, imported)?,
+        EditCommand::DrumLayerAdd {
+            device,
+            note,
+            path,
+            from,
+        } => add_layer(state, device, note, &path, from, imported)?,
+        EditCommand::DrumLayerRemove {
+            device,
+            note,
+            layer,
+        } => {
+            let pad = layered_pad(state, device, note, layer)?;
+            if pad.layers.len() == 1 {
+                return Err(CoreError::LastLayer(note));
+            }
+            pad.layers.remove(layer);
+            // The softest layer always starts at 1.
+            pad.layers[0].from = 1;
+        }
+        EditCommand::DrumLayerMove {
+            device,
+            note,
+            layer,
+            to,
+        } => {
+            layered_pad(state, device, note, to)?;
+            let layers = &mut layered_pad(state, device, note, layer)?.layers;
+            let (first, second) = (layers[layer].from, layers[to].from);
+            layers.swap(layer, to);
+            layers[layer].from = first;
+            layers[to].from = second;
+        }
+        EditCommand::DrumLayerSplit {
+            device,
+            note,
+            layer,
+            from,
+        } => split_layers(layered_pad(state, device, note, layer)?, layer, from),
+        EditCommand::DrumPadSwap { device, from, to } => swap_pads(state, device, from, to)?,
+        EditCommand::DrumPadClear { device, note } => {
+            if drum_kit_mut(state, device)?.pads.remove(&note).is_none() {
+                return Err(ParamError::EmptyPad(note).into());
+            }
+        }
+        EditCommand::ClipSetTrim {
+            clip,
+            source_start,
+            source_length,
+        } => set_clip_trim(state, clip, source_start, source_length)?,
+        EditCommand::ClipSetGain { clip, gain_db } => {
+            audio_clip_mut(state, clip)?.gain_db = clamp("gain_db", gain_db, GAIN_DB_RANGE)?;
+        }
+        EditCommand::ClipRemove { clip } => remove_clip(state, clip)?,
+
+        EditCommand::MidiClipAdd { length } => return add_midi_clip(state, length),
+        EditCommand::MidiImport { path } => return import_midi(state, &path),
+        EditCommand::MidiClipSetLength { clip, length } => {
+            MidiClip::check_length(length)?;
+            let midi = midi_clip_mut(state, clip)?;
+            midi.length = length;
+            midi.grown_from = None;
+        }
+        EditCommand::MidiClipFit { clip, length } => {
+            MidiClip::check_length(length)?;
+            let midi = midi_clip_mut(state, clip)?;
+            let set_by_hand = midi.grown_from.unwrap_or(midi.length);
+            midi.grown_from = (length > set_by_hand).then_some(set_by_hand);
+            midi.length = length;
+        }
+        EditCommand::MidiNoteAdd {
+            clip,
+            start,
+            length,
+            pitch,
+            velocity,
+            channel,
+        } => {
+            let note = MidiNote {
+                start,
+                length,
+                pitch,
+                velocity,
+                channel,
+            };
+            return add_note(state, clip, note);
+        }
+        EditCommand::MidiNoteSet {
+            clip,
+            note,
+            start,
+            length,
+            pitch,
+            velocity,
+            channel,
+        } => {
+            // Checked as a whole before it is written, because a note drag is a live edit.
+            let mut changed = note_ref(state, clip, note)?;
+            changed.start = start.unwrap_or(changed.start);
+            changed.length = length.unwrap_or(changed.length);
+            changed.pitch = pitch.unwrap_or(changed.pitch);
+            changed.velocity = velocity.unwrap_or(changed.velocity);
+            changed.channel = channel.unwrap_or(changed.channel);
+            changed.check()?;
+            midi_clip_mut(state, clip)?.notes.insert(note, changed);
+        }
+        EditCommand::MidiNoteRemove { clip, note } => {
+            note_ref(state, clip, note)?;
+            midi_clip_mut(state, clip)?.notes.remove(&note);
+        }
+        EditCommand::MidiControllerSet {
+            clip,
+            tick,
+            channel,
+            controller,
+            value,
+        } => {
+            let point = MidiController {
+                tick,
+                channel,
+                controller,
+                value,
+            };
+            set_controller(state, clip, point)?;
+        }
+        EditCommand::MidiControllerRemove {
+            clip,
+            tick,
+            channel,
+            controller,
+        } => remove_controller(state, clip, (tick, channel, controller))?,
+
+        EditCommand::PlacementAdd {
+            clip,
+            track,
+            start,
+            end,
+        } => return add_placement(state, clip, track, start, end),
+        EditCommand::PlacementMove {
+            placement,
+            start,
+            track,
+        } => move_placement(state, placement, start, track)?,
+        EditCommand::PlacementRemove { placement } => {
+            state
+                .placements
+                .remove(&placement)
+                .ok_or_else(|| CoreError::not_found(EntityKind::Placement, placement.get()))?;
+        }
+        EditCommand::PlacementResize {
+            placement,
+            start,
+            end,
+        } => resize_placement(state, placement, start, end)?,
+        EditCommand::PlacementSplit { placements, at } => {
+            return split_placements(state, &placements, at);
+        }
+        EditCommand::PlacementDuplicate {
+            placement,
+            track,
+            start,
+        } => return duplicate_placement(state, placement, track, start),
+        EditCommand::PlacementAddEmpty { track, start, end } => {
+            return add_empty_placement(state, track, start, end);
+        }
+
+        EditCommand::DeviceInsert {
+            target,
+            index,
+            name,
+            device,
+        } => return insert_device(state, target, index, name, device),
+        EditCommand::GeneratorReplace { track, device } => {
+            return replace_generator(state, track, device);
+        }
+        EditCommand::DeviceRemove { device } => remove_device(state, device)?,
+        EditCommand::DeviceMove { device, index } => move_device(state, device, index)?,
+        EditCommand::DeviceSetBypass { device, bypassed } => {
+            device_mut(state, device)?.bypassed = bypassed;
+        }
+        EditCommand::DeviceRename { device, name } => {
+            let name = non_empty(name)?;
+            device_mut(state, device)?.name = name;
+        }
+        EditCommand::SetDeviceParam {
+            device,
+            param,
+            value,
+        } => match &mut device_mut(state, device)?.kind {
+            DeviceKind::Stock(stock) => {
+                set_param(stock, param, value)?;
+            }
+            DeviceKind::External(external) => {
+                let ParamId::Plugin(id) = param else {
+                    return Err(ParamError::WrongDevice(param).into());
+                };
+                register_param(external, id, new_param)?;
+                external.set_param(id, value)?;
+            }
+        },
+        EditCommand::DeviceLoadState { device, sha256 } => {
+            load_state(external_mut(state, device)?, sha256);
+        }
+        EditCommand::DevicePinParam { device, param } => {
+            pin_param(external_mut(state, device)?, param, new_param)?;
+        }
+        EditCommand::DeviceUnpinParam { device, param } => {
+            let external = external_mut(state, device)?;
+            external
+                .pinned_params
+                .retain(|id| ParamId::Plugin(*id) != param);
+        }
+
+        EditCommand::RoutingAddSend {
+            from_track,
+            to_bus,
+            gain_db,
+            pre_fader,
+        } => add_send(state, from_track, to_bus, gain_db, pre_fader)?,
+        EditCommand::RoutingSetSend {
+            from_track,
+            to_bus,
+            gain_db,
+            pre_fader,
+        } => set_send(state, from_track, to_bus, gain_db, pre_fader)?,
+        EditCommand::RoutingRemoveSend { from_track, to_bus } => {
+            remove_send(state, from_track, to_bus)?;
+        }
+    }
+    Ok(Applied::default())
+}
+
+pub(super) fn clamp(
+    field: &'static str,
+    value: f32,
+    (min, max): (f32, f32),
+) -> Result<f32, CoreError> {
+    if !value.is_finite() {
+        return Err(CoreError::NotFinite { field });
+    }
+    Ok(value.clamp(min, max))
+}
+
+pub(super) fn track_mut(state: &mut ProjectState, id: TrackId) -> Result<&mut Track, CoreError> {
+    state
+        .tracks
+        .get_mut(&id)
+        .ok_or_else(|| CoreError::not_found(EntityKind::Track, id.get()))
+}
+
+/// Names are what the user sees in lists, so a blank one is refused. A project that already
+/// holds one still opens, because only edits check.
+pub(super) fn non_empty(name: String) -> Result<String, CoreError> {
+    if name.trim().is_empty() {
+        return Err(CoreError::EmptyName);
+    }
+    Ok(name)
+}

@@ -1,0 +1,5 @@
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "the audio thread must never wait" },
+    { path = "std::sync::RwLock", reason = "the audio thread must never wait" },
+    { path = "std::sync::Condvar", reason = "the audio thread must never wait" },
+]

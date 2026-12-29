@@ -1,0 +1,301 @@
+mod batch;
+mod commands;
+mod device;
+mod inspect;
+mod library;
+mod play;
+mod plugin;
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use daw_core::{
+    OpenReport, ProcessKind, RenderOptions, Session, export_midi, read_project,
+    render_mixdown_cancellable,
+};
+use daw_model::brand::{CLI_NAME, PROJECT_EXTENSION};
+use daw_model::{ClipId, EditCommand};
+use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+
+use commands::{
+    Cli, Command, DeviceCommands, EditCommands, KitCommands, PROJECT_ENV, StateCommands,
+};
+
+// Panics on any heap allocation inside `assert_no_alloc`, so `play` in a debug build
+// catches an allocation in the audio callback.
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+fn main() -> Result<()> {
+    // Arc run again as the plugin scanner: nothing else may start first.
+    if let Some(code) = daw_core::run_internal_plugin_scan(std::env::args_os()) {
+        std::process::exit(code);
+    }
+    let cli = Cli::parse();
+    init_logging();
+    // For tests: keeps the lock files of the projects they open out of the user's folders.
+    if let Some(dir) = std::env::var_os("DAW_STATE_DIR") {
+        daw_core::set_state_dir(dir.into());
+    }
+    match &cli.command {
+        Command::Devices { host, input } => return play::list_devices(host.as_deref(), *input),
+        Command::Plugin(command) => return plugin::run(command),
+        Command::Library(command) => return library::run(command),
+        _ => {}
+    }
+    let project = cli.project.with_context(|| {
+        format!(
+            "no project given: pass --project <file.{PROJECT_EXTENSION}> or set the \
+             {PROJECT_ENV} environment variable"
+        )
+    })?;
+
+    match cli.command {
+        Command::New { sample_rate, bpm } => new_project(&project, sample_rate, bpm),
+        Command::Inspect { json } => inspect_project(&project, json),
+        Command::Batch { script } => run_batch(&project, &script),
+        Command::Render { out, no_plugins } => render(&project, &out, !no_plugins),
+        Command::ExportMidi { clip, out } => export_midi_clip(&project, clip, &out),
+        Command::Play {
+            from,
+            loop_range,
+            host,
+            device,
+            buffer,
+            no_plugins,
+        } => play::play(
+            &project,
+            play::PlayArgs {
+                from,
+                loop_range,
+                host,
+                device,
+                buffer,
+                play_plugins: !no_plugins,
+            },
+        ),
+        Command::Record {
+            tracks,
+            from,
+            seconds,
+            host,
+            device,
+            input_device,
+            buffer,
+        } => {
+            let mut session = open_session(&project)?;
+            play::record(
+                &mut session,
+                play::RecordArgs {
+                    tracks,
+                    from,
+                    seconds,
+                    host,
+                    device,
+                    input_device,
+                    buffer,
+                },
+            )
+        }
+        Command::Devices { .. } | Command::Plugin(_) | Command::Library(_) => {
+            unreachable!("handled before the project is required")
+        }
+        Command::Recover { discard } => recover(&project, discard),
+        Command::Edit(EditCommands::Device(DeviceCommands::Params { device })) => {
+            device::params(&project, device)
+        }
+        Command::Edit(EditCommands::Device(DeviceCommands::State(StateCommands::Export {
+            device,
+            file,
+        }))) => device::export_state(&project, device, &file),
+        Command::Edit(EditCommands::Device(DeviceCommands::State(StateCommands::Import {
+            device,
+            file,
+        }))) => device::import_state(&project, device, &file),
+        Command::Edit(EditCommands::Device(DeviceCommands::Kit(KitCommands::Load {
+            device,
+            folder,
+        }))) => device::load_kit(&project, device, &folder),
+        Command::Edit(edit) => run_edit(&project, edit.into_edit_command()?),
+    }
+}
+
+fn new_project(project: &Path, sample_rate: u32, bpm: f64) -> Result<()> {
+    Session::create(project, sample_rate, bpm, ProcessKind::Cli)
+        .with_context(|| format!("creating {}", project.display()))?;
+    println!("created {}", project.display());
+    Ok(())
+}
+
+fn inspect_project(project: &Path, json: bool) -> Result<()> {
+    let state = read_project(project).with_context(|| format!("reading {}", project.display()))?;
+    print_to_stdout(|out| {
+        if json {
+            serde_json::to_writer_pretty(&mut *out, &state)?;
+            writeln!(out)
+        } else {
+            inspect::print_summary(out, &state)
+        }
+    })
+}
+
+/// Writes to standard output. A reader that stops early, such as `head`, is not an error.
+fn print_to_stdout(
+    write: impl FnOnce(&mut io::StdoutLock<'static>) -> io::Result<()>,
+) -> Result<()> {
+    match write(&mut io::stdout().lock()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => written.context("writing to standard output"),
+    }
+}
+
+fn render(project: &Path, out: &Path, play_plugins: bool) -> Result<()> {
+    let state = read_project(project).with_context(|| format!("reading {}", project.display()))?;
+    let options = RenderOptions {
+        play_plugins,
+        ..RenderOptions::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let report = render_mixdown_cancellable(project, &state, out, &options, &cancel)
+        .with_context(|| format!("rendering to {}", out.display()))?;
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let seconds = report.frames as f64 / f64::from(report.sample_rate);
+    println!(
+        "rendered {} frames ({seconds:.2} s at {} Hz) to {}",
+        report.frames,
+        report.sample_rate,
+        out.display()
+    );
+    Ok(())
+}
+
+fn export_midi_clip(project: &Path, clip: ClipId, out: &Path) -> Result<()> {
+    let state = read_project(project).with_context(|| format!("reading {}", project.display()))?;
+    export_midi(&state, clip, out).with_context(|| format!("exporting to {}", out.display()))?;
+    println!("exported clip {clip} to {}", out.display());
+    Ok(())
+}
+
+fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
+    let mut session = open_session(project)?;
+    let applied = session.apply(command)?;
+    session.save()?;
+    if let Some(id) = applied.created {
+        println!("{id}");
+    }
+    Ok(())
+}
+
+fn run_batch(project: &Path, script: &Path) -> Result<()> {
+    let mut session = open_session(project)?;
+    if let Err(error) = batch::run(&mut session, script) {
+        if let Err(cleanup) = session.discard_unsaved_imports() {
+            eprintln!("warning: the imported audio stays in the project file: {cleanup}");
+        }
+        return Err(error);
+    }
+    session.save()?;
+    Ok(())
+}
+
+fn recover(project: &Path, discard: bool) -> Result<()> {
+    let (mut session, report) = open_with_report(project)?;
+    if discard {
+        session.discard_recovery()?;
+        println!("pending autosaves set aside");
+        return Ok(());
+    }
+    let takes = session.leftover_takes();
+    if report.recovery.is_none() && takes == 0 {
+        bail!("nothing to recover: there is no autosave newer than the last save");
+    }
+    if let Some(autosave) = report.recovery {
+        session.recover(autosave)?;
+        session.save()?;
+        println!("recovered {autosave}");
+    }
+    if takes > 0 {
+        let added = session.recover_takes()?;
+        println!("recovered {added} take(s)");
+    }
+    Ok(())
+}
+
+/// Opens the project for an edit. Refuses while an autosave is waiting to be recovered,
+/// because saving would make that autosave older than the saved project and hide it.
+fn open_session(project: &Path) -> Result<Session> {
+    let (session, report) = open_with_report(project)?;
+    if let Some(autosave) = report.recovery {
+        bail!(
+            "{} holds {autosave}, which is newer than the last save; run `{CLI_NAME} recover` \
+             to restore it or `{CLI_NAME} recover --discard` to set it aside, then retry",
+            project.display()
+        );
+    }
+    warn_about_crash(&report);
+    warn_about_plugins(&session, &report);
+    let takes = session.leftover_takes();
+    if takes > 0 {
+        eprintln!(
+            "warning: {takes} take(s) of an interrupted recording can be added back; run \
+             `{CLI_NAME} recover` to add them or `{CLI_NAME} recover --discard` to set them aside"
+        );
+    }
+    Ok(session)
+}
+
+fn open_with_report(project: &Path) -> Result<(Session, OpenReport)> {
+    Session::open(project, ProcessKind::Cli)
+        .with_context(|| format!("opening {}", project.display()))
+}
+
+fn warn_about_plugins(session: &Session, report: &OpenReport) {
+    for suspect in &report.plugin_suspects {
+        let name = session
+            .state()
+            .devices
+            .get(&suspect.device)
+            .map_or("a plugin", |device| device.name.as_str());
+        if suspect.was_running {
+            eprintln!("warning: the program closed while {name} was running");
+        } else {
+            eprintln!("warning: the program closed while the window of {name} was open");
+        }
+    }
+}
+
+fn warn_about_crash(report: &OpenReport) {
+    if report.previous_session_crashed {
+        eprintln!("warning: the previous session did not close cleanly");
+    }
+}
+
+/// Writes `tracing` events to stderr, warnings and up unless `RUST_LOG` says otherwise.
+fn init_logging() {
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::WARN.into())
+        .from_env_lossy();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The binary name and the env var are literals that clap and Cargo need; they must follow
+    /// the names in `daw_model::brand`.
+    #[test]
+    fn literal_names_match_the_brand() {
+        assert_eq!(env!("CARGO_BIN_NAME"), CLI_NAME);
+        assert_eq!(PROJECT_ENV, format!("{}_PROJECT", CLI_NAME.to_uppercase()));
+    }
+}

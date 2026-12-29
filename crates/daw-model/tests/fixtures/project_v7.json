@@ -1,0 +1,291 @@
+{
+  "schema_version": 7,
+  "next_id": 17,
+  "project_sample_rate": 48000,
+  "tempo_map": {
+    "0": 120.0
+  },
+  "time_signatures": {
+    "0": {
+      "numerator": 4,
+      "denominator": 4
+    }
+  },
+  "assets": {
+    "4": {
+      "path": "audio/af036c_tone.wav",
+      "sample_rate": 44100,
+      "channels": 2,
+      "frames": 11025,
+      "sha256": "af036ca207deb3d5a91a3cdd54d8eef6fc6fdd145cd9fcf1a4aaa50adf01785b"
+    }
+  },
+  "clips": {
+    "5": {
+      "audio": {
+        "asset": 4,
+        "source_start": 0,
+        "source_length": 11025,
+        "gain_db": 0.0
+      }
+    },
+    "10": {
+      "midi": {
+        "length": 3840,
+        "notes": {
+          "11": {
+            "start": 0,
+            "length": 480,
+            "pitch": 60,
+            "velocity": 100,
+            "channel": 0
+          },
+          "12": {
+            "start": 480,
+            "length": 960,
+            "pitch": 67,
+            "velocity": 1,
+            "channel": 9
+          }
+        },
+        "controllers": [
+          {
+            "tick": 0,
+            "channel": 0,
+            "controller": 64,
+            "value": 127
+          }
+        ]
+      }
+    },
+    "13": {
+      "empty": {
+        "length_samples": 96000
+      }
+    }
+  },
+  "placements": {
+    "6": {
+      "clip": 5,
+      "track": 1,
+      "range": {
+        "start": 0,
+        "end": 480
+      }
+    },
+    "7": {
+      "clip": 5,
+      "track": 2,
+      "range": {
+        "start": 1920,
+        "end": 2400
+      }
+    },
+    "14": {
+      "clip": 10,
+      "track": 16,
+      "range": {
+        "start": 960,
+        "end": 1920
+      },
+      "source_offset_ticks": 240
+    }
+  },
+  "devices": {
+    "8": {
+      "id": 8,
+      "name": "Gain",
+      "bypassed": false,
+      "kind": {
+        "stock": {
+          "gain": {
+            "gain_db": -3.0,
+            "pan": 0.0,
+            "invert_left": false,
+            "invert_right": false,
+            "mute": false
+          }
+        }
+      }
+    },
+    "9": {
+      "id": 9,
+      "name": "Parametric EQ",
+      "bypassed": false,
+      "kind": {
+        "stock": {
+          "parametric_eq": {
+            "bands": [
+              {
+                "enabled": false,
+                "kind": "low_shelf",
+                "freq_hz": 60.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              },
+              {
+                "enabled": false,
+                "kind": "bell",
+                "freq_hz": 120.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              },
+              {
+                "enabled": false,
+                "kind": "bell",
+                "freq_hz": 250.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              },
+              {
+                "enabled": true,
+                "kind": "bell",
+                "freq_hz": 500.0,
+                "gain_db": 2.0,
+                "q": 0.707
+              },
+              {
+                "enabled": false,
+                "kind": "bell",
+                "freq_hz": 1000.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              },
+              {
+                "enabled": false,
+                "kind": "bell",
+                "freq_hz": 2500.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              },
+              {
+                "enabled": false,
+                "kind": "bell",
+                "freq_hz": 6000.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              },
+              {
+                "enabled": false,
+                "kind": "high_shelf",
+                "freq_hz": 12000.0,
+                "gain_db": 0.0,
+                "q": 0.707
+              }
+            ]
+          }
+        }
+      }
+    },
+    "15": {
+      "id": 15,
+      "name": "Basic Synth",
+      "bypassed": false,
+      "kind": {
+        "stock": {
+          "synth": {
+            "osc1": {
+              "wave": "square",
+              "octave": -1,
+              "detune_cents": 0.0
+            },
+            "osc2": {
+              "wave": "saw",
+              "octave": 0,
+              "detune_cents": 7.0
+            },
+            "osc_mix": 0.5,
+            "cutoff_hz": 8000.0,
+            "resonance": 0.2,
+            "filter_env_octaves": 0.0,
+            "amp_envelope": {
+              "attack_s": 0.005,
+              "decay_s": 0.2,
+              "sustain": 0.7,
+              "release_s": 0.2
+            },
+            "filter_envelope": {
+              "attack_s": 0.005,
+              "decay_s": 0.3,
+              "sustain": 0.3,
+              "release_s": 0.2
+            },
+            "gain_db": 0.0
+          }
+        }
+      }
+    }
+  },
+  "tracks": {
+    "1": {
+      "name": "Drums",
+      "kind": "audio",
+      "gain_db": -3.5,
+      "pan": 0.25,
+      "mute": false,
+      "solo": false,
+      "device_chain": [],
+      "output": {
+        "bus": 3
+      }
+    },
+    "2": {
+      "name": "Bass",
+      "kind": "audio",
+      "gain_db": 0.0,
+      "pan": 0.0,
+      "mute": true,
+      "solo": false,
+      "device_chain": [
+        8
+      ],
+      "output": "master"
+    },
+    "3": {
+      "name": "Bus",
+      "kind": "audio",
+      "gain_db": 0.0,
+      "pan": 0.0,
+      "mute": false,
+      "solo": false,
+      "device_chain": [],
+      "output": "master"
+    },
+    "16": {
+      "name": "Keys",
+      "kind": "instrument",
+      "gain_db": 0.0,
+      "pan": 0.0,
+      "mute": false,
+      "solo": false,
+      "device_chain": [
+        15
+      ],
+      "output": "master"
+    }
+  },
+  "track_order": [
+    1,
+    2,
+    3,
+    16
+  ],
+  "master": {
+    "gain_db": -1.0,
+    "mute": false,
+    "device_chain": [
+      9
+    ]
+  },
+  "routing": {
+    "sends": [
+      {
+        "from_track": 2,
+        "to_bus": 3,
+        "gain_db": -6.0,
+        "pre_fader": true
+      }
+    ],
+    "sidechains": []
+  }
+}
