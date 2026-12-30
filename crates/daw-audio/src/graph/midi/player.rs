@@ -66,11 +66,11 @@ pub(crate) struct MidiPlayer {
     /// Sounding notes plus pedals that are down. Every event buffer keeps this many places
     /// free, so releasing them can never fail.
     pub(super) held: usize,
-    /// The key and velocity asked to sound from outside the clips.
-    audition_wanted: Option<(u8, u8)>,
-    /// The audition key the device holds. It is kept apart from `sounding`, which a jump or a
-    /// silent block releases.
-    audition_sounding: Option<u8>,
+    /// The keys, one bit each, and the velocity asked to sound from outside the clips.
+    audition_wanted: Option<(u128, u8)>,
+    /// The audition keys the device holds. They are kept apart from `sounding`, which a jump or
+    /// a silent block releases.
+    audition_sounding: u128,
     /// Where the next block starts if playback runs on without a jump.
     next_position: Option<u64>,
     schedule_changed: bool,
@@ -88,15 +88,13 @@ impl MidiPlayer {
     /// processor was reset, so an auditioned note starts again too.
     pub(crate) fn forget_position(&mut self) {
         self.next_position = None;
-        if self.audition_sounding.take().is_some() {
-            self.held -= 1;
-        }
+        self.held -= std::mem::take(&mut self.audition_sounding).count_ones() as usize;
     }
 
-    /// Sets the note to sound outside the clips, as `(key, velocity)`. The next block sends
+    /// Sets the notes to sound outside the clips, as `(keys, velocity)`. The next block sends
     /// the change.
-    pub(crate) fn set_audition(&mut self, note: Option<(u8, u8)>) {
-        self.audition_wanted = note;
+    pub(crate) fn set_audition(&mut self, notes: Option<(u128, u8)>) {
+        self.audition_wanted = notes;
     }
 
     /// How many events were dropped since the last call.
@@ -163,37 +161,36 @@ impl MidiPlayer {
         self.play_audition(events);
     }
 
-    /// Makes the auditioned key the one asked for, on channel 0.
+    /// Makes the auditioned keys the ones asked for, on channel 0.
     fn play_audition(&mut self, events: &mut EventBuffer) {
-        let wanted_key = self.audition_wanted.map(|(key, _)| key);
-        if self.audition_sounding == wanted_key {
-            return;
-        }
-        if let Some(key) = self.audition_sounding.take() {
-            if self.sounding.contains(0, key) {
-                // The clip holds the key too, and ends it in its own time.
-                self.held -= 1;
-            } else {
-                let off = Event::NoteOff {
+        let (wanted, velocity) = self.audition_wanted.unwrap_or_default();
+        for key in 0..128u8 {
+            let bit = 1u128 << key;
+            if self.audition_sounding & bit != 0 && wanted & bit == 0 {
+                self.audition_sounding &= !bit;
+                if self.sounding.contains(0, key) {
+                    // The clip holds the key too, and ends it in its own time.
+                    self.held -= 1;
+                } else {
+                    let off = Event::NoteOff {
+                        offset: 0,
+                        channel: 0,
+                        key,
+                    };
+                    self.release(off, events);
+                }
+            } else if self.audition_sounding & bit == 0 && wanted & bit != 0 {
+                let on = Event::NoteOn {
                     offset: 0,
                     channel: 0,
                     key,
+                    velocity,
                 };
-                self.release(off, events);
+                if self.push_if_room(on, 1, events) {
+                    self.audition_sounding |= bit;
+                    self.held += 1;
+                }
             }
-        }
-        let Some((key, velocity)) = self.audition_wanted else {
-            return;
-        };
-        let on = Event::NoteOn {
-            offset: 0,
-            channel: 0,
-            key,
-            velocity,
-        };
-        if self.push_if_room(on, 1, events) {
-            self.audition_sounding = Some(key);
-            self.held += 1;
         }
     }
 

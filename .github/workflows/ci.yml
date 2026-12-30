@@ -139,6 +139,11 @@ jobs:
     needs: [plan, version, linux, deny, windows]
     # Runs when the jobs above passed or were skipped.
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    # For the attestation: a signed record that this workflow built the file.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.plan.outputs.version }}
@@ -167,6 +172,13 @@ jobs:
             -d "AppName=$APP_NAME" -d "GuiBin=$GUI_BIN" -d "CliName=$CLI_NAME" -d "Ext=$PROJECT_EXTENSION" \
             -wx \
             -o "$APP_ID-$VERSION-x64.msi"
+      # A fork or Dependabot has no token to sign with.
+      - if: >-
+          github.event_name != 'pull_request' ||
+          (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.APP_ID }}-*-x64.msi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_ID }}-windows-installer
@@ -178,6 +190,11 @@ jobs:
     needs: [plan, version, linux, deny, windows]
     # Runs when the jobs above passed or were skipped.
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    # For the attestation: a signed record that this workflow built the file.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.plan.outputs.version }}
@@ -203,6 +220,13 @@ jobs:
           cp LICENSE crates/daw-vst3/THIRD_PARTY.md "$DIR/"
           cp -r library "$DIR/"
           tar -czf "$DIR.tar.gz" "$DIR"
+      # A fork or Dependabot has no token to sign with.
+      - if: >-
+          github.event_name != 'pull_request' ||
+          (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.APP_ID }}-*-x86_64-linux.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_ID }}-linux-tarball
@@ -214,6 +238,11 @@ jobs:
     needs: [plan, version, linux, deny, windows]
     # Runs when the jobs above passed or were skipped.
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.build_packages == 'true' }}
+    # For the attestation: a signed record that this workflow built the file.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     env:
@@ -236,6 +265,13 @@ jobs:
           cd packaging/arch
           sed -i "s/^pkgver=.*/pkgver=$VERSION/" PKGBUILD
           sudo -u builder APP_SRC="$GITHUB_WORKSPACE" PKGDEST="$GITHUB_WORKSPACE" makepkg --nodeps
+      # A fork or Dependabot has no token to sign with.
+      - if: >-
+          github.event_name != 'pull_request' ||
+          (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.APP_ID }}-*.pkg.tar.zst
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP_ID }}-arch-package
@@ -283,6 +319,7 @@ jobs:
           run-id: ${{ needs.plan.outputs.packages_run || github.run_id }}
       - name: Check that all three packages of this version are there
         run: ls -l "dist/$APP_ID-${TAG#v}-x64.msi" "dist/$APP_ID-${TAG#v}-x86_64-linux.tar.gz" "dist/$APP_ID-${TAG#v}"-*.pkg.tar.zst
+      - run: cd dist && sha256sum -- * > SHA256SUMS
       - run: bash packaging/release-notes.sh "$TAG" > notes.md
       # Pushed first: GitHub can refuse to create the tag itself when the commit changes a workflow.
       - run: git tag "$TAG" && git push origin "refs/tags/$TAG"

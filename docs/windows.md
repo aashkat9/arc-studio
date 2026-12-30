@@ -7,7 +7,9 @@ WASAPI, which ships with Windows.
 
 Download `arc-<version>-x64.msi` from [Releases](../../../releases). To try a pull request into
 `main` before it is merged, use the `arc-windows-installer` artifact of its CI run.
-The installer is not code-signed, so SmartScreen asks for confirmation.
+The installer is not code-signed and Arc is too new to have a reputation, so SmartScreen may warn
+that "Windows protected your PC". If the file came from the Releases page, click **More info**,
+then **Run anyway**.
 
 It installs to `Program Files\Arc`, or a folder you choose, and adds a Start-menu shortcut and an
 association for `*.arc` project files, so double-clicking one opens it in Arc. You can turn off:

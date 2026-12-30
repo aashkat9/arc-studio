@@ -86,9 +86,10 @@ pub enum Command {
     Loop,
     GoToStart,
     Record,
+    TypingKeyboard,
 }
 
-pub const KEYED_COMMANDS: [(Command, Chord); 19] = [
+pub const KEYED_COMMANDS: [(Command, Chord); 20] = [
     (Command::NewProject, Chord::command(ChordKey::Char('n'))),
     (Command::OpenProject, Chord::command(ChordKey::Char('o'))),
     (Command::Save, Chord::command(ChordKey::Char('s'))),
@@ -130,6 +131,7 @@ pub const KEYED_COMMANDS: [(Command, Chord); 19] = [
     (Command::Loop, Chord::plain(ChordKey::Char('c'))),
     (Command::GoToStart, Chord::plain(ChordKey::Enter)),
     (Command::Record, Chord::plain(ChordKey::Char('r'))),
+    (Command::TypingKeyboard, Chord::command(ChordKey::Char('k'))),
 ];
 
 impl Command {
@@ -153,6 +155,7 @@ impl Command {
             Command::Loop => Message::Transport(Transport::ToggleCycle),
             Command::GoToStart => Message::Transport(Transport::GoToStart),
             Command::Record => Message::Transport(Transport::ToggleRecord),
+            Command::TypingKeyboard => Message::ToggleTypingKeyboard,
         }
     }
 
@@ -600,6 +603,10 @@ fn transport_menu(app: &App) -> Menu {
         checked: app.is_looping(),
         ..keyed("Loop", Command::Loop, true)
     };
+    let typing_item = Item {
+        checked: app.typing.on,
+        ..keyed("Typing Keyboard", Command::TypingKeyboard, true)
+    };
     Menu {
         title: "Transport",
         entries: vec![
@@ -607,6 +614,7 @@ fn transport_menu(app: &App) -> Menu {
             Entry::Item(keyed(record_label, Command::Record, true)),
             Entry::Item(loop_item),
             Entry::Item(keyed("Go to Start", Command::GoToStart, true)),
+            Entry::Item(typing_item),
             Entry::Separator,
             Entry::Item(item("Tempo…", Some(Message::FocusTempo))),
             Entry::Item(item("Time Signature…", Some(Message::FocusSignature))),

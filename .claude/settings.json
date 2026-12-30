@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/target/**)",
+      "Read(/.delta/**)",
+      "Read(*.flac)",
+      "Read(.env)",
+      "Read(.env.*)",
+      "Read(*.pem)",
+      "Read(*.key)"
+    ]
+  }
+}

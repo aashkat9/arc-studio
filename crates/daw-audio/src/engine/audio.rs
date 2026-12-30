@@ -8,12 +8,10 @@ use assert_no_alloc::assert_no_alloc;
 use rtrb::{Consumer, Producer, PushError};
 use triple_buffer::Input;
 
-use daw_model::AuditionNote;
-
 use super::input::InputPort;
 use super::output_resampler::OutputResampler;
 use super::{
-    EngineCommand, EngineStats, LOAD_SMOOTHING, MAX_CALLBACK_FRAMES, PreviewPlayer,
+    EngineCommand, EngineStats, HeldNotes, LOAD_SMOOTHING, MAX_CALLBACK_FRAMES, PreviewPlayer,
     TransportCommand, TransportSnapshot,
 };
 use crate::EngineError;
@@ -40,6 +38,8 @@ pub(super) struct Playback {
     /// frames captured stay in step with the position.
     pub(super) recording: bool,
     pub(super) audition: Audition,
+    /// The last block was not rendered.
+    pub(super) silent: bool,
 }
 
 impl Playback {
@@ -87,14 +87,24 @@ impl Playback {
         }
     }
 
-    /// With the transport stopped, only a monitored input or an auditioned note makes sound,
-    /// and the position stays where it is.
+    /// With the transport stopped, only a monitored input, an auditioned note or an open plugin
+    /// window makes sound, and the position stays where it is.
     fn render_stopped(&mut self, left: &mut [f32], right: &mut [f32], input: InputBlock<'_>) {
-        if self.audition == Audition::Idle && !self.graph.monitors_input(false, false) {
+        let open_window = self.graph.wants_to_run();
+        if self.audition == Audition::Idle
+            && !open_window
+            && !self.graph.monitors_input(false, false)
+        {
             left.fill(0.0);
             right.fill(0.0);
+            self.silent = true;
             return;
         }
+        // Voices held since the graph went quiet would sound as the window opens.
+        if self.silent && open_window {
+            self.graph.reset();
+        }
+        self.silent = false;
         let input = InputBlock {
             playing: false,
             recording: false,
@@ -231,10 +241,11 @@ impl AudioEngine {
         }
     }
 
-    fn apply_audition(&mut self, note: Option<AuditionNote>) {
-        if note.is_some() {
+    fn apply_audition(&mut self, notes: Option<HeldNotes>) {
+        if notes.is_some() {
             let wakes_a_silent_graph = !self.playback.playing
                 && self.playback.audition == Audition::Idle
+                && !self.playback.graph.wants_to_run()
                 && !self.playback.graph.monitors_input(false, false);
             // Voices held over a pause would sound with the note.
             if wakes_a_silent_graph {
@@ -245,7 +256,7 @@ impl AudioEngine {
             let tail = self.playback.graph.audition_tail_samples();
             self.playback.audition = Audition::Tail(tail);
         }
-        self.playback.graph.set_audition(note);
+        self.playback.graph.set_audition(notes);
     }
 
     fn apply_transport(&mut self, command: TransportCommand) {
@@ -254,6 +265,10 @@ impl AudioEngine {
             TransportCommand::Pause => {
                 self.end_recording();
                 self.playback.playing = false;
+                // The graph runs on for an open plugin window, where held notes would ring.
+                if self.playback.graph.wants_to_run() {
+                    self.reset();
+                }
             }
             TransportCommand::Stop => {
                 self.end_recording();
@@ -339,7 +354,9 @@ impl AudioEngine {
             }
             None => InputBlock::none(false),
         };
-        let renders = self.playback.playing || self.playback.audition != Audition::Idle;
+        let renders = self.playback.playing
+            || self.playback.audition != Audition::Idle
+            || self.playback.graph.wants_to_run();
         match self.resampler.as_mut() {
             Some(resampler) if renders => {
                 let playback = &mut self.playback;
@@ -348,6 +365,7 @@ impl AudioEngine {
                 });
             }
             Some(_) => {
+                self.playback.silent = true;
                 left.fill(0.0);
                 right.fill(0.0);
             }

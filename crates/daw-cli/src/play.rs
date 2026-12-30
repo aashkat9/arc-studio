@@ -337,6 +337,10 @@ fn describe_event(event: &AudioEvent) -> String {
         AudioEvent::PluginStateNotSaved { name, reason } => {
             format!("the newest state of the plugin {name} was not saved: {reason}")
         }
+        AudioEvent::PluginKey { key, pressed, .. } => {
+            let way = if *pressed { "pressed" } else { "released" };
+            format!("{key} was {way} in a plugin window")
+        }
     }
 }
 

@@ -211,9 +211,19 @@ fn signature_field(app: &App) -> Element<'_, Message> {
 }
 
 fn view_group(app: &App) -> Element<'_, Message> {
-    row![master_meter(app), export_button(app),]
+    row![typing_button(app), master_meter(app), export_button(app),]
         .spacing(theme::SPACING)
         .align_y(Alignment::Center)
+        .into()
+}
+
+/// Lit while the computer's keyboard plays notes.
+fn typing_button(app: &App) -> Element<'_, Message> {
+    widget::button(theme::centered(theme::body("Keys")))
+        .height(layout::ICON_BUTTON_SIZE)
+        .padding([0, 10])
+        .style(theme::flat_button(app.typing.on))
+        .on_press(Message::ToggleTypingKeyboard)
         .into()
 }
 

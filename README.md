@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.1.0). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.1.1). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -29,6 +29,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 - Generators: Basic Synth, a two-oscillator polyphonic instrument, a Drum Kit with sixteen pads to a bank that plays one sound per note, with velocity layers, start, length, decay and gate (load a kit on its card, or drag kits and single sounds from the library), or an installed instrument plugin, picked from a searchable list. Effects: gain and parametric EQ.
 - A resizable bottom dock with the device chain, the editor and the mixer.
 - Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit. Click or drag its ruler to move the playhead.
+- Try an instrument without pressing play: a plugin window's own on-screen keyboard sounds, and **Typing Keyboard** (Ctrl+K, or the Keys button) plays the selected instrument from your computer keys. A to ; are the notes, Z and X change the octave. On Linux it also works while a plugin window has the focus.
 - Undo history, autosave, and recovery of unsaved work and interrupted recordings.
 - Export the mix to WAV.
 - A library panel with two bundled drum kits (Big Rusty and DRS Kit): search, filter by category, and hear each sound, also while the song plays. Drag or double-click a sound onto the timeline or a Drum Kit pad, or drag a kit onto the empty timeline for a new track. Your own sounds go in **My Library** below them: make folders there, and add files or whole folders with the buttons at the top of the panel, or by dropping them on the window (not on Wayland, where the app's windowing library reports no file drops). The panel resizes from 200 to 360 px.
@@ -46,9 +47,13 @@ Arc is still early, so expect each version to bring drastic and sometimes breaki
 
 Download the latest build from [Releases](../../releases):
 
-- **Windows 10/11:** `arc-<version>-x64.msi`, not code-signed. See [docs/windows.md](docs/windows.md).
+- **Windows 10/11:** `arc-<version>-x64.msi`. See [docs/windows.md](docs/windows.md).
 - **Linux (x86_64):** `arc-<version>-x86_64-linux.tar.gz`. Unpack it and run `./arc-studio`.
 - **Arch, CachyOS, Manjaro:** a `.pkg.tar.zst`. Install it with `sudo pacman -U arc-*.pkg.tar.zst`.
+
+> **Windows may warn you when you install.** SmartScreen shows "Windows protected your PC" because the installer is not code-signed and Arc is too new to have built up a reputation. The warning does not mean Windows found anything wrong with the file. If you downloaded it from this repository's [Releases](../../releases) page, click **More info**, then **Run anyway**.
+
+Releases after 0.1.0 can be checked before you install. `SHA256SUMS` lists the hash of each file (`sha256sum -c SHA256SUMS --ignore-missing` on Linux), and `gh attestation verify <file> --repo aashkat9/arc-studio` confirms that this repository's CI built it.
 
 ## Build from source
 

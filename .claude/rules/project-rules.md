@@ -6,11 +6,26 @@ When the user asks for designs, ALWAYS create the prototypes in FigCraft, not as
 
 Always keep `docs/architecture.md`, `docs/roadmap.md` and `README.md` up to date.
 
+## Changelog
+
+Keep one changelog per major version. `CHANGELOG.md` holds every release of the current one: 0.1.0 up to the last release before 1.0.0 all go in today's file.
+
+At each new major release (1.0.0, 2.0.0 and so on):
+
+1. Move `CHANGELOG.md` to `changelog_archive/`, named after the major version it covers: `CHANGELOG-0.x.md`, then `CHANGELOG-1.x.md`.
+2. Start a new `CHANGELOG.md` with the new release under `## <version>`, which `packaging/release-notes.sh` reads.
+3. End the new file with a short `## Older changelogs` list that links to every file in `changelog_archive/`, newest first.
+
 ## Publishing branches
 
 - When asked to publish a branch that is being pushed for the first time (it does not exist upstream and has no PR), always stop and ask the user which version to use.
 - Always open a PR when pushing a new branch, if one is not already open. This applies even when a skill says not to open one.
-- If the user is running low on CI minutes, open it as a draft PR instead.
+
+## Scripts
+
+- Scripts that skills run go in `.claude/scripts/`. Skills share them: extend an existing script before writing another.
+- All other shell scripts go in `scripts/`. The scripts the release workflow calls stay in `packaging/` and `installer/`.
+- Write scripts in fish. The exception is a script CI runs: keep it in bash, because GitHub's runners do not include fish.
 
 ## Module layout
 

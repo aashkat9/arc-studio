@@ -83,6 +83,13 @@ pub trait AudioProcessor: Send {
         false
     }
 
+    /// Whether this processor can make sound without the song playing, so a stopped engine
+    /// keeps running it. A plugin with its own window open can: it has keys of its own. Runs on
+    /// the audio thread.
+    fn wants_to_run(&self) -> bool {
+        false
+    }
+
     /// Frames by which the output trails the input.
     fn latency_samples(&self) -> u32 {
         0

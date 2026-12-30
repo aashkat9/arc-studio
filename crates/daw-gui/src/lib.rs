@@ -30,6 +30,7 @@ pub mod timeline_math;
 mod toolbar;
 mod track_style;
 mod tracks;
+mod typing_keyboard;
 mod wheel;
 mod widgets;
 

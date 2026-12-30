@@ -63,7 +63,7 @@ pub(crate) enum FdEvent {
 }
 
 /// What happened to one of our windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WindowEvent {
     Resized {
         window: WindowId,
@@ -72,6 +72,15 @@ pub(crate) enum WindowEvent {
     },
     /// The user wants it closed. It is still there.
     CloseRequested { window: WindowId },
+    /// A key of the typing keyboard went down or up while some X11 window had the focus.
+    #[cfg(not(windows))]
+    Key {
+        /// Its letter on a US layout, whatever the user's layout prints on it.
+        key: char,
+        pressed: bool,
+        /// The focused window and everything around it.
+        focus: Vec<WindowId>,
+    },
     /// The user let go of the window's edge or title bar.
     #[cfg(windows)]
     DragEnded { window: WindowId },

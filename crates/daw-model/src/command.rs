@@ -554,6 +554,16 @@ pub enum RuntimeAction {
         /// The note, or `None` to release.
         note: Option<AuditionNote>,
     },
+    /// Sounds several notes on a track's instrument at once, as the typing keyboard does. It
+    /// takes the place of [`RuntimeAction::AuditionNote`], and no pitches releases them.
+    HoldKeys {
+        /// The instrument track that plays them.
+        track: TrackId,
+        /// The MIDI keys held down, 0 to 127.
+        pitches: Vec<u8>,
+        /// How hard they are struck, 1 to 127.
+        velocity: u8,
+    },
 }
 
 impl RuntimeAction {
@@ -577,6 +587,7 @@ impl RuntimeAction {
             RuntimeAction::RecordStart => "record_start",
             RuntimeAction::RecordStop => "record_stop",
             RuntimeAction::AuditionNote { .. } => "audition_note",
+            RuntimeAction::HoldKeys { .. } => "hold_keys",
         }
     }
 }
@@ -615,6 +626,11 @@ mod tests {
             RuntimeAction::RecordStart,
             RuntimeAction::RecordStop,
             RuntimeAction::AuditionNote { note: None },
+            RuntimeAction::HoldKeys {
+                track: TrackId::new(1),
+                pitches: vec![60, 64],
+                velocity: 100,
+            },
         ];
         for action in actions {
             let json = serde_json::to_value(&action).unwrap();

@@ -88,7 +88,7 @@ All crates live in `crates/`. The workspace is defined in `Cargo.toml`. The allo
 | `AssetId`, `ClipId`, `PlacementId`, `TrackId`, `DeviceId`, `NoteId` | Typed IDs from one shared counter | `id.rs` |
 | `ParamId`, `ParamSpec`, `get_param` / `set_param` | Addressing and validating device params (all `f64`, as in CLAP). A Drum Kit pad's is `drum.<note>.<name>`, and only filled pads have any. A plugin parameter is `plugin.<id>` in every format, checked by `ExternalDevice::set_param`; a stepped one takes only multiples of its `step` | `params.rs` |
 | `EditCommand` | Undoable edits (track, clip, MIDI note and controller, placement, device, routing, tempo) | `command.rs` |
-| `RuntimeAction` | Transport, loop, render, start/stop audio, note audition. Never undoable | `command.rs` |
+| `RuntimeAction` | Transport, loop, render, start/stop audio, note audition, held keys. Never undoable | `command.rs` |
 | `Telemetry`, `AudioEvent`, `AudioOutputSettings` | What front ends read back from the engine | `telemetry.rs` |
 
 **Track types.** Every track is an audio track (the default) or an instrument track, and no command changes it. `integrity` enforces the rules on load and after every edit, failing with `CoreError::WrongTrackKind`, so the GUI, the CLI and scripts agree:
@@ -312,6 +312,10 @@ sequenceDiagram
 
 **Audition.** The piano roll sends `RuntimeAction::AuditionNote` to hear one note on a track. It is state, not a queued event: each `MidiPlayer` holds the note that should sound and compares it with the one that does, after its clip's events. So a new note replaces the last, and a muted track plays nothing late. While stopped, the graph runs for the audition and for the release tail after it, then goes quiet; waking a silent graph resets it first, so paused notes stay silent. If the command queue is full, the controller keeps the latest request and sends it again, so a release is never lost.
 
+While a plugin's window is open, the graph also runs while stopped (`AudioProcessor::wants_to_run`), so the window's own on-screen keyboard is heard. Waking a silent graph for it, or pausing with it open, resets the graph first.
+
+**Typing keyboard.** With Transport > Typing Keyboard on, the computer keys play the selected instrument track. The GUI sends every held note as one `RuntimeAction::HoldKeys`, which shares the audition's slot. Keys typed in a plugin window never reach iced: on X11 the plugin thread reads XInput2 raw key events, keeps those typed while an editor has the focus, and reports them as `AudioEvent::PluginKey`, so they play the track that holds that plugin. Windows has no plugin-window capture yet, and played notes are not recorded.
+
 **Parameter changes** wait in the device's `EventBuffer` until the device runs, so a change made while it is bypassed, muted or stopped is not lost. Only the latest value of each parameter is kept.
 
 ### 4.5 Telemetry back to the screen
@@ -455,7 +459,7 @@ flowchart LR
 - Edits wait while the user has a transaction open in Arc. Anything the user does in Arc ends an edit that a plugin left open, so a plugin cannot block saving or undo.
 - A preset arrives as `params.rescan`. After 100 ms the plugin thread reads the values and the state together. If a value differs from what is known, the state becomes a `DeviceLoadState` step, and the rack adopts it instead of loading the plugin again. The same reading makes up for edits lost to a full queue.
 - Some plugins change a parameter and report nothing. Open editors are read again when one closes and before a project is closed, and a difference counts as above. State that is not a parameter is only saved by a capture.
-- While an editor is open and the plugin is not playing, the node processes short blocks of silence and drops the output. Some plugins report edits only while they process.
+- While an editor is open, the engine runs the graph even when stopped. A node that still is not asked to process (on a muted track, for example) processes short blocks of silence and drops the output, because some plugins report edits only while they process.
 - A value that the plugin does not want recorded is only shown (`Session::plugin_value`).
 
 #### A hung plugin
@@ -524,6 +528,7 @@ CI runs for pull requests, for merges into `main`, and by hand. A branch without
 - **Pull request into another branch:** the checks run.
 - **Pull request into `main` that changes the app:** the checks run, then the MSI, tarball and Arch package are built (not for a draft). The version in `Cargo.toml` must be higher than the one on `main` and have a `CHANGELOG.md` section.
 - **Merge of such a pull request:** the version is tagged and published with the packages the pull request built.
+- **Proof of origin:** each package job attests the file it builds (`actions/attest`; fork and Dependabot runs have no token, so they skip it), and the release adds `SHA256SUMS`.
 - **Carried-over results:** a run that passes stores a small artifact named after a hash of the code files. A later run on the same code finds it and skips the work. The hash for the checks leaves out the app's version number, so choosing a version does not repeat them. Packages are kept for 14 days. A merge after that builds them again.
 - **By hand** (Actions > ci > Run workflow): everything runs, nothing is published.
 

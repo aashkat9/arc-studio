@@ -268,6 +268,10 @@ impl AudioProcessor for PluginAudioNode {
         self.receives_midi
     }
 
+    fn wants_to_run(&self) -> bool {
+        !self.failed && self.editor_open.load(Ordering::Relaxed)
+    }
+
     fn latency_samples(&self) -> u32 {
         self.latency_samples
     }

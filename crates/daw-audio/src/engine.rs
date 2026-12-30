@@ -33,6 +33,7 @@ use triple_buffer::triple_buffer;
 pub use self::analysis::{FFT_SIZE, SPECTRUM_BINS, SPECTRUM_FLOOR_DB, SpectrumView};
 pub use self::audio::AudioEngine;
 use self::audio::{Audition, Playback};
+pub(crate) use self::command::HeldNotes;
 pub use self::command::QueueSizes;
 use self::command::{EngineCommand, TransportCommand};
 use self::controller::ControllerLinks;
@@ -139,6 +140,7 @@ pub fn engine_pair_with_input(
             loop_range: None,
             recording: false,
             audition: Audition::Idle,
+            silent: true,
         },
         resampler,
         input: input_port,
