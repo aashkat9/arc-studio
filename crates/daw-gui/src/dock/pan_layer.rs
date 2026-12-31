@@ -1,8 +1,11 @@
 //! A see-through layer over the row of device cards that pans it with the middle button,
-//! wherever the drag starts, and turns the wheel sideways between the cards.
+//! wherever the drag starts, and turns the wheel sideways between the cards. It knows where
+//! each card is, so it also takes the presses that are about a whole card: right-click for
+//! its menu, and Shift+click on its header to select a range.
 
+use daw_model::DeviceId;
 use iced::widget::canvas::{self, Action, Geometry};
-use iced::{Point, Rectangle, Renderer, Theme, mouse};
+use iced::{Point, Rectangle, Renderer, Theme, keyboard, mouse};
 
 use crate::app::Message;
 use crate::layout;
@@ -21,26 +24,61 @@ pub struct PanState {
     /// Where the pointer was when the wheel took hold of the row. Until it moves from there,
     /// the wheel stays on the row, whatever card scrolls under it.
     wheel_at: Option<Point>,
+    shift: bool,
+}
+
+/// Where one card is in the row, before scrolling.
+#[derive(Debug, Clone, Copy)]
+pub struct CardSpan {
+    pub device: DeviceId,
+    pub left: f32,
+    pub right: f32,
+    /// Whether the card's controls use the right button themselves.
+    pub body_takes_right_click: bool,
 }
 
 pub struct PanLayer {
     /// The width of everything in the row; there is nothing to pan when it fits.
     pub content_width: f32,
-    /// The left and right of each device card, before scrolling.
-    pub card_spans: Vec<(f32, f32)>,
+    pub card_spans: Vec<CardSpan>,
     pub scroll: f32,
 }
 
 impl PanLayer {
-    fn over_card(&self, bounds: Rectangle, position: Point) -> bool {
+    /// The card under `position`, and whether that is on its header.
+    fn card_at(&self, bounds: Rectangle, position: Point) -> Option<(CardSpan, bool)> {
         let x = position.x - bounds.x + self.scroll;
         let y = position.y - bounds.y;
-        let in_row = y >= layout::DOCK_PADDING && y <= bounds.height - layout::DOCK_PADDING;
-        in_row
-            && self
-                .card_spans
-                .iter()
-                .any(|(left, right)| x >= *left && x < *right)
+        if y < layout::DOCK_PADDING || y > bounds.height - layout::DOCK_PADDING {
+            return None;
+        }
+        let card = self
+            .card_spans
+            .iter()
+            .find(|card| x >= card.left && x < card.right)?;
+        Some((*card, y < layout::DOCK_PADDING + layout::CARD_HEADER_HEIGHT))
+    }
+
+    fn press_card(
+        &self,
+        state: &PanState,
+        button: mouse::Button,
+        bounds: Rectangle,
+        position: Point,
+    ) -> Option<Action<Message>> {
+        let (card, on_header) = self.card_at(bounds, position)?;
+        let device = card.device;
+        let message = match button {
+            mouse::Button::Left if state.shift && on_header => DockMessage::ExtendRange(device),
+            mouse::Button::Right if on_header || !card.body_takes_right_click => {
+                DockMessage::CardMenu {
+                    device,
+                    at: Some(position),
+                }
+            }
+            _ => return None,
+        };
+        Some(Action::publish(Message::Dock(message)).and_capture())
     }
 }
 
@@ -54,6 +92,9 @@ impl canvas::Program<Message> for PanLayer {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
+        if let canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
+            state.shift = modifiers.shift();
+        }
         let canvas::Event::Mouse(event) = event else {
             return None;
         };
@@ -66,6 +107,9 @@ impl canvas::Program<Message> for PanLayer {
                 // first move is the anchor.
                 state.pan = Some(None);
                 Some(Action::capture())
+            }
+            mouse::Event::ButtonPressed(button) => {
+                self.press_card(state, *button, bounds, cursor.position_over(bounds)?)
             }
             // A pan carries on outside the row.
             mouse::Event::CursorMoved { position } => {
@@ -91,7 +135,7 @@ impl canvas::Program<Message> for PanLayer {
                     return None;
                 }
                 if state.wheel_at.is_none() {
-                    if self.over_card(bounds, position) {
+                    if self.card_at(bounds, position).is_some() {
                         return None;
                     }
                     state.wheel_at = Some(position);
@@ -144,10 +188,19 @@ mod tests {
         width: 800.0,
         height: 300.0,
     };
+    fn card(right: f32) -> CardSpan {
+        CardSpan {
+            device: DeviceId::new(1),
+            left: 12.0,
+            right,
+            body_takes_right_click: false,
+        }
+    }
+
     fn layer(content_width: f32) -> PanLayer {
         PanLayer {
             content_width,
-            card_spans: vec![(12.0, 612.0)],
+            card_spans: vec![card(612.0)],
             scroll: 0.0,
         }
     }
@@ -212,6 +265,34 @@ mod tests {
     }
 
     #[test]
+    fn a_card_reports_right_clicks_and_shift_clicks_on_its_header() {
+        let mut layer = layer(800.0);
+        let mut state = PanState::default();
+        let header = Point::new(100.0, 515.0);
+        let right = mouse::Event::ButtonPressed(mouse::Button::Right);
+        let left = mouse::Event::ButtonPressed(mouse::Button::Left);
+        let menu = |sent: Option<Option<Message>>| {
+            matches!(
+                sent,
+                Some(Some(Message::Dock(DockMessage::CardMenu { .. })))
+            )
+        };
+
+        assert!(menu(send(&layer, &mut state, right, INSIDE)));
+        layer.card_spans[0].body_takes_right_click = true;
+        assert!(send(&layer, &mut state, right, INSIDE).is_none());
+        assert!(menu(send(&layer, &mut state, right, header)));
+
+        assert!(send(&layer, &mut state, left, header).is_none());
+        state.shift = true;
+        assert!(send(&layer, &mut state, left, INSIDE).is_none());
+        assert!(matches!(
+            send(&layer, &mut state, left, header),
+            Some(Some(Message::Dock(DockMessage::ExtendRange(_))))
+        ));
+    }
+
+    #[test]
     fn the_wheel_stays_on_the_row_until_the_pointer_moves() {
         let mut layer = layer(1_600.0);
         let mut state = PanState::default();
@@ -228,7 +309,7 @@ mod tests {
         ));
         // The row has scrolled a card under the still pointer.
         layer.scroll = 100.0;
-        layer.card_spans = vec![(12.0, 900.0)];
+        layer.card_spans = vec![card(900.0)];
         assert!(send(&layer, &mut state, wheel, in_gap).is_some());
 
         moved(&layer, &mut state, Point::new(620.0, 600.0));

@@ -117,19 +117,27 @@ impl App {
         self.play_typed_key(key, pressed, track);
     }
 
-    /// A key typed in a plugin's window plays the track that plugin is on.
+    /// A key typed in a plugin's window plays the instrument that plugin is in, or else the
+    /// one chosen on its track.
     pub(crate) fn typed_in_plugin(&mut self, device: DeviceId, key: char, pressed: bool) {
         if !self.typing.on {
             return;
         }
-        let track = self.session.as_ref().and_then(|session| {
-            let tracks = &session.state().tracks;
-            tracks
-                .iter()
-                .find(|(_, track)| track.device_chain.contains(&device))
-                .map(|(&id, _)| id)
+        let plays = self.session.as_ref().and_then(|session| {
+            let state = session.state();
+            let track = state.track_of_device(device)?;
+            match state.part_of_device(device) {
+                Some(part) => Some((track, part)),
+                None => self.picked(track),
+            }
         });
-        self.play_typed_key(key, pressed, track);
+        self.hold_typed_key(key, pressed, plays);
+    }
+
+    /// The track and the instrument chosen on it. An audio track has none.
+    fn picked(&self, track: TrackId) -> Option<(TrackId, PartNumber)> {
+        let parts = self.session.as_ref()?.state().parts_played(track);
+        (!parts.is_empty()).then(|| (track, self.instrument_pick(track).part))
     }
 
     pub(crate) fn toggle_typing_keyboard(&mut self) {
@@ -145,11 +153,11 @@ impl App {
     }
 
     fn play_typed_key(&mut self, key: char, pressed: bool, track: Option<TrackId>) {
-        // The first instrument plays. An audio track has none.
-        let plays = track.and_then(|id| {
-            let parts = self.session.as_ref()?.state().parts_played(id);
-            Some((id, *parts.first()?))
-        });
+        let plays = track.and_then(|track| self.picked(track));
+        self.hold_typed_key(key, pressed, plays);
+    }
+
+    fn hold_typed_key(&mut self, key: char, pressed: bool, plays: Option<(TrackId, PartNumber)>) {
         if self.typing.key(key, pressed, plays) {
             self.send_typed_keys();
         }
@@ -168,11 +176,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{EditCommand, OutputTarget, TrackKind};
+    use daw_model::{DeviceKind, EditCommand, OutputTarget, StockDevice, TrackKind};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::app::tests::app_with_project;
+    use crate::app::tests::{add_chain, app_with_project, wrap};
+    use crate::dock::piano_roll::InstrumentPick;
 
     fn pitches(keyboard: &TypingKeyboard) -> Vec<u8> {
         keyboard.held.values().copied().collect()
@@ -245,6 +254,29 @@ mod tests {
     }
 
     #[test]
+    fn switching_instrument_lets_go_of_held_keys_and_typing_plays_the_chosen_one() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = wrap(&mut app);
+        let second = "2".parse().unwrap();
+        add_chain(&mut app, container, "Sub", Some(second), None);
+        let track = app.view.selected_track.unwrap();
+        app.play_typed_key('a', true, Some(track));
+        assert_eq!(app.typing.plays, Some((track, PartNumber::FIRST)));
+
+        app.choose_instrument(
+            track,
+            InstrumentPick {
+                part: second,
+                all: false,
+            },
+        );
+        assert!(app.typing.held.is_empty());
+        app.play_typed_key('a', true, Some(track));
+        assert_eq!(app.typing.plays, Some((track, second)));
+    }
+
+    #[test]
     fn the_octave_stays_in_the_midi_range() {
         let mut keyboard = TypingKeyboard::default();
         for _ in 0..20 {
@@ -252,5 +284,23 @@ mod tests {
         }
         keyboard.key(';', true, Some((TrackId::new(1), PartNumber::FIRST)));
         assert_eq!(pitches(&keyboard), [124]);
+    }
+
+    #[test]
+    fn a_plugin_in_a_container_plays_its_own_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = wrap(&mut app);
+        let synth = DeviceKind::Stock(StockDevice::Synth(Default::default()));
+        let second = add_chain(&mut app, container, "Lead", None, Some(synth));
+        let state = app.session.as_ref().unwrap().state();
+        let chain = &state.chains[&second];
+        let (device, part) = (chain.devices[0], chain.part.unwrap());
+        let track = state.track_of_device(device).unwrap();
+        app.typing.on = true;
+
+        app.typed_in_plugin(device, 'a', true);
+
+        assert_eq!(app.typing.plays, Some((track, part)));
     }
 }

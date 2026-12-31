@@ -66,6 +66,10 @@ pub const ADD_CARD_WIDTH: f32 = 100.0;
 pub const GENERATOR_EDGE_WIDTH: f32 = 10.0;
 /// Between two cards.
 pub const CARD_GAP: f32 = 16.0;
+/// The instrument list beside the piano roll, and its narrow form.
+pub const INSTRUMENT_LIST_WIDTH: f32 = 168.0;
+pub const NARROW_INSTRUMENT_LIST_WIDTH: f32 = 44.0;
+pub const INSTRUMENT_ROW_HEIGHT: f32 = 28.0;
 /// The knob in a device card: a 32 px dial, its name and its value (13 px each).
 pub const DIAL_SIZE: f32 = 32.0;
 pub const DIAL_LABEL_HEIGHT: f32 = 13.0;

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use super::Applied;
 use super::clamp;
+use super::clip::clip_for_track;
 use super::device::{
     chain_mut, chain_owner, device_mut, forget_chain, forget_device, insert_device, place_device,
 };
@@ -173,21 +174,8 @@ fn swap_with_first_part(state: &mut ProjectState, track: TrackId, part: PartNumb
             midi.parts.insert(part, first);
         }
 
-        let is_shared = state
-            .placements
-            .values()
-            .any(|placement| placement.clip == clip_id && placement.track != track);
-        if !is_shared {
-            state.clips.insert(clip_id, Clip::Midi(midi));
-            continue;
-        }
-        let copy = ClipId::new(state.allocate_id());
-        state.clips.insert(copy, Clip::Midi(midi));
-        for (_, placement) in state.placements.iter_mut() {
-            if placement.clip == clip_id && placement.track == track {
-                placement.clip = copy;
-            }
-        }
+        let own = clip_for_track(state, clip_id, track);
+        state.clips.insert(own, Clip::Midi(midi));
     }
 }
 
@@ -332,12 +320,7 @@ pub(super) fn container_holding(
     chain: ChainId,
 ) -> Result<DeviceId, CoreError> {
     state
-        .devices
-        .iter()
-        .find(|(_, device)| {
-            matches!(&device.kind, DeviceKind::Container(container) if container.chains.contains(&chain))
-        })
-        .map(|(id, _)| *id)
+        .container_of(chain)
         .ok_or_else(|| CoreError::not_found(EntityKind::Chain, chain.get()))
 }
 

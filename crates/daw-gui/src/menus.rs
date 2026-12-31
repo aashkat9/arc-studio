@@ -3,15 +3,21 @@
 
 use daw_core::{routing_targets, sends_from};
 use daw_model::{
-    ClipId, DeviceTarget, EditCommand, GainParams, OutputTarget, ParametricEqParams, PlacementId,
-    ProjectState, StockDevice, TrackId, TrackKind,
+    ChainId, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, GainParams,
+    OutputTarget, ParametricEqParams, PartNumber, PlacementId, ProjectState, StockDevice, TrackId,
+    TrackKind,
 };
 use iced::keyboard::{Key, Modifiers, key::Named};
 
 use crate::app::{App, Message, Transport};
+use crate::context_menu::MenuSubject;
 use crate::dialogs::DialogMessage;
+use crate::dock::piano_roll::InstrumentMessage;
+use crate::dock::piano_roll::instruments::{self, RenameTarget};
+use crate::dock::piano_roll::shown_clip;
 use crate::dock::{
-    DockMessage, DockTab, generator_of, replaceable_generator, selected_device_slot,
+    DockMessage, DockTab, add_beside, chain_of, generator_of, replaceable_generator,
+    selected_device_slot, selected_devices, selected_effects,
 };
 
 /// A key press, as the menus label it and `shortcut` recognises it.
@@ -544,12 +550,16 @@ fn device_entries(app: Option<&App>) -> Vec<Entry> {
         let message = target.map(|target| Message::Dock(DockMessage::AddDevice { target, device }));
         item(label, message)
     };
-    let dock_target = app.and_then(|app| app.view.dock_target);
+    // The chain of the selected device, or else the track's or the master's.
+    let shown = app.and_then(|app| {
+        let owner = selected_device_slot(app).map(|slot| slot.owner);
+        owner.or(app.view.dock_target)
+    });
     let master = app.map(|_| DeviceTarget::Master);
     // The generator of the dock's chain, if it has one: it takes the first place.
     let generator = app.and_then(|app| {
         let state = app.session.as_ref()?.state();
-        generator_of(state, app.view.dock_target?)
+        generator_of(state, shown?)
     });
     let slot = app.and_then(selected_device_slot);
     // Only effects move or go away, and none goes ahead of the generator.
@@ -563,30 +573,410 @@ fn device_entries(app: Option<&App>) -> Vec<Entry> {
         Some(Message::Dock(DockMessage::MoveSelected(step)))
     };
     let selected = app.and_then(selected_device_slot).map(|slot| slot.device);
+    let several = app.is_some_and(|app| selected_effects(app).len() > 1);
     let removable = slot.map(|slot| slot.device);
     let changeable = app.and_then(|app| {
         let state = app.session.as_ref()?.state();
-        replaceable_generator(state, app.view.dock_target?)
+        replaceable_generator(state, shown?).and(shown)
     });
-    let change = changeable.map(|_| Message::Dock(DockMessage::OpenGeneratorPicker));
+    let change = changeable.map(|shown| Message::Dock(DockMessage::OpenGeneratorPicker(shown)));
     vec![
         Entry::Item(item("Change Instrument…", change)),
         Entry::Separator,
-        Entry::Item(add("Add Gain", dock_target, gain.clone())),
-        Entry::Item(add("Add Parametric EQ", dock_target, eq.clone())),
+        Entry::Item(add("Add Gain", shown, gain.clone())),
+        Entry::Item(add("Add Parametric EQ", shown, eq.clone())),
         Entry::Submenu {
             label: "Add to Master",
             items: vec![add("Gain", master, gain), add("Parametric EQ", master, eq)],
         },
         Entry::Separator,
         Entry::Item(keyed("Bypass", Command::Bypass, selected.is_some())),
-        Entry::Item(item("Move Earlier", move_by(-1))),
-        Entry::Item(item("Move Later", move_by(1))),
+        Entry::Item(item("Move Earlier", move_by(-1).filter(|_| !several))),
+        Entry::Item(item("Move Later", move_by(1).filter(|_| !several))),
+        Entry::Separator,
+        Entry::Item(item("Group into Container", app.and_then(group_message))),
+        Entry::Item(item(
+            "Insert Effect Container",
+            app.and_then(insert_message),
+        )),
+        Entry::Item(item("Unwrap", app.and_then(unwrap_message))),
         Entry::Separator,
         Entry::Item(item(
             "Delete Device",
-            removable.map(|device| Message::Edit(EditCommand::DeviceRemove { device })),
+            removable.map(|_| Message::Dock(DockMessage::DeleteSelected)),
         )),
+    ]
+}
+
+fn group_message(app: &App) -> Option<Message> {
+    let any = !selected_effects(app).is_empty();
+    any.then_some(Message::Dock(DockMessage::GroupSelected))
+}
+
+fn insert_message(app: &App) -> Option<Message> {
+    let any = !selected_effects(app).is_empty();
+    any.then_some(Message::Dock(DockMessage::InsertContainer))
+}
+
+/// Only a container with one chain left can be unwrapped.
+fn unwrap_message(app: &App) -> Option<Message> {
+    let [device] = selected_devices(app)[..] else {
+        return None;
+    };
+    let found = app.session.as_ref()?.state().devices.get(&device)?;
+    let DeviceKind::Container(container) = &found.kind else {
+        return None;
+    };
+    (container.chains.len() == 1).then_some(Message::Dock(DockMessage::UnwrapSelected))
+}
+
+/// The menu of a device's card. The card is selected, alone or as part of a range.
+fn card_entries(app: &App, device: DeviceId) -> Vec<Entry> {
+    let Some(session) = app.session.as_ref() else {
+        return Vec::new();
+    };
+    let Some(found) = session.state().devices.get(&device) else {
+        return Vec::new();
+    };
+    let is_container = matches!(found.kind, DeviceKind::Container(_));
+    let dock = |message| Some(Message::Dock(message));
+    let bypass = Entry::Item(keyed("Bypass", Command::Bypass, true));
+    let rename = Entry::Item(item(
+        "Rename\u{2026}",
+        dock(DockMessage::RenameStart(device)),
+    ));
+    let unwrap = Entry::Item(item("Unwrap", unwrap_message(app)));
+    let fold = if app.view.folded_containers.contains(&device) {
+        "Unfold"
+    } else {
+        "Fold"
+    };
+    let fold = Entry::Item(item(fold, dock(DockMessage::ToggleFold(device))));
+    if found.category() == DeviceCategory::Generator {
+        let add = add_beside(session.state(), device);
+        let label = if matches!(add, Some(DockMessage::AddLayer(_))) {
+            "Add Layer\u{2026}"
+        } else {
+            "Add Instrument\u{2026}"
+        };
+        let mut entries = vec![Entry::Item(item(label, add.map(Message::Dock)))];
+        if is_container {
+            entries.extend([bypass, fold, unwrap, rename]);
+        } else {
+            let change = Entry::Item(item(
+                "Change Instrument\u{2026}",
+                selected_device_slot(app)
+                    .and_then(|slot| dock(DockMessage::OpenGeneratorPicker(slot.owner))),
+            ));
+            entries.extend([change, bypass, rename]);
+        }
+        return entries;
+    }
+    let step = |by: isize| {
+        let slot = selected_device_slot(app)?;
+        let index = slot.index.checked_add_signed(by)?;
+        let chain = chain_of(session.state(), slot.owner)?;
+        let target = session.state().devices.get(chain.get(index)?)?;
+        // Nothing goes ahead of the instrument.
+        let allowed = target.category() == DeviceCategory::Effect;
+        (allowed && selected_effects(app).len() == 1)
+            .then_some(Message::Dock(DockMessage::MoveSelected(by)))
+    };
+    let mut entries = vec![
+        bypass,
+        Entry::Item(item("Group into Container", group_message(app))),
+        Entry::Item(item("Insert Effect Container", insert_message(app))),
+    ];
+    if is_container {
+        entries.extend([fold, unwrap]);
+    }
+    entries.extend([
+        rename,
+        Entry::Item(item("Move Earlier", step(-1))),
+        Entry::Item(item("Move Later", step(1))),
+        Entry::Separator,
+        Entry::Item(Item {
+            shortcut: Some("Del".to_owned()),
+            ..item("Delete Device", dock(DockMessage::DeleteSelected))
+        }),
+    ]);
+    entries
+}
+
+/// The menu of a chain's row on a container's card.
+fn chain_entries(app: &App, chain: ChainId) -> Vec<Entry> {
+    let Some(state) = app.session.as_ref().map(|session| session.state()) else {
+        return Vec::new();
+    };
+    let found = state.container_of(chain).and_then(|container| {
+        match &state.devices.get(&container)?.kind {
+            DeviceKind::Container(found) => Some((container, found)),
+            _ => None,
+        }
+    });
+    let (Some((container, found)), Some(details)) = (found, state.chains.get(&chain)) else {
+        return Vec::new();
+    };
+    let Some(at) = found.chains.iter().position(|id| *id == chain) else {
+        return Vec::new();
+    };
+    let dock = |message| Some(Message::Dock(message));
+    let entry = |label: &str, message| Entry::Item(item(label, message));
+    let target = DeviceTarget::Chain(chain);
+    let mut entries = vec![entry(
+        "Rename\u{2026}",
+        Some(Message::Instrument(InstrumentMessage::Rename(
+            RenameTarget::Chain(chain),
+        ))),
+    )];
+    if generator_of(state, target).is_some() {
+        let change = replaceable_generator(state, target)
+            .and_then(|_| dock(DockMessage::OpenGeneratorPicker(target)));
+        entries.push(entry("Change Instrument\u{2026}", change));
+    }
+    // Only the chains of a track's own instrument container have a part.
+    if details.part.is_some() && state.track_of_device(container).is_some() {
+        let shared = found
+            .chains
+            .iter()
+            .filter_map(|id| state.chains.get(id))
+            .filter(|other| other.part == details.part)
+            .count()
+            > 1;
+        entries.push(entry(
+            "Layer with This Instrument",
+            dock(DockMessage::LayerChain(chain)),
+        ));
+        let stop = shared.then_some(Message::Dock(DockMessage::StopLayering(chain)));
+        entries.push(entry("Stop Layering", stop));
+    }
+    let step = |by| Message::Dock(DockMessage::MoveChain { chain, by });
+    let last = found.chains.len() - 1;
+    let remove = (last > 0).then_some(Message::Dock(DockMessage::RemoveChain(chain)));
+    entries.extend([
+        Entry::Separator,
+        entry("Move Up", (at > 0).then(|| step(-1))),
+        entry("Move Down", (at < last).then(|| step(1))),
+        Entry::Separator,
+        entry("Remove", remove),
+    ]);
+    entries
+}
+
+/// What the + at the end of an open chain adds.
+fn add_to_entries(chain: ChainId) -> Vec<Entry> {
+    let target = DeviceTarget::Chain(chain);
+    let dock = |label: &str, message| Entry::Item(item(label, Some(Message::Dock(message))));
+    let add = |label, device| dock(label, DockMessage::AddDevice { target, device });
+    vec![
+        add("Add Gain", StockDevice::Gain(GainParams::default())),
+        add(
+            "Add Parametric EQ",
+            StockDevice::ParametricEq(ParametricEqParams::default()),
+        ),
+        dock("Add Plugin\u{2026}", DockMessage::OpenPluginBrowser(target)),
+        dock("Add Effect Container", DockMessage::AddContainer(target)),
+    ]
+}
+
+pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
+    match subject {
+        MenuSubject::Device(device) => return card_entries(app, device),
+        MenuSubject::Chain(chain) => return chain_entries(app, chain),
+        MenuSubject::AddTo(chain) => return add_to_entries(chain),
+        MenuSubject::Instrument(_) | MenuSubject::Unplayed(_) | MenuSubject::Notes => {}
+    }
+    if !app.piano_roll_is_shown() {
+        return Vec::new();
+    }
+    let (Some(session), Some(shown)) = (app.session.as_ref(), shown_clip(app)) else {
+        return Vec::new();
+    };
+    let state = session.state();
+    match subject {
+        MenuSubject::Instrument(part) => instrument_entries(state, shown.track, part, |part| {
+            app.selected_would_move(part)
+        }),
+        MenuSubject::Unplayed(part) => unplayed_entries(state, shown.track, part),
+        MenuSubject::Notes => note_entries(app, state, shown.track),
+        MenuSubject::Device(_) | MenuSubject::Chain(_) | MenuSubject::AddTo(_) => Vec::new(),
+    }
+}
+
+/// The menu of the selected notes.
+fn note_entries(app: &App, state: &ProjectState, track: TrackId) -> Vec<Entry> {
+    let rows = instruments::rows(state, track);
+    let to = |copy: bool| {
+        let others = rows.iter().filter(|_| rows.len() > 1);
+        others
+            .filter(|row| app.selected_would_move(row.part))
+            .map(|row| {
+                let message = InstrumentMessage::SendSelected {
+                    part: row.part,
+                    copy,
+                };
+                item(row.name.clone(), Some(Message::Instrument(message)))
+            })
+            .collect()
+    };
+    let delete = Item {
+        shortcut: Some("Del".to_owned()),
+        ..item("Delete Notes", Some(Message::DeleteSelection))
+    };
+    vec![
+        Entry::Submenu {
+            label: "Move to",
+            items: to(false),
+        },
+        Entry::Submenu {
+            label: "Copy to",
+            items: to(true),
+        },
+        Entry::Separator,
+        Entry::Item(delete),
+    ]
+}
+
+/// The menu of a "No instrument" row.
+fn unplayed_entries(state: &ProjectState, track: TrackId, part: PartNumber) -> Vec<Entry> {
+    if !instruments::unplayed(state, track).contains_key(&part) {
+        return Vec::new();
+    }
+    let send = |message| Some(Message::Instrument(message));
+    let targets = instruments::rows(state, track)
+        .into_iter()
+        .map(|row| {
+            let message = InstrumentMessage::MoveUnplayed {
+                from: part,
+                to: row.part,
+            };
+            item(row.name, send(message))
+        })
+        .collect();
+    vec![
+        Entry::Item(item(
+            "Add Instrument\u{2026}",
+            send(InstrumentMessage::AddFor(part)),
+        )),
+        Entry::Submenu {
+            label: "Move Notes to",
+            items: targets,
+        },
+        Entry::Separator,
+        Entry::Item(item(
+            "Delete Notes",
+            send(InstrumentMessage::DeleteUnplayed(part)),
+        )),
+    ]
+}
+
+/// The menu of one row of the piano roll's instrument list. A row of layered chains names
+/// each chain where an item is about one of them.
+pub(crate) fn instrument_entries(
+    state: &ProjectState,
+    track: TrackId,
+    part: PartNumber,
+    can_send: impl Fn(PartNumber) -> bool,
+) -> Vec<Entry> {
+    let rows = instruments::rows(state, track);
+    let Some(row) = rows.iter().find(|row| row.part == part) else {
+        return Vec::new();
+    };
+    let send = Message::Instrument;
+    let container = instruments::instrument_container(state, track);
+    let can_remove = container.is_some_and(|(_, found)| found.chains.len() > 1);
+    // One item, or one per chain of a shared row.
+    let per_chain = |label: &'static str,
+                     submenu: &'static str,
+                     message: &dyn Fn(ChainId) -> Option<Message>| {
+        if let [chain] = row.chains[..] {
+            return Entry::Item(item(label, message(chain)));
+        }
+        let items = row
+            .chains
+            .iter()
+            .filter_map(|id| Some(item(state.chains.get(id)?.name.clone(), message(*id))))
+            .collect();
+        Entry::Submenu {
+            label: submenu,
+            items,
+        }
+    };
+    let changeable = |target| {
+        replaceable_generator(state, target)
+            .map(|_| send(InstrumentMessage::ChangeInstrument(target)))
+    };
+    // A plain instrument has no chain: its items are about the device and the track.
+    let (rename, change, stop_layering, remove) = if row.chains.is_empty() {
+        let device = state
+            .tracks
+            .get(&track)
+            .and_then(|track| track.device_chain.first());
+        let rename =
+            device.map(|&device| send(InstrumentMessage::Rename(RenameTarget::Device(device))));
+        (
+            Entry::Item(item("Rename\u{2026}", rename)),
+            Entry::Item(item(
+                "Change Instrument\u{2026}",
+                changeable(DeviceTarget::Track(track)),
+            )),
+            Entry::Item(item("Stop Layering", None)),
+            Entry::Item(item("Remove Instrument", None)),
+        )
+    } else {
+        let shared = row.chains.len() > 1;
+        (
+            per_chain("Rename\u{2026}", "Rename", &|chain| {
+                Some(send(InstrumentMessage::Rename(RenameTarget::Chain(chain))))
+            }),
+            per_chain("Change Instrument\u{2026}", "Change Instrument", &|chain| {
+                changeable(DeviceTarget::Chain(chain))
+            }),
+            per_chain("Stop Layering", "Stop Layering", &|chain| {
+                shared.then(|| send(InstrumentMessage::StopLayering(chain)))
+            }),
+            per_chain("Remove Instrument", "Remove Instrument", &|chain| {
+                can_remove.then(|| send(InstrumentMessage::Remove(chain)))
+            }),
+        )
+    };
+    let toggle = |label: &str, on: bool, message: InstrumentMessage| {
+        Entry::Item(Item {
+            checked: on,
+            ..item(label, Some(send(message)))
+        })
+    };
+    let move_item = |label: &str, can: bool, message: InstrumentMessage| {
+        Entry::Item(item(label, can.then(|| send(message))))
+    };
+    let send_here = |label: &str, copy: bool| {
+        let message = InstrumentMessage::SendSelected { part, copy };
+        Entry::Item(item(label, can_send(part).then(|| send(message))))
+    };
+    vec![
+        rename,
+        change,
+        Entry::Separator,
+        send_here("Move Selected Notes Here", false),
+        send_here("Copy Selected Notes Here", true),
+        Entry::Separator,
+        Entry::Item(item(
+            "Layer with This Instrument",
+            Some(send(InstrumentMessage::Layer(part))),
+        )),
+        stop_layering,
+        Entry::Separator,
+        toggle("Mute", row.mute, InstrumentMessage::ToggleMute(part)),
+        toggle("Solo", row.solo, InstrumentMessage::ToggleSolo(part)),
+        Entry::Separator,
+        move_item("Move Up", row.number > 1, InstrumentMessage::MoveUp(part)),
+        move_item(
+            "Move Down",
+            row.number < rows.len(),
+            InstrumentMessage::MoveDown(part),
+        ),
+        Entry::Separator,
+        remove,
     ]
 }
 

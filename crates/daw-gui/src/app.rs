@@ -1,5 +1,4 @@
-use std::collections::BTreeSet;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,9 +6,9 @@ use std::time::{Duration, Instant};
 use daw_core::{Peaks, ProcessKind, Session};
 use daw_model::brand::APP_NAME;
 use daw_model::{
-    AssetId, AudioEvent, AudioOutputSettings, ClipId, DeviceId, DeviceKind, DeviceTarget,
-    EditCommand, EditorState, ExternalDeviceStatus, PlacementId, PluginCatalog, RuntimeAction,
-    Telemetry, Tick, TickRange, TrackId, TrackKind, bar_beat_sixteenth, bar_start,
+    AssetId, AudioEvent, AudioOutputSettings, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
+    EditCommand, EditorState, ExternalDeviceStatus, PartNumber, PlacementId, PluginCatalog,
+    RuntimeAction, Telemetry, Tick, TickRange, TrackId, TrackKind, bar_beat_sixteenth, bar_start,
 };
 use iced::keyboard::{
     self, Key, Modifiers,
@@ -19,10 +18,15 @@ use iced::widget::canvas::Cache;
 use iced::widget::{Space, column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task, event, mouse, time, window};
 
+use crate::arrivals;
 use crate::browser::{self, Browser, BrowserMessage};
+use crate::context_menu::{self, ContextMenu};
 use crate::dialogs::{
     self, Dialog, DialogMessage, NewProjectForm, PendingAction, Recovery, crashed, suspect_notice,
 };
+use crate::dock::piano_roll;
+use crate::dock::piano_roll::InstrumentMessage;
+use crate::dock::piano_roll::instruments::{self, InstrumentList};
 use crate::dock::{
     DeviceDrag, DockMessage, DockResize, DockTab, GeneratorPicker, PadView, PianoRollMessage,
     PianoRollState, PluginPopup, generator_picker, plugin_popup, scroll_into_view,
@@ -32,7 +36,6 @@ use crate::layout;
 use crate::library_drag::{self, DragMessage};
 use crate::menus;
 use crate::meter_ballistics::StereoMeter;
-use crate::older_project;
 use crate::timeline_math::{EXIT_SECONDS, Snap, SnapSetting, Viewport};
 use crate::toolbar::Tool;
 use crate::typing_keyboard::{TypingKeyboard, typing_key};
@@ -64,9 +67,10 @@ pub(crate) enum ClipFadeKind {
         placement: daw_model::Placement,
         selected: bool,
     },
-    /// A note erased from `clip`.
+    /// A note erased from `part` of `clip`.
     Note {
         clip: daw_model::ClipId,
+        part: daw_model::PartNumber,
         note: daw_model::MidiNote,
     },
 }
@@ -117,6 +121,10 @@ pub enum Message {
     },
     ToggleTypingKeyboard,
     ReleaseTypedKeys,
+    /// Leaves the silent parts of arrived clips as they are.
+    KeepArrivals,
+    /// Moves the silent parts of arrived clips into this instrument's part.
+    PlayArrivalsOn(PartNumber),
     /// The two buttons of the notice about an older project's original.
     ShowKeptOriginal,
     DismissKeptOriginal,
@@ -230,6 +238,8 @@ pub enum Message {
     Dock(DockMessage),
     Browser(BrowserMessage),
     PianoRoll(PianoRollMessage),
+    /// The instrument list beside the piano roll.
+    Instrument(InstrumentMessage),
     /// A click outside an open menu.
     CloseMenu,
     /// A plugin scan finished, or why it could not run.
@@ -274,6 +284,20 @@ impl Message {
     }
 }
 
+/// Whether handling `message` opens a context menu, which it must then not close.
+fn opens_context_menu(message: &Message) -> bool {
+    match message {
+        Message::Instrument(InstrumentMessage::OpenMenu(_))
+        | Message::Dock(DockMessage::CardMenu { .. } | DockMessage::SlotMenu(_)) => true,
+        Message::PianoRoll(PianoRollMessage::OpenNoteMenu { .. }) => true,
+        // The notes are those of another clip, which is switched to first.
+        Message::PianoRoll(PianoRollMessage::On { then, .. }) => {
+            matches!(**then, PianoRollMessage::OpenNoteMenu { .. })
+        }
+        _ => false,
+    }
+}
+
 /// What the user is looking at. None of it is saved in the project.
 #[derive(Debug, Default)]
 pub struct ViewState {
@@ -309,6 +333,17 @@ pub struct ViewState {
     /// Whose device chain the dock shows. Follows the selected track; Master is picked by hand.
     pub dock_target: Option<DeviceTarget>,
     pub selected_device: Option<DeviceId>,
+    /// The chain chosen in each container, read through [`App::open_chain`].
+    pub(crate) open_chains: HashMap<DeviceId, ChainId>,
+    /// Containers showing only their list of chains.
+    pub(crate) folded_containers: HashSet<DeviceId>,
+    /// Mixer strips showing their chains.
+    pub(crate) unfolded_strips: HashSet<DeviceTarget>,
+    /// The chain row of a container card under the pointer, where a dragged device can drop.
+    pub(crate) hovered_chain_row: Option<ChainId>,
+    /// The first and last effect of a Shift+click range. It counts only while the first is
+    /// still the selected device.
+    pub(crate) device_range: Option<(DeviceId, DeviceId)>,
     /// The band each EQ shows its controls for.
     pub eq_bands: HashMap<DeviceId, u8>,
     /// The selected pad and bank of each Drum Kit card.
@@ -337,6 +372,8 @@ pub struct ViewState {
     pub quick_menu: Option<iced::Point>,
     pub header_pointer: iced::Point,
     pub piano_roll: PianoRollState,
+    pub(crate) instrument_list: InstrumentList,
+    pub(crate) context_menu: Option<ContextMenu>,
 }
 
 /// What a meter belongs to.
@@ -345,6 +382,8 @@ pub enum MeterKey {
     Track(TrackId),
     /// A container, whose card shows its level.
     Container(DeviceId),
+    /// A chain, whose row and strip show its level.
+    Chain(ChainId),
     Master,
 }
 
@@ -383,6 +422,10 @@ pub struct App {
     pub(crate) status: Option<String>,
     /// Where the original of an older project was kept, shown until dismissed.
     pub(crate) kept_original: Option<PathBuf>,
+    /// Placements that reached a track which cannot play all their parts, with that track.
+    pub(crate) arrivals: Vec<(PlacementId, TrackId)>,
+    /// The track each placement of the open drag was on when the drag began.
+    pub(crate) drag_origins: BTreeMap<PlacementId, TrackId>,
     pub(crate) toasts: Vec<Toast>,
     /// Plugins that may have crashed an earlier session, not yet told about.
     plugin_suspects: Vec<daw_core::PluginSuspect>,
@@ -434,6 +477,8 @@ impl App {
             typing: TypingKeyboard::default(),
             status: None,
             kept_original: None,
+            arrivals: Vec::new(),
+            drag_origins: BTreeMap::new(),
             toasts: Vec::new(),
             plugin_suspects: Vec::new(),
             record_armed: false,
@@ -466,6 +511,7 @@ impl App {
             app.browser.preview_on = prefs.preview_on;
             app.browser.volume_db = prefs.preview_volume_db;
             app.browser.width = prefs.browser_width;
+            app.view.instrument_list.narrow = prefs.instrument_list_narrow;
         }
         app.browser.scan();
         let mut task = Task::none();
@@ -511,6 +557,8 @@ impl App {
         self.telemetry = None;
         self.gesture = None;
         self.wheel_gesture_last = None;
+        self.arrivals.clear();
+        self.drag_origins.clear();
         self.status = None;
         self.toasts.clear();
         self.plugin_suspects.clear();
@@ -520,6 +568,10 @@ impl App {
             // The window and the dock keep their sizes across projects.
             window_size: self.view.window_size,
             dock_height: self.view.dock_height,
+            instrument_list: InstrumentList {
+                narrow: self.view.instrument_list.narrow,
+                ..InstrumentList::default()
+            },
             ..ViewState::default()
         };
 
@@ -656,6 +708,9 @@ impl App {
                     | DockMessage::PadTab { .. }
                     | DockMessage::LayerPress { .. }
                     | DockMessage::ReorderStart(_)
+                    | DockMessage::ExtendRange(_)
+                    | DockMessage::CardMenu { .. }
+                    | DockMessage::SlotMenu(_)
                     | DockMessage::ReorderMove(_)
             )
         );
@@ -742,6 +797,30 @@ impl App {
             self.view.header_pointer = point;
             return Task::none();
         }
+        if let Message::Instrument(InstrumentMessage::Pointer(point)) = message {
+            self.view.instrument_list.pointer = point;
+            return Task::none();
+        }
+        // The rows report the pointer for a dragged note, which must go on.
+        if let Message::Instrument(InstrumentMessage::RowEnter(part)) = message {
+            self.view.instrument_list.hovered = Some(part);
+            return Task::none();
+        }
+        // Only forgets the row itself: the next one may have been entered first.
+        if let Message::Instrument(InstrumentMessage::RowExit(part)) = message {
+            if self.view.instrument_list.hovered == Some(part) {
+                self.view.instrument_list.hovered = None;
+            }
+            return Task::none();
+        }
+        // Chain rows report the pointer for a dragged card and for their menu. That is no
+        // action, so it must not close an open menu.
+        if matches!(
+            message,
+            Message::Dock(DockMessage::ChainRowEnter(_) | DockMessage::ChainRowExit(_))
+        ) {
+            return self.dispatch(message);
+        }
         let is_background = matches!(message, Message::Tick | Message::Autosave);
         // Neither is the user doing something else: a resize edge reports the pointer passing
         // over it, and the library reports every release and Alt press, the click that opens a
@@ -751,6 +830,7 @@ impl App {
             Message::Drag(_)
                 | Message::Browser(BrowserMessage::ResizeHover(_))
                 | Message::Dock(DockMessage::ResizeHover(_))
+                | Message::Instrument(InstrumentMessage::ResizeHover(_))
         );
         if !is_background && !is_passive {
             self.view.quick_menu = None;
@@ -771,9 +851,13 @@ impl App {
         if !continues_wheel_gesture {
             self.end_wheel_gesture();
         }
+        let opens_context_menu = opens_context_menu(&message);
         let task = self.dispatch(message);
         if closes_menu {
             self.view.menu = None;
+            if !opens_context_menu {
+                self.view.context_menu = None;
+            }
         }
         if is_background {
             return task;
@@ -802,6 +886,8 @@ impl App {
             Message::Autosave => self.autosave(),
             Message::ShowKeptOriginal => self.show_kept_original(),
             Message::DismissKeptOriginal => self.kept_original = None,
+            Message::KeepArrivals => self.arrivals.clear(),
+            Message::PlayArrivalsOn(part) => self.play_arrivals_on(part),
             Message::Transport(action) => self.transport(action),
             Message::ToggleArm(track) => self.toggle_arm(track),
             Message::Undo => {
@@ -812,9 +898,7 @@ impl App {
                 self.release_piano_roll();
                 self.redo();
             }
-            Message::Edit(command) => {
-                self.apply_edit(command);
-            }
+            Message::Edit(command) => self.apply_noting_arrival(command),
             Message::EndGesture => self.end_gesture(),
             Message::DragEdit(label, command) => {
                 self.drag_edit(label, command);
@@ -856,6 +940,7 @@ impl App {
                 self.view.viewport.zoom_at(anchor_x, factor);
             }
             Message::PianoRoll(message) => self.piano_roll_message(message),
+            Message::Instrument(message) => return self.instrument_message(message),
             Message::HeaderScrolled(y) => self.view.viewport.scroll_y_px = y,
             Message::PeaksLoaded(asset, result) => return self.peaks_loaded(asset, result),
             Message::ShowAddTrack => self.show_add_track(),
@@ -997,6 +1082,7 @@ impl App {
         self.meters.retain(|key, _| match key {
             MeterKey::Track(track) => state.tracks.contains_key(track),
             MeterKey::Container(device) => state.devices.contains_key(device),
+            MeterKey::Chain(chain) => state.chains.contains_key(chain),
             MeterKey::Master => true,
         });
         for track in &state.track_order {
@@ -1025,6 +1111,20 @@ impl App {
                 .entry(MeterKey::Container(*id))
                 .or_default()
                 .update(level.left, level.right, level.rms, seconds);
+        }
+        for id in state.chains.keys() {
+            let level = self
+                .telemetry
+                .as_ref()
+                .and_then(|telemetry| telemetry.chains.get(id))
+                .copied()
+                .unwrap_or_default();
+            self.meters.entry(MeterKey::Chain(*id)).or_default().update(
+                level.left,
+                level.right,
+                level.rms,
+                seconds,
+            );
         }
         let master = self
             .telemetry
@@ -1280,6 +1380,20 @@ impl App {
         } else {
             Subscription::none()
         };
+        // A text field captures its keys, so this never hears a digit typed in one.
+        let numbers = if self.number_keys_choose() {
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                } => instruments::number_key(&key, physical_key, modifiers),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         let close = window::close_requests().map(|_| Message::CloseRequested);
         // Not reported on Wayland, where the library's buttons add files instead.
         let resized = window::events().filter_map(|(_, event)| match event {
@@ -1299,6 +1413,7 @@ impl App {
             browser_arrows,
             escape,
             typed_releases,
+            numbers,
             close,
             autosave,
             resized,
@@ -1357,6 +1472,17 @@ impl App {
                 _ => None,
             }));
         }
+        if self.view.instrument_list.resizing {
+            subscriptions.push(event::listen_with(|event, _status, _window| match event {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::Instrument(InstrumentMessage::ResizeTo(position.x)))
+                }
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::Instrument(InstrumentMessage::ResizeEnd))
+                }
+                _ => None,
+            }));
+        }
         if self.view.device_drag.is_some() {
             // The window reports the drag, so it carries on outside the dock and under the
             // lifted card.
@@ -1409,7 +1535,9 @@ impl App {
             generator_picker::layer(self),
             plugin_popup::layer(self),
             library_drag::layer(self),
-            older_project::layer(self)
+            arrivals::layer(self),
+            piano_roll::drag_layer(self),
+            context_menu::layer(self)
         ]
         .into();
         let page: Element<'_, Message> =
@@ -1595,10 +1723,11 @@ fn keeps_generator_picker(message: &Message) -> bool {
         | Message::TypedKey { .. }
         | Message::ReleaseTypedKeys
         | Message::Drag(_)
-        | Message::Browser(BrowserMessage::ResizeHover(_)) => true,
+        | Message::Browser(BrowserMessage::ResizeHover(_))
+        | Message::Instrument(InstrumentMessage::ResizeHover(_)) => true,
         Message::Dock(dock) => matches!(
             dock,
-            DockMessage::OpenGeneratorPicker
+            DockMessage::OpenGeneratorPicker(_)
                 | DockMessage::SearchGenerators(_)
                 | DockMessage::RescanPlugins
                 | DockMessage::ChooseGenerator(_)
@@ -1774,7 +1903,11 @@ pub(crate) mod tests {
             drop(app.view());
         }
 
-        send(&mut app, Message::Dock(DockMessage::OpenGeneratorPicker));
+        let shown = app.view.dock_target.unwrap();
+        send(
+            &mut app,
+            Message::Dock(DockMessage::OpenGeneratorPicker(shown)),
+        );
         assert!(app.view.generator_picker.is_none());
         let menus = crate::menus::build(&app);
         let entries = menus.iter().flat_map(|menu| &menu.entries);
@@ -3629,7 +3762,12 @@ pub(crate) mod tests {
 
     fn open_picker(app: &mut App, keys: TrackId) {
         send(app, Message::SelectTrack(keys));
-        send(app, Message::Dock(DockMessage::OpenGeneratorPicker));
+        send(
+            app,
+            Message::Dock(DockMessage::OpenGeneratorPicker(
+                app.view.dock_target.unwrap(),
+            )),
+        );
     }
 
     fn picker_choice(app: &App) -> Option<InstrumentChoice> {

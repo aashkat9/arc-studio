@@ -17,6 +17,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::app::{App, Message, MeterKey};
 use crate::dock::device_card::mix;
+use crate::dock::piano_roll::instruments::{self, InstrumentRow, instrument_container};
 use crate::dock::{DockMessage, clamped_scroll, generator_of, slot_edge};
 use crate::layout;
 use crate::theme::{self, Icon};
@@ -631,6 +632,15 @@ pub(crate) fn chain_list_height(effects: usize) -> f32 {
     chain_rows_height(effects).min(CHAIN_MAX_HEIGHT)
 }
 
+/// The instruments the list shows under a track's container: the rows of the piano roll's
+/// list. A plain instrument has its own row above and lists none.
+pub(crate) fn listed_instruments(state: &ProjectState, track: TrackId) -> Vec<InstrumentRow> {
+    if instrument_container(state, track).is_none() {
+        return Vec::new();
+    }
+    instruments::rows(state, track)
+}
+
 /// The track's generator pinned above its effects, which scroll once there are many.
 fn chain_section<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
     let target = DeviceTarget::Track(id);
@@ -642,19 +652,24 @@ fn chain_section<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Elem
         .filter(|device| device.category() == DeviceCategory::Effect)
         .collect();
 
-    let count = match effects.len() {
-        1 => "1 effect".to_owned(),
-        count => format!("{count} effects"),
+    let instruments = listed_instruments(state, id);
+    let count = match (instruments.len(), effects.len()) {
+        (several @ 2.., _) => format!("{several} instruments"),
+        (_, 1) => "1 effect".to_owned(),
+        (_, count) => format!("{count} effects"),
     };
     let mut content = column![section("Chain", count)];
     if let Some(generator) = generator {
         content = content.push(generator_row(app, state, id, generator));
         content = content.push(Space::new().height(CHAIN_ROW_GAP));
     }
-    if effects.is_empty() {
-        return content.push(theme::label("No effects")).into();
+    if !instruments.is_empty() || !effects.is_empty() {
+        content = content.push(effect_list(app, state, id, &instruments, &effects));
     }
-    content.push(effect_list(app, state, id, &effects)).into()
+    if effects.is_empty() {
+        content = content.push(theme::label("No effects"));
+    }
+    content.into()
 }
 
 fn show_device(target: DeviceTarget, device: &DeviceInstance) -> Message {
@@ -731,10 +746,26 @@ fn effect_list<'a>(
     app: &App,
     state: &ProjectState,
     track: TrackId,
+    instruments: &[InstrumentRow],
     effects: &[&DeviceInstance],
 ) -> Element<'a, Message> {
     let target = DeviceTarget::Track(track);
     let mut rows = column![].spacing(CHAIN_ROW_GAP);
+    let open = instrument_container(state, track).and_then(|(id, _)| app.open_chain(id));
+    for instrument in instruments {
+        let lit = open.filter(|chain| instrument.chains.contains(chain));
+        let Some(chain) = lit.or_else(|| instrument.chains.first().copied()) else {
+            continue;
+        };
+        rows = rows.push(effect_slot(
+            &format!("{}  {}", instrument.number, instrument.name),
+            instrument.mute,
+            lit.is_some(),
+            CHAIN_ROW_WIDTH,
+            instrument.color,
+            Message::Dock(DockMessage::OpenChain(chain)),
+        ));
+    }
     for device in effects {
         rows = rows.push(effect_slot(
             &device.name,
@@ -745,7 +776,7 @@ fn effect_list<'a>(
             show_device(target, device),
         ));
     }
-    let height = chain_list_height(effects.len());
+    let height = chain_list_height(instruments.len() + effects.len());
     let width = CHAIN_ROW_WIDTH + CHAIN_GUTTER;
     let list = scrollable(rows)
         .id(chain_list_id())
@@ -758,7 +789,7 @@ fn effect_list<'a>(
         .width(width)
         .height(height);
 
-    let content_height = chain_rows_height(effects.len());
+    let content_height = chain_rows_height(instruments.len() + effects.len());
     let offset = clamped_scroll(app.view.chain_scroll, content_height, height);
     let more_above = offset > 0.5;
     let more_below = offset + height < content_height - 0.5;

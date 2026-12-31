@@ -3,8 +3,7 @@
 //! with a remove button, and is dragged by its header.
 
 use daw_model::{
-    DeviceCategory, DeviceInstance, DeviceKind, DeviceTarget, EditCommand, ProjectState,
-    StockDevice,
+    DeviceCategory, DeviceInstance, DeviceKind, EditCommand, ProjectState, StockDevice,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
@@ -21,7 +20,7 @@ use crate::widgets::meter::stereo_bar_meter;
 use super::external_card::clipped;
 use super::{
     DockMessage, card_width, container_card, drum_card, eq_card, external_card, gain_card,
-    rename_device_id, synth_card,
+    rename_device_id, selected_devices, synth_card,
 };
 
 /// Around a button in the header, the same on all four sides.
@@ -74,11 +73,14 @@ pub fn view<'a>(
             };
             external_card::body(app, device, external, color)
         }
-        DeviceKind::Container(found) => container_card::body(app, state, found, accent),
+        DeviceKind::Container(found) => container_card::body(app, state, device.id, found),
     };
     let (scrolled_height, footer) = match &device.kind {
         DeviceKind::Stock(_) => (Length::Fixed(body_height), None),
-        DeviceKind::Container(_) => (Length::Shrink, Some(container_card::footer())),
+        DeviceKind::Container(found) => (
+            Length::Shrink,
+            Some(container_card::footer(state, device.id, found)),
+        ),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
     let controls = container(controls)
@@ -120,7 +122,7 @@ pub fn view<'a>(
     // Pressing anywhere that is not a control selects the card.
     let card = mouse_area(card).on_press(Message::Dock(DockMessage::SelectDevice(device.id)));
     let mut layers = stack![card];
-    if app.view.selected_device == Some(device.id) {
+    if selected_devices(app).contains(&device.id) {
         let outline = container(Space::new())
             .width(width)
             .height(height)
@@ -225,6 +227,8 @@ fn generator_header<'a>(
             theme::icon(Icon::Boxes).color(ink),
             name(app, device, ink, None),
             container_meter(app, device),
+            fold_button(app, device, ink),
+            menu_button(device, ink),
         ];
         return generator_bar(content, background);
     }
@@ -234,14 +238,14 @@ fn generator_header<'a>(
             mix(theme::TEXT_ON_COLOR, background, 0.18),
             8.0,
         ));
-    let track = match app.view.dock_target {
-        Some(DeviceTarget::Track(track)) if state.tracks.contains_key(&track) => Some(track),
-        _ => None,
-    };
+    // Only an instrument on a track, however deep, can be changed.
+    let owner = state
+        .chain_owner(device.id)
+        .filter(|_| state.track_of_device(device.id).is_some());
     let change = theme::card_icon_button(
         Icon::ArrowLeftRight,
         theme::filled_button(mix(theme::TEXT_ON_COLOR, background, CHANGE_SHADE)),
-        track.map(|_| Message::Dock(DockMessage::OpenGeneratorPicker)),
+        owner.map(|owner| Message::Dock(DockMessage::OpenGeneratorPicker(owner))),
     );
     let change = tooltip(
         change,
@@ -271,6 +275,36 @@ fn generator_bar(content: Row<'_, Message>, background: Color) -> Element<'_, Me
         .width(Length::Fill)
         .height(layout::CARD_HEADER_HEIGHT)
         .style(theme::rounded_top(background, layout::CARD_RADIUS))
+        .into()
+}
+
+/// Opens the card's menu, which holds what a container can do.
+fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
+    button(center(theme::label("\u{22ef}").color(ink)))
+        .width(layout::CARD_ICON_BUTTON_SIZE)
+        .height(layout::CARD_ICON_BUTTON_SIZE)
+        .padding(0)
+        .style(theme::flat_button(false))
+        .on_press(Message::Dock(DockMessage::CardMenu {
+            device: device.id,
+            at: None,
+        }))
+        .into()
+}
+
+/// Shows only a container's list of chains, or its open chain again.
+fn fold_button<'a>(app: &App, device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
+    let glyph = if app.view.folded_containers.contains(&device.id) {
+        "\u{bb}"
+    } else {
+        "\u{ab}"
+    };
+    button(center(theme::label(glyph).color(ink)))
+        .width(layout::CARD_ICON_BUTTON_SIZE)
+        .height(layout::CARD_ICON_BUTTON_SIZE)
+        .padding(0)
+        .style(theme::flat_button(false))
+        .on_press(Message::Dock(DockMessage::ToggleFold(device.id)))
         .into()
 }
 
@@ -306,12 +340,16 @@ fn effect_content<'a>(
         Icon::SlidersVertical
     };
     let meter = is_container.then(|| container_meter(app, device));
+    let fold = is_container.then(|| fold_button(app, device, theme::TEXT));
+    let menu = is_container.then(|| menu_button(device, theme::TEXT));
     let content = row![
         power_button(device, background),
         theme::icon(icon).color(theme::EFFECT),
         name(app, device, theme::TEXT, Some(reorder.clone())),
     ]
     .extend(meter)
+    .extend(fold)
+    .extend(menu)
     .push(remove)
     .spacing(HEADER_MARGIN)
     .align_y(Alignment::Center);
@@ -331,9 +369,11 @@ fn effect_content<'a>(
         })
         .style(theme::rounded_top(edge, layout::CARD_RADIUS));
     // The whole header is the handle; its buttons take their own presses first.
-    let header = mouse_area(header)
-        .on_press(reorder)
-        .interaction(mouse::Interaction::Grab);
+    let mut header = mouse_area(header).on_press(reorder);
+    // No cursor of its own during a drag: see the row of cards.
+    if app.view.device_drag.is_none() {
+        header = header.interaction(mouse::Interaction::Grab);
+    }
     column![header, controls].into()
 }
 
@@ -361,9 +401,10 @@ fn name<'a>(
         .on_double_click(Message::Dock(DockMessage::RenameStart(device.id)));
     // A double-click keeps the press from the header, so a drag by the name is passed on.
     if let Some(on_press) = on_press {
-        area = area
-            .on_press(on_press)
-            .interaction(mouse::Interaction::Grab);
+        area = area.on_press(on_press);
+        if app.view.device_drag.is_none() {
+            area = area.interaction(mouse::Interaction::Grab);
+        }
     }
     area.into()
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use daw_model::{Clip, ClipId, MidiClip, PartNumber, ProjectState, TrackId};
+use daw_model::{Clip, ClipId, PartNumber, ProjectState, TrackId};
 
 /// For each part of a clip that nothing on a track plays, how many notes and controller points
 /// it has.
@@ -14,7 +14,7 @@ pub fn silent_parts(state: &ProjectState) -> SilentParts {
         let Some(Clip::Midi(clip)) = state.clips.get(&placement.clip) else {
             continue;
         };
-        for number in without_instrument(state, placement.track, clip) {
+        for number in state.parts_not_played(placement.track, clip) {
             let part = clip.part(number);
             silent.insert(
                 (placement.track, placement.clip, number),
@@ -23,17 +23,6 @@ pub fn silent_parts(state: &ProjectState) -> SilentParts {
         }
     }
     silent
-}
-
-/// The parts of `clip` that nothing on `track` plays.
-pub fn without_instrument(
-    state: &ProjectState,
-    track: TrackId,
-    clip: &MidiClip,
-) -> Vec<PartNumber> {
-    let played = state.parts_played(track);
-    let numbers = clip.parts.keys().copied();
-    numbers.filter(|part| !played.contains(part)).collect()
 }
 
 /// Warns about what became silent since `before`: a part that lost its instrument, or one

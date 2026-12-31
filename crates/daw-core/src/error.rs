@@ -127,6 +127,14 @@ pub enum CoreError {
         /// What the command needs, such as "an audio clip".
         expected: &'static str,
     },
+    /// The part an edit named holds neither a note nor a controller point.
+    #[error("clip {clip} has nothing in part {part}")]
+    EmptyPart {
+        /// The clip.
+        clip: u64,
+        /// The part.
+        part: daw_model::PartNumber,
+    },
     #[error("clip {clip} is not on track {track}")]
     /// The command needs a track that the clip is placed on.
     ClipNotOnTrack {

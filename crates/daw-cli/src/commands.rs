@@ -179,6 +179,9 @@ pub enum EditCommands {
     /// Edit the controller points of a MIDI clip
     #[command(subcommand)]
     Cc(CcCommands),
+    /// Move or delete everything one part of a MIDI clip holds
+    #[command(subcommand)]
+    Part(PartCommands),
     /// Put clips on the timeline
     #[command(subcommand)]
     Place(PlaceCommands),
@@ -375,6 +378,32 @@ pub enum NoteCommands {
     Remove {
         clip: ClipId,
         note: NoteId,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PartCommands {
+    /// Move a part's notes and controllers into another part. Both sets of notes are kept;
+    /// where both set a controller at the same tick, the moved value wins
+    Move {
+        clip: ClipId,
+        /// The part to empty
+        from: PartNumber,
+        /// The part that takes what it held
+        to: PartNumber,
+        /// Change the clip only on this track. A clip that is also on another track is copied
+        /// for this one, and the copy's clip ID is printed
+        #[arg(long)]
+        track: Option<TrackId>,
+    },
+    /// Delete a part's notes and controllers
+    Clear {
+        clip: ClipId,
+        part: PartNumber,
+        /// Change the clip only on this track. A clip that is also on another track is copied
+        /// for this one, and the copy's clip ID is printed
+        #[arg(long)]
+        track: Option<TrackId>,
     },
 }
 
@@ -844,6 +873,7 @@ impl EditCommands {
             EditCommands::Clip(command) => command.into_edit_command(),
             EditCommands::Note(command) => command.into_edit_command(),
             EditCommands::Cc(command) => command.into_edit_command(),
+            EditCommands::Part(command) => command.into_edit_command(),
             EditCommands::Place(command) => command.into_edit_command(),
             EditCommands::Device(command) => return command.into_edit_command(),
             EditCommands::Container(command) => command.into_edit_command(),
@@ -1174,6 +1204,27 @@ impl DeviceCommands {
             }
         };
         Ok(command)
+    }
+}
+
+impl PartCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            PartCommands::Move {
+                clip,
+                from,
+                to,
+                track,
+            } => EditCommand::MidiPartMove {
+                clip,
+                from,
+                to,
+                track,
+            },
+            PartCommands::Clear { clip, part, track } => {
+                EditCommand::MidiPartClear { clip, part, track }
+            }
+        }
     }
 }
 

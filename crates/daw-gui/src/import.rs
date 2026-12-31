@@ -7,7 +7,6 @@ use iced::Task;
 
 use crate::app::{App, Message};
 use crate::dialogs::Dialog;
-use crate::dock::piano_roll::first_part;
 use crate::file_dialog::{FileDialog, Purpose};
 
 const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
@@ -106,8 +105,8 @@ impl App {
         self.show_file_dialog(dialog, Message::ImportMidiPicked)
     }
 
-    /// Reads a `.mid` file into a clip on the selected instrument track, for its first
-    /// instrument, or on a new track, as one undo step.
+    /// Reads a `.mid` file into a clip on the selected instrument track, for the instrument
+    /// chosen there, or on a new track, as one undo step.
     pub(crate) fn import_midi(&mut self, path: PathBuf) {
         self.begin_gesture("Import MIDI".to_owned());
         if self.gesture.is_none() {
@@ -131,8 +130,7 @@ impl App {
                     .is_some_and(|track| track.kind == TrackKind::Instrument)
             })
         });
-        let state = self.session.as_ref()?.state();
-        let part = selected.map_or(PartNumber::FIRST, |track| first_part(state, track));
+        let part = selected.map_or(PartNumber::FIRST, |track| self.instrument_pick(track).part);
         // Reading comes before adding a track, so a file that cannot be read adds none.
         let applied = self.apply_edit(EditCommand::MidiImport { path, part })?;
         let clip = ClipId::new(applied.created?);

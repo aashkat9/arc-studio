@@ -104,7 +104,7 @@ impl History {
         state: &ProjectState,
     ) {
         self.record(Some(label.to_owned()), before);
-        self.dirty = *state != self.saved;
+        self.dirty = !same_content(state, &self.saved);
     }
 
     pub(super) fn begin(&mut self, label: String, state: &ProjectState) {
@@ -132,7 +132,8 @@ impl History {
     /// Records a taken transaction as one step, unless `state` is as it was before it. Says
     /// whether it did.
     pub(super) fn finish(&mut self, transaction: Transaction, state: &ProjectState) -> bool {
-        if *state == transaction.before {
+        // A step that only used up IDs, such as a copy made and taken back, changed nothing.
+        if same_content(state, &transaction.before) {
             self.dirty = transaction.dirty_before;
             return false;
         }
@@ -156,7 +157,7 @@ impl History {
             label: step.label,
             state: current,
         });
-        self.dirty = *state != self.saved;
+        self.dirty = !same_content(state, &self.saved);
         true
     }
 
@@ -170,7 +171,7 @@ impl History {
             label: step.label,
             state: current,
         });
-        self.dirty = *state != self.saved;
+        self.dirty = !same_content(state, &self.saved);
         true
     }
 }
@@ -290,6 +291,17 @@ impl Session {
     }
 }
 
+/// Whether the two hold the same project. The next free ID may differ: it only moves forward,
+/// also over edits that were taken back.
+fn same_content(state: &ProjectState, other: &ProjectState) -> bool {
+    if state.next_id == other.next_id {
+        return state == other;
+    }
+    let mut other = other.clone();
+    other.next_id = state.next_id;
+    *state == other
+}
+
 #[cfg(test)]
 mod tests {
     use daw_model::Tick;
@@ -354,6 +366,23 @@ mod tests {
 
         assert!(!history.finish(transaction, &state));
         assert!(!history.can_undo());
+        assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn used_up_ids_leave_no_step_and_no_unsaved_change() {
+        let mut history = History::new(at_tempo(100.0));
+        let mut state = at_tempo(100.0);
+        history.begin("Copy".to_owned(), &state);
+        state.next_id += 1;
+        let transaction = history.take_transaction().unwrap();
+        assert!(!history.finish(transaction, &state));
+
+        history.record(None, state.clone());
+        history.mark_changed();
+        let mut later = state.clone();
+        later.tempo_map.set(Tick(0), 110.0).unwrap();
+        assert!(history.undo(&mut later));
         assert!(!history.is_dirty());
     }
 }

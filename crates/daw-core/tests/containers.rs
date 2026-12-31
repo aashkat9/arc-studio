@@ -774,3 +774,203 @@ fn unwrapping_around_a_layered_sound_puts_its_layers_on_part_one() {
     assert_eq!(session.state().chains, before.chains);
     assert_eq!(session.state().clips, before.clips);
 }
+
+fn place(session: &mut Session, clip: ClipId, track: TrackId) {
+    session
+        .apply(EditCommand::PlacementAdd {
+            clip,
+            track,
+            start: Tick(0),
+            end: None,
+        })
+        .unwrap();
+}
+
+fn add_note(session: &mut Session, clip: ClipId, part: PartNumber, pitch: u8) {
+    session
+        .apply(EditCommand::MidiNoteAdd {
+            clip,
+            part,
+            start: Tick(0),
+            length: Tick(480),
+            pitch,
+            velocity: 100,
+            channel: 0,
+        })
+        .unwrap();
+}
+
+fn set_pedal(session: &mut Session, clip: ClipId, part: PartNumber, tick: u64, value: u8) {
+    session
+        .apply(EditCommand::MidiControllerSet {
+            clip,
+            part,
+            tick: Tick(tick),
+            channel: 0,
+            controller: 64,
+            value,
+        })
+        .unwrap();
+}
+
+fn midi(session: &Session, clip: ClipId) -> &daw_model::MidiClip {
+    session.state().clips[&clip].as_midi().unwrap()
+}
+
+fn move_part(clip: ClipId, from: u16, to: u16, track: Option<TrackId>) -> EditCommand {
+    EditCommand::MidiPartMove {
+        clip,
+        from: part(from),
+        to: part(to),
+        track,
+    }
+}
+
+fn clear_part(clip: ClipId, number: u16, track: Option<TrackId>) -> EditCommand {
+    EditCommand::MidiPartClear {
+        clip,
+        part: part(number),
+        track,
+    }
+}
+
+#[test]
+fn a_moved_part_keeps_both_sets_of_notes_and_their_ids() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, _) = layered(&mut session);
+    let clip = clip_with_note(&mut session, track, part(2));
+    add_note(&mut session, clip, part(3), 72);
+    set_pedal(&mut session, clip, part(2), 0, 127);
+    set_pedal(&mut session, clip, part(3), 0, 10);
+    set_pedal(&mut session, clip, part(3), 960, 20);
+    let ids = |session: &Session, number| {
+        let notes = &midi(session, clip).part(part(number)).notes;
+        notes.keys().copied().collect::<Vec<_>>()
+    };
+    let mut expected = ids(&session, 2);
+    expected.extend(ids(&session, 3));
+    expected.sort();
+    let before = session.state().clone();
+
+    let applied = session.apply(move_part(clip, 2, 3, None)).unwrap();
+
+    assert_eq!(applied.created, None);
+    assert_eq!(parts_of(&session, clip), [part(3)]);
+    assert_eq!(ids(&session, 3), expected);
+    let controllers: Vec<(u64, u8)> = midi(&session, clip)
+        .part(part(3))
+        .controllers
+        .iter()
+        .map(|point| (point.tick.0, point.value))
+        .collect();
+    // Both set the pedal at tick 0: the moved value wins.
+    assert_eq!(controllers, [(0, 127), (960, 20)]);
+
+    assert!(session.undo().unwrap());
+    assert_eq!(session.state().clips, before.clips);
+}
+
+#[test]
+fn moving_or_clearing_a_part_of_a_shared_clip_copies_it_for_the_track() {
+    for command in [move_part, |clip, from, _, track| {
+        clear_part(clip, from, track)
+    }] {
+        let dir = TempDir::new().unwrap();
+        let mut session = new_session(&dir);
+        let (track, _) = layered(&mut session);
+        let other = add_track(&mut session, "Other", TrackKind::Instrument);
+        let shared = clip_with_note(&mut session, track, part(2));
+        add_note(&mut session, shared, part(1), 72);
+        place(&mut session, shared, other);
+        let before = session.state().clone();
+
+        let applied = session.apply(command(shared, 2, 3, Some(track))).unwrap();
+
+        let copy = ClipId::new(applied.created.unwrap());
+        let state = session.state();
+        assert_eq!(state.clips[&shared], before.clips[&shared]);
+        assert_ne!(parts_of(&session, copy), parts_of(&session, shared));
+        for placement in state.placements.values() {
+            let expected = if placement.track == track {
+                copy
+            } else {
+                shared
+            };
+            assert_eq!(placement.clip, expected);
+        }
+        assert!(session.undo().unwrap());
+        assert_eq!(session.state().clips, before.clips);
+        assert_eq!(session.state().placements, before.placements);
+    }
+}
+
+#[test]
+fn clearing_a_part_takes_its_notes_and_controllers() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, _) = layered(&mut session);
+    let clip = clip_with_note(&mut session, track, part(1));
+    set_pedal(&mut session, clip, part(2), 0, 127);
+
+    session.apply(clear_part(clip, 2, Some(track))).unwrap();
+
+    assert_eq!(parts_of(&session, clip), [part(1)]);
+}
+
+#[test]
+fn part_edits_that_cannot_run_say_why_and_change_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, _) = layered(&mut session);
+    let other = add_track(&mut session, "Other", TrackKind::Instrument);
+    let clip = clip_with_note(&mut session, track, part(1));
+    let empty = ClipId::new(created(
+        &mut session,
+        EditCommand::PlacementAddEmpty {
+            track,
+            start: Tick(0),
+            end: Tick(960),
+        },
+    ));
+    let empty = session.state().placements[&daw_model::PlacementId::new(empty.get())].clip;
+
+    refused(&mut session, move_part(clip, 2, 1, None), "part 2");
+    refused(&mut session, clear_part(clip, 2, None), "part 2");
+    refused(&mut session, move_part(empty, 1, 2, None), "MIDI clip");
+    refused(&mut session, clear_part(empty, 1, None), "MIDI clip");
+    refused(
+        &mut session,
+        move_part(clip, 1, 2, Some(other)),
+        "not on track",
+    );
+    refused(
+        &mut session,
+        clear_part(clip, 1, Some(other)),
+        "not on track",
+    );
+
+    let before = session.state().clone();
+    session.apply(move_part(clip, 1, 1, Some(track))).unwrap();
+    assert_eq!(session.state().clips, before.clips);
+}
+
+#[test]
+fn a_track_does_not_play_the_parts_no_instrument_has() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, container) = layered(&mut session);
+    let clip = clip_with_note(&mut session, track, part(1));
+    add_note(&mut session, clip, part(4), 72);
+    let state = session.state();
+    let midi = state.clips[&clip].as_midi().unwrap();
+    assert_eq!(state.parts_not_played(track, midi), [part(4)]);
+
+    let first = chains_of(state, container)[0];
+    assert!(state.chains[&first].has_default_mixer());
+    let mut moved = state.chains[&first].clone();
+    moved.solo = true;
+    assert!(moved.has_default_mixer());
+    moved.pan = 0.5;
+    assert!(!moved.has_default_mixer());
+}

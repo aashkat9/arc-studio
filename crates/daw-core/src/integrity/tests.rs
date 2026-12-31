@@ -600,6 +600,27 @@ fn run_container_command(state: &mut ProjectState, rng: &mut Rng) {
         1 => Some(DeviceTarget::Master),
         _ => Some(DeviceTarget::Chain(chain)),
     };
+    let part = |rng: &mut Rng| [PartNumber::FIRST, PartNumber::FIRST.next().unwrap()][rng.below(2)];
+    if let (Some(clip), Some(track)) = (rng.key(&state.clips), rng.key(&state.tracks)) {
+        let track = (rng.below(2) == 0).then_some(track);
+        let command = match rng.below(2) {
+            0 => EditCommand::MidiPartMove {
+                clip,
+                from: part(rng),
+                to: part(rng),
+                track,
+            },
+            _ => EditCommand::MidiPartClear {
+                clip,
+                part: part(rng),
+                track,
+            },
+        };
+        let mut edited = state.clone();
+        if crate::edit::execute(&mut edited, command, None, None).is_ok() {
+            *state = edited;
+        }
+    }
     let command = match rng.below(3) {
         0 => EditCommand::ContainerUnwrap { container: device },
         _ => EditCommand::DeviceMove {

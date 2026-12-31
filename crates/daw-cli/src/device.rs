@@ -27,7 +27,7 @@ pub(crate) fn dropped_mixer_warning(state: &ProjectState, command: &EditCommand)
         return None;
     };
     let chain = state.chains.get(&id)?;
-    if chain.gain_db == 0.0 && chain.pan == 0.0 && !chain.mute {
+    if chain.has_default_mixer() {
         return None;
     }
     let muted = if chain.mute { ", muted" } else { "" };

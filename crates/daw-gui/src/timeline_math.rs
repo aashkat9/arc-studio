@@ -3,8 +3,9 @@
 
 use daw_core::{PeakBucket, PeakLevel};
 use daw_model::{
-    Asset, AudioClip, MidiClip, PPQN, TempoMap, Tick, TickRange, TimeSignature, TimeSignatureMap,
-    bar_beat_sixteenth, bar_start, loop_passes, sample_to_tick, tick_to_sample, ticks_per_beat,
+    Asset, AudioClip, MidiClip, PPQN, PartNumber, TempoMap, Tick, TickRange, TimeSignature,
+    TimeSignatureMap, bar_beat_sixteenth, bar_start, loop_passes, sample_to_tick, tick_to_sample,
+    ticks_per_beat,
 };
 use iced::Rectangle;
 
@@ -281,11 +282,20 @@ const NOTE_HEIGHT: f32 = 4.0;
 /// looping it, with `area` spanning those ticks. The highest key sits at the top of `area`, the lowest at the
 /// bottom, and a single key in the middle.
 #[must_use]
-pub fn note_rects(clip: &MidiClip, offset: Tick, visible: Tick, area: Rectangle) -> Vec<Rectangle> {
-    let mut heard: Vec<(u64, u64, u8)> = Vec::new();
+pub fn note_rects(
+    clip: &MidiClip,
+    offset: Tick,
+    visible: Tick,
+    area: Rectangle,
+) -> Vec<(Rectangle, PartNumber)> {
+    let mut heard: Vec<(u64, u64, u8, PartNumber)> = Vec::new();
     for pass in loop_passes(offset.0, visible.0, clip.length) {
         // Every part, so a clip never looks emptier than it is.
-        for note in clip.parts.values().flat_map(|part| part.notes.values()) {
+        let notes = clip
+            .parts
+            .iter()
+            .flat_map(|(&number, part)| part.notes.values().map(move |note| (number, note)));
+        for (part, note) in notes {
             let from = note.start.0.max(pass.ticks.start);
             let to = note
                 .start
@@ -294,7 +304,7 @@ pub fn note_rects(clip: &MidiClip, offset: Tick, visible: Tick, area: Rectangle)
                 .min(pass.ticks.end);
             if from < to {
                 let in_area = |tick: u64| pass.at + (tick - pass.ticks.start);
-                heard.push((in_area(from), in_area(to), note.pitch));
+                heard.push((in_area(from), in_area(to), note.pitch, part));
             }
         }
     }
@@ -308,18 +318,19 @@ pub fn note_rects(clip: &MidiClip, offset: Tick, visible: Tick, area: Rectangle)
     let travel = area.height - NOTE_HEIGHT;
     heard
         .into_iter()
-        .map(|(from, to, pitch)| {
+        .map(|(from, to, pitch, part)| {
             let below_top = if low == high {
                 0.5
             } else {
                 f32::from(high - pitch) / f32::from(high - low)
             };
-            Rectangle {
+            let rect = Rectangle {
                 x: area.x + (from as f64 * px_per_tick) as f32,
                 y: area.y + below_top * travel,
                 width: (((to - from) as f64 * px_per_tick) as f32).max(1.0),
                 height: NOTE_HEIGHT,
-            }
+            };
+            (rect, part)
         })
         .collect()
 }
@@ -461,6 +472,16 @@ pub fn grid_lines(
 
 #[cfg(test)]
 mod tests {
+    fn rects_of(
+        clip: &daw_model::MidiClip,
+        offset: daw_model::Tick,
+        visible: daw_model::Tick,
+        area: iced::Rectangle,
+    ) -> Vec<iced::Rectangle> {
+        let rects = super::note_rects(clip, offset, visible, area);
+        rects.into_iter().map(|(rect, _)| rect).collect()
+    }
+
     #[test]
     fn a_deleted_thing_shrinks_from_full_size_to_nothing_and_never_past_it() {
         use super::{EXIT_SECONDS, exit_scale};
@@ -510,7 +531,7 @@ mod tests {
         };
         let area = Rectangle::new(Point::new(10.0, 20.0), Size::new(60.0, 31.0));
 
-        let rects = super::note_rects(&clip, Tick(400), Tick(600), area);
+        let rects = rects_of(&clip, Tick(400), Tick(600), area);
 
         assert_eq!(rects.len(), 2);
         assert_eq!((rects[0].x, rects[0].width), (10.0, 10.0));
@@ -547,7 +568,7 @@ mod tests {
         };
         let area = Rectangle::new(Point::ORIGIN, Size::new(1_000.0, 20.0));
 
-        let rects = super::note_rects(&clip, Tick(0), Tick(1_000), area);
+        let rects = rects_of(&clip, Tick(0), Tick(1_000), area);
 
         let starts: Vec<f32> = rects.iter().map(|rect| rect.x).collect();
         assert_eq!(starts, [100.0, 500.0, 900.0]);
@@ -579,7 +600,7 @@ mod tests {
         };
         let area = Rectangle::new(Point::ORIGIN, Size::new(100.0, 31.0));
 
-        let rects = super::note_rects(&clip, Tick(0), Tick(100), area);
+        let rects = rects_of(&clip, Tick(0), Tick(100), area);
 
         assert!(rects[0].y > 0.0 && rects[0].y + rects[0].height < area.height);
     }
@@ -958,6 +979,8 @@ mod tests {
         }
         let area = Rectangle::new(Point::ORIGIN, Size::new(100.0, 31.0));
 
-        assert_eq!(super::note_rects(&clip, Tick(0), Tick(400), area).len(), 2);
+        let rects = super::note_rects(&clip, Tick(0), Tick(400), area);
+        let parts: Vec<String> = rects.iter().map(|(_, part)| part.to_string()).collect();
+        assert_eq!(parts, ["1", "3"]);
     }
 }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.2
+
+- The piano roll has a list of the track's instruments beside the keys. Switch with a click, a number key or Ctrl+click on a faint note, mute or solo an instrument, or edit them all together with **All**. The list narrows to colours and numbers.
+- **+ Instrument** adds another instrument to a track, and **Layer with This Instrument** adds one that plays the same notes. Right-click an instrument to rename, change, move or remove it.
+- The other instruments' notes show faintly in their own colours.
+- Drag notes onto an instrument to move them there, or Shift+drag to copy them. Double-click a note, or right-click with several selected, for **Move to**, **Copy to** and **Delete Notes**.
+- Notes of a removed instrument are listed under **No instrument**, where you can give them an instrument, move them or delete them.
+- A clip that reaches a track which cannot play all its parts now says so and offers an instrument for them. `.mid` import goes into the chosen instrument.
+- Right-click a device's card to **Group into Container**, **Insert Effect Container** or **Unwrap**. Shift+click effect headers to select several, then group, bypass or delete them together.
+- `arc part move` and `arc part clear` move or delete all of a part's notes and controllers.
+- Typing Keyboard plays the instrument chosen in the list.
+- Containers open in the Devices tab: click a chain to see its devices beside the card, fold a container away, drag effects into, out of and between chains, and set each chain's level, pan, mute and solo. Add, rename, move and remove chains.
+- In the Mixer, a track with a container unfolds into a strip for each chain. Click a chain strip to open its devices.
+- The inspector lists a track's instruments under its container.
+- Notes in the Arrange view take the colour of the instrument that plays them.
+- Fixed: a Drum Kit's pads inside a container now play their own instrument, and so do computer keys typed into a contained plugin's window.
+- A menu's submenu no longer closes when you move the pointer onto one of its items.
+
 ## 0.2.1
 
 - Projects from 0.2.0 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 13).arc`.

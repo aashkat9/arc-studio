@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.2.1). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.2.2). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -24,12 +24,13 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 - Two kinds of track: audio tracks for recordings and audio files, instrument tracks for MIDI clips played by an instrument.
 - Arrange clips on a timeline: import audio and `.mid` files, move, trim either edge, cut, loop, and draw clips with the pencil tool. Drag a box over clips on several tracks to move or delete them together. Drag a MIDI clip past its end and its notes repeat.
 - Record from the sound card with input monitoring.
-- Mixer with per-track gain, pan, mute, solo, live meters, buses and sends.
-- Two kinds of device. Every instrument track has one generator, which you can swap, and any track or the master takes effects.
+- Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with layered instruments or parallel effects unfolds into a strip for each chain.
+- Layer instruments and run effects in parallel with containers, which open in the device row, fold away, nest, and take effects dragged between their chains.
+- Two kinds of device. Every instrument track has one generator, which you can swap or layer with others in a container, and any track or the master takes effects.
 - Generators: Basic Synth, a two-oscillator polyphonic instrument, a Drum Kit with sixteen pads to a bank that plays one sound per note, with velocity layers, start, length, decay and gate (load a kit on its card, or drag kits and single sounds from the library), or an installed instrument plugin, picked from a searchable list. Effects: gain and parametric EQ.
 - A resizable bottom dock with the device chain, the editor and the mixer.
-- Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit. Click or drag its ruler to move the playhead.
-- Try an instrument without pressing play: a plugin window's own on-screen keyboard sounds, and **Typing Keyboard** (Ctrl+K, or the Keys button) plays the selected instrument from your computer keys. A to ; are the notes, Z and X change the octave. On Linux it also works while a plugin window has the focus.
+- Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit. Click or drag its ruler to move the playhead. A list beside the keys holds the track's instruments: add one or layer two on the same notes, switch by click, number key or Ctrl+click on a faint note, mute, solo, or edit them all together. Drag notes onto an instrument to move them there, or Shift+drag to copy.
+- Try an instrument without pressing play: a plugin window's own on-screen keyboard sounds, and **Typing Keyboard** (Ctrl+K, or the Keys button) plays the selected track's chosen instrument from your computer keys. A to ; are the notes, Z and X change the octave. On Linux it also works while a plugin window has the focus.
 - Undo history, autosave, and recovery of unsaved work and interrupted recordings.
 - Export the mix to WAV.
 - A library panel with two bundled drum kits (Big Rusty and DRS Kit): search, filter by category, and hear each sound, also while the song plays. Drag or double-click a sound onto the timeline or a Drum Kit pad, or drag a kit onto the empty timeline for a new track. Your own sounds go in **My Library** below them: make folders there, and add files or whole folders with the buttons at the top of the panel, or by dropping them on the window (not on Wayland, where the app's windowing library reports no file drops). The panel resizes from 200 to 360 px.
@@ -98,6 +99,7 @@ arc -p MySong.arc note add 3 0 480 60   # add a note to MIDI clip 3
 arc -p MySong.arc note add 3 0 480 48 --part 2  # in part 2; a plain instrument plays part 1
 arc -p MySong.arc container wrap 2      # put instrument 2 in a container, so the track can hold more
 arc -p MySong.arc chain add 5 drum-kit --part 2  # a second instrument in container 5, for part 2
+arc -p MySong.arc part move 7 2 3         # move clip 7's notes and controllers from part 2 to part 3
 arc -p MySong.arc export-midi 3 riff.mid --track 1  # one .mid track per part, named after track 1's instruments
 arc -p MySong.arc render --out mix.wav  # render the mix
 arc -p MySong.arc play                  # play through the sound card

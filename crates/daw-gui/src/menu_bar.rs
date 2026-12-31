@@ -69,7 +69,7 @@ pub fn dropdown_layer(app: &App) -> Option<Element<'_, Message>> {
         let top = entries_height(&menu.entries[..entry_index]);
         panels = panels.push(column![
             Space::new().height(top),
-            panel_of_items(items.iter().cloned().map(Entry::Item).collect())
+            submenu_panel(items.clone())
         ]);
     }
     let placed = container(panels).padding(Padding {
@@ -145,7 +145,7 @@ fn submenu_items(menu: &Menu, entry_index: usize) -> Option<(usize, Vec<Item>)> 
     }
 }
 
-fn entries_height(entries: &[Entry]) -> f32 {
+pub(crate) fn entries_height(entries: &[Entry]) -> f32 {
     entries
         .iter()
         .map(|entry| match entry {
@@ -159,7 +159,7 @@ fn panel<'a>(menu: &Menu) -> Element<'a, Message> {
     panel_of_items(menu.entries.clone())
 }
 
-fn panel_of_items<'a>(entries: Vec<Entry>) -> Element<'a, Message> {
+pub(crate) fn panel_of_items<'a>(entries: Vec<Entry>) -> Element<'a, Message> {
     let rows = entries
         .into_iter()
         .enumerate()
@@ -168,8 +168,18 @@ fn panel_of_items<'a>(entries: Vec<Entry>) -> Element<'a, Message> {
             Entry::Submenu { label, items } => submenu_row(index, label, &items),
             Entry::Separator => separator(),
         });
+    menu_card(column(rows).into())
+}
+
+/// A submenu's panel. Entering its items must not report "no submenu", or it would close
+/// under the pointer.
+pub(crate) fn submenu_panel<'a>(items: Vec<Item>) -> Element<'a, Message> {
+    menu_card(column(items.into_iter().map(item_button)).into())
+}
+
+fn menu_card<'a>(rows: Element<'a, Message>) -> Element<'a, Message> {
     opaque(
-        container(column(rows))
+        container(rows)
             .padding([layout::MENU_PADDING, 0.0])
             .width(layout::MENU_WIDTH)
             .style(theme::card(theme::RAISED, 8.0)),
@@ -205,6 +215,12 @@ fn row_button<'a>(
 }
 
 fn item_row<'a>(item: Item) -> Element<'a, Message> {
+    mouse_area(item_button(item))
+        .on_enter(Message::Menu(MenuMessage::Submenu(None)))
+        .into()
+}
+
+fn item_button<'a>(item: Item) -> Element<'a, Message> {
     let trailing: Option<Element<'_, Message>> = if item.checked {
         Some(theme::icon(Icon::Check).into())
     } else {
@@ -213,9 +229,7 @@ fn item_row<'a>(item: Item) -> Element<'a, Message> {
     let content = row![theme::body(item.label).width(Length::Fill)]
         .extend(trailing)
         .align_y(Alignment::Center);
-    mouse_area(row_button(content, item.message))
-        .on_enter(Message::Menu(MenuMessage::Submenu(None)))
-        .into()
+    row_button(content, item.message)
 }
 
 fn submenu_row<'a>(index: usize, label: &'static str, items: &[Item]) -> Element<'a, Message> {

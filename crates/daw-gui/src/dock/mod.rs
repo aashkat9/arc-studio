@@ -21,26 +21,28 @@ mod param_dial;
 pub mod piano_roll;
 mod plugin_actions;
 pub mod plugin_popup;
+mod row_layout;
 pub(crate) mod synth_card;
 
 use std::fmt;
 use std::path::PathBuf;
 
 use daw_model::{
-    DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, PluginFormat, ProjectState,
-    StockDevice,
+    ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, PluginFormat,
+    ProjectState, StockDevice, TrackId,
 };
-use iced::widget::canvas::Canvas;
+use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{self, Space, button, column, container, mouse_area, row, scrollable, stack};
-use iced::{Alignment, Element, Length};
-use pan_layer::PanLayer;
+use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
+use pan_layer::{CardSpan, PanLayer};
+use row_layout::{Frame, Item};
 
 pub use actions::{DeviceDrag, DockResize};
-pub(crate) use actions::{chain_of, selected_device_slot};
+pub(crate) use actions::{chain_of, selected_device_slot, selected_devices, selected_effects};
 pub(crate) use actions::{clamped_scroll, scroll_into_view};
 pub use drum_card::PadView;
-pub use generator_picker::GeneratorPicker;
+pub use generator_picker::{GeneratorPicker, PickerPurpose};
 pub use piano_roll::{PianoRollMessage, PianoRollState};
 pub use plugin_popup::PluginPopup;
 
@@ -48,7 +50,7 @@ use crate::app::{App, Message};
 use crate::instruments::InstrumentChoice;
 use crate::layout;
 use crate::theme::{self, Icon};
-use crate::track_style::{track_color, track_icon};
+use crate::track_style::{chain_color, track_color, track_icon};
 use crate::widgets::dropdown::dropdown;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,8 +91,8 @@ pub enum DockMessage {
     ClosePluginEditor(DeviceId),
     LoadPluginState(DeviceId),
     SavePluginState(DeviceId),
-    /// Shows the pop-up that swaps the dock target's generator.
-    OpenGeneratorPicker,
+    /// Shows the pop-up that swaps the generator of a chain.
+    OpenGeneratorPicker(DeviceTarget),
     /// The text in the picker's search field.
     SearchGenerators(String),
     /// A row of the picker was clicked.
@@ -163,6 +165,51 @@ pub enum DockMessage {
         folder: PathBuf,
     },
     ReorderStart(DeviceId),
+    /// Shows a chain beside its container, and writes for its instrument.
+    OpenChain(ChainId),
+    /// A press on a chain's strip in the Mixer: its devices, in the Devices tab.
+    OpenStrip(ChainId),
+    /// Shows the chains of a mixer strip beside it, or folds them behind it.
+    ToggleStrip(DeviceTarget),
+    /// Shows only a container's list of chains, or its open chain again.
+    ToggleFold(DeviceId),
+    /// The pointer came onto a chain's row, or left it.
+    ChainRowEnter(ChainId),
+    ChainRowExit(ChainId),
+    /// Adds an empty chain to an effect container.
+    AddChain(DeviceId),
+    /// Opens the picker that adds a layer to a nested instrument container.
+    AddLayer(DeviceId),
+    /// The + at the end of an open chain: what it can add.
+    SlotMenu(ChainId),
+    /// Moves a chain up (-1) or down (1) in its container.
+    MoveChain {
+        chain: ChainId,
+        by: isize,
+    },
+    RemoveChain(ChainId),
+    /// Opens the picker that adds an instrument playing the same notes as a chain.
+    LayerChain(ChainId),
+    StopLayering(ChainId),
+    /// Shift+click on an effect's header: selects from the selected effect to this one.
+    ExtendRange(DeviceId),
+    /// Opens a card's menu, at the pointer or else under the card's header.
+    CardMenu {
+        device: DeviceId,
+        at: Option<Point>,
+    },
+    /// Removes the selected effects.
+    DeleteSelected,
+    /// Puts the selected effects in a new container.
+    GroupSelected,
+    /// Adds an empty effect container after the selected effects.
+    InsertContainer,
+    /// Adds an empty effect container at the end of a chain.
+    AddContainer(DeviceTarget),
+    /// Puts the devices of the selected container's only chain in its place.
+    UnwrapSelected,
+    /// Opens the picker that adds an instrument to a track.
+    AddInstrument(TrackId),
     /// The pointer's x in the window while a card is dragged.
     ReorderMove(f32),
     ReorderEnd,
@@ -429,6 +476,29 @@ pub(crate) fn generator_of(state: &ProjectState, target: DeviceTarget) -> Option
     })
 }
 
+/// What adds beside an instrument or instrument container: an instrument of the track for the
+/// track's own, and a layer of the nested container it is, or is in.
+pub(crate) fn add_beside(state: &ProjectState, device: DeviceId) -> Option<DockMessage> {
+    let track = state.track_of_device(device)?;
+    let is_container = matches!(state.devices.get(&device)?.kind, DeviceKind::Container(_));
+    let around = match state.chain_owner(device)? {
+        DeviceTarget::Chain(chain) => Some(state.container_of(chain)?),
+        DeviceTarget::Track(_) | DeviceTarget::Master => None,
+    };
+    let nested = match around {
+        Some(_) if is_container => Some(device),
+        Some(around) => match state.chain_owner(around)? {
+            DeviceTarget::Chain(_) => Some(around),
+            DeviceTarget::Track(_) | DeviceTarget::Master => None,
+        },
+        None => None,
+    };
+    Some(match nested {
+        Some(container) => DockMessage::AddLayer(container),
+        None => DockMessage::AddInstrument(track),
+    })
+}
+
 /// The generator of `target`'s chain when another can take its place. Changing a container
 /// for another instrument would delete its chains, so it is refused.
 pub(crate) fn replaceable_generator(
@@ -448,58 +518,53 @@ fn devices_body(app: &App) -> Element<'_, Message> {
     }
 }
 
-/// The cards of the dock target's chain, then the Add effect card. `None`
+/// The cards of the dock target's chain and of its open chains, then the Add effect card. `None`
 /// without a project or a target.
 fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     let state = app.session.as_ref()?.state();
     let target = app.view.dock_target?;
-    let chain = chain_of(state, target)?;
-    let card_height = layout::card_height(app.dock_height());
-    let accent = accent_of(state, target);
-    let devices: Vec<&DeviceInstance> = chain
-        .iter()
-        .filter_map(|id| state.devices.get(id))
-        .collect();
-
-    let has_generator = generator_of(state, target).is_some();
-    let widths: Vec<f32> = devices.iter().copied().map(card_width).collect();
-    let drag = app.view.device_drag.and_then(|drag| {
-        let index = devices.iter().position(|device| device.id == drag.device)?;
-        Some((index, drag))
-    });
-    // The gap the dragged card would land in, counted as the gap before that card.
-    let first = usize::from(has_generator);
-    let landing = drag.and_then(|(dragged, drag)| {
-        drag.grab_x?;
-        let index = actions::drop_index(&widths, first, dragged, drag.pointer_x);
-        Some(if index <= dragged { index } else { index + 1 })
-    });
-    let over_generator = has_generator
-        && drag.is_some_and(|(_, drag)| {
-            drag.grab_x.is_some() && drag.pointer_x < layout::DOCK_PADDING + widths[0]
-        });
-
-    let lead = if has_generator {
-        Space::new().width(layout::DOCK_PADDING).into()
-    } else {
-        card_gap(layout::DOCK_PADDING, card_height, landing == Some(0))
-    };
-    let mut cards: Vec<Element<'_, Message>> = vec![lead];
-    for (index, device) in devices.iter().copied().enumerate() {
-        if index > 0 {
-            let marked = landing == Some(index);
-            cards.push(card_gap(layout::CARD_GAP, card_height, marked));
-        }
-        let lift = match drag {
-            Some((dragged, drag)) if dragged == index => drag.lift(&widths, index),
-            _ => 0.0,
+    let device_row = app.device_row()?;
+    let dock_height = app.dock_height();
+    let card_height = layout::card_height(dock_height);
+    let drag = app.view.device_drag.filter(|drag| drag.grab_x.is_some());
+    // The gap the dragged card would land in, and the generator it may not go ahead of.
+    let landing = app.drag_landing().and_then(|(owner, index)| {
+        let dragged = drag?.device;
+        let from = chain_of(state, owner)?.iter().position(|id| *id == dragged);
+        let gap = match from {
+            Some(from) if index > from => index + 1,
+            _ => index,
         };
-        let dimmed = over_generator && index == 0;
-        cards.push(device_card::view(app, state, device, accent, lift, dimmed));
-    }
-    if !devices.is_empty() {
-        let marked = landing == Some(widths.len());
-        cards.push(card_gap(layout::CARD_GAP, card_height, marked));
+        Some((owner, gap))
+    });
+    let over_generator = drag.and_then(|drag| {
+        let (owner, _) = app.drag_landing()?;
+        let generator = generator_of(state, owner)?;
+        let card = device_row.card(generator)?;
+        (drag.pointer_x < card.right()).then_some(generator)
+    });
+
+    let mut cards: Vec<Element<'_, Message>> = Vec::new();
+    for placed in &device_row.items {
+        let element = match placed.item {
+            Item::Gap { owner, index } => {
+                // The lead space of a chain with a generator is never landed in.
+                let marked = landing == Some((owner, index));
+                card_gap(placed.width, card_height, marked)
+            }
+            Item::Card { device, owner, .. } => {
+                let found = state.devices.get(&device)?;
+                let lift = match drag {
+                    Some(drag) if drag.device == device => drag.lift(placed.left),
+                    _ => 0.0,
+                };
+                let dimmed = over_generator == Some(device);
+                let accent = accent_of(state, owner);
+                device_card::view(app, state, found, accent, lift, dimmed)
+            }
+            Item::Slot(chain) => add_slot(chain, placed.width, card_height),
+        };
+        cards.push(element);
     }
     cards.push(add_card::view(Some(target), card_height));
 
@@ -509,7 +574,19 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
         ..iced::Padding::new(layout::DOCK_PADDING)
     };
     let panning = app.view.panning_devices;
-    let row_of_cards = scrollable(container(row(cards)).padding(padding))
+    let frames = Canvas::new(Frames {
+        frames: device_row
+            .frames
+            .iter()
+            .map(|frame| (*frame, chain_color(state, frame.chain)))
+            .collect(),
+        card_height,
+    })
+    .width(device_row.width())
+    .height(dock_height);
+    // The frames are drawn behind the cards, reaching into the padding around them.
+    let content = stack![frames, container(row(cards)).padding(padding)];
+    let row_of_cards = scrollable(content)
         .id(device_row_id())
         .on_scroll(|viewport| Message::Dock(DockMessage::RowScrolled(viewport.absolute_offset().x)))
         .direction(Direction::Horizontal(scrollbar))
@@ -522,18 +599,78 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
         })
         .width(Length::Fill)
         .height(Length::Fill);
-    let card_spans = widths.iter().enumerate().map(|(index, width)| {
-        let start = actions::card_start(&widths, index);
-        (start, start + width)
+    let card_spans = device_row.cards().map(|(device, placed)| CardSpan {
+        device,
+        left: placed.left,
+        right: placed.right(),
+        // A drum pad is cleared by a right-click.
+        body_takes_right_click: matches!(
+            state.devices.get(&device).map(|device| &device.kind),
+            Some(DeviceKind::Stock(StockDevice::DrumKit(_)))
+        ),
     });
     let pan = Canvas::new(PanLayer {
-        content_width: row_content_width(&widths),
+        content_width: device_row.width(),
         card_spans: card_spans.collect(),
         scroll: device_row_scroll(app),
     })
     .width(Length::Fill)
     .height(Length::Fill);
-    Some(stack![row_of_cards, pan].into())
+    // The cursor of a drag. The card's own handle shows none meanwhile: a lifted card that
+    // did would keep the pointer from the rows under it.
+    let mut cursor = mouse_area(stack![row_of_cards, pan]);
+    if app.view.device_drag.is_some() {
+        cursor = cursor.interaction(iced::mouse::Interaction::Grabbing);
+    }
+    Some(cursor.into())
+}
+
+/// The narrow + at the end of an open chain.
+fn add_slot<'a>(chain: ChainId, width: f32, height: f32) -> Element<'a, Message> {
+    button(container(theme::icon(Icon::Plus)).center(Length::Fill))
+        .width(width)
+        .height(height)
+        .padding(0)
+        .style(theme::flat_button(false))
+        .on_press(Message::Dock(DockMessage::SlotMenu(chain)))
+        .into()
+}
+
+/// The frames around the open chains.
+struct Frames {
+    frames: Vec<(Frame, iced::Color)>,
+    card_height: f32,
+}
+
+impl canvas::Program<Message> for Frames {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut canvas = canvas::Frame::new(renderer, bounds.size());
+        for (frame, color) in &self.frames {
+            let outline = Path::rounded_rectangle(
+                Point::new(frame.left + 0.5, layout::DOCK_PADDING - frame.padding + 0.5),
+                Size::new(
+                    frame.right - frame.left - 1.0,
+                    self.card_height + 2.0 * frame.padding - 1.0,
+                ),
+                (layout::CARD_RADIUS + frame.padding).into(),
+            );
+            canvas.fill(&outline, iced::Color { a: 0.1, ..*color });
+            canvas.stroke(
+                &outline,
+                Stroke::default().with_width(1.0).with_color(*color),
+            );
+        }
+        vec![canvas.into_geometry()]
+    }
 }
 
 /// The space between two cards, with a rose line down its middle while a dragged card would
@@ -551,34 +688,13 @@ fn card_gap<'a>(width: f32, height: f32, marked: bool) -> Element<'a, Message> {
     gap.into()
 }
 
-/// The width of the row: the padding at both ends, every card with the gap after it, and the
-/// Add effect card.
-fn row_content_width(widths: &[f32]) -> f32 {
-    let cards: f32 = widths.iter().map(|width| width + layout::CARD_GAP).sum();
-    2.0 * layout::DOCK_PADDING + cards + layout::ADD_CARD_WIDTH
-}
-
 /// How far the row of cards is scrolled. The stored offset is stale once the row fits again,
 /// because a scrollable only reports while its content overflows.
 pub(crate) fn device_row_scroll(app: &App) -> f32 {
-    let chain_widths = app.session.as_ref().and_then(|session| {
-        let state = session.state();
-        let chain = chain_of(state, app.view.dock_target?)?;
-        let widths: Vec<f32> = chain
-            .iter()
-            .filter_map(|id| state.devices.get(id))
-            .map(card_width)
-            .collect();
-        Some(widths)
-    });
-    let Some(widths) = chain_widths else {
+    let Some(row) = app.device_row() else {
         return 0.0;
     };
-    actions::clamped_scroll(
-        app.view.row_scroll,
-        row_content_width(&widths),
-        app.dock_width(),
-    )
+    actions::clamped_scroll(app.view.row_scroll, row.width(), app.dock_width())
 }
 
 /// The stripe of a device's row in the inspector and the mixer: rose for an effect, the
@@ -598,6 +714,7 @@ pub(crate) fn slot_edge(
 fn accent_of(state: &ProjectState, target: DeviceTarget) -> iced::Color {
     match target {
         DeviceTarget::Track(track) => track_color(state, track),
-        DeviceTarget::Master | DeviceTarget::Chain(_) => theme::PLAY,
+        DeviceTarget::Master => theme::PLAY,
+        DeviceTarget::Chain(chain) => chain_color(state, chain),
     }
 }

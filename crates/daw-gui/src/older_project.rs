@@ -4,11 +4,11 @@ use std::path::Path;
 use std::process::Command;
 
 use daw_model::brand::APP_NAME;
-use iced::widget::{Space, button, container, opaque, row};
-use iced::{Alignment, Element, Length};
+use iced::widget::row;
+use iced::{Alignment, Element};
 
 use crate::app::{App, Message};
-use crate::{layout, theme};
+use crate::{arrivals, theme};
 
 impl App {
     /// Takes the path the session kept an older project's original at, if it just did.
@@ -47,48 +47,22 @@ fn open_folder(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Sits over the bottom of the timeline and blocks nothing but itself. Empty without a
-/// notice, so the window's layers keep their shape.
-pub(crate) fn layer(app: &App) -> Element<'_, Message> {
-    let Some(kept) = app.kept_original.as_deref() else {
-        return Space::new().into();
-    };
+/// The notice's card, while there is one to show.
+pub(crate) fn card(app: &App) -> Option<Element<'_, Message>> {
+    let kept = app.kept_original.as_deref()?;
     let name = kept.file_name().unwrap_or_default().to_string_lossy();
     let text = iced::widget::column![
         theme::body(format!("Updated from an older version of {APP_NAME}")),
         theme::label(format!("The original is kept as “{name}”.")).color(theme::TEXT_MUTED),
     ]
     .spacing(2);
-    let show = button(theme::centered(theme::body("Show in folder")))
-        .height(32)
-        .padding([0, 12])
-        .style(theme::flat_button(true))
-        .on_press(Message::ShowKeptOriginal);
-    let ok = button(theme::centered(theme::body("OK")))
-        .height(32)
-        .padding([0, 12])
-        .style(theme::primary_button)
-        .on_press(Message::DismissKeptOriginal);
-    let card = container(
-        row![theme::icon(theme::Icon::Check), text, show, ok]
-            .spacing(12)
-            .align_y(Alignment::Center),
-    )
-    .padding([8, 12])
-    .style(theme::card(theme::RAISED, 8.0));
-    let dock = if app.view.dock_collapsed {
-        0.0
-    } else {
-        app.dock_height()
-    };
-    container(opaque(card))
-        .padding(iced::Padding {
-            bottom: dock + layout::DOCK_BAR_HEIGHT + 12.0,
-            ..iced::Padding::ZERO
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Bottom)
-        .into()
+    let content = row![
+        theme::icon(theme::Icon::Check),
+        text,
+        arrivals::card_button("Show in folder", false, Message::ShowKeptOriginal),
+        arrivals::card_button("OK", true, Message::DismissKeptOriginal),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    Some(arrivals::card(content))
 }

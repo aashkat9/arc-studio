@@ -88,6 +88,8 @@ impl App {
         if let Err(error) = session.commit_transaction() {
             self.add_status(error.to_string());
         }
+        let moved = std::mem::take(&mut self.drag_origins);
+        self.note_arrivals(moved);
     }
 
     pub(crate) fn undo(&mut self) {

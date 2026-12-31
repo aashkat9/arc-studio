@@ -4,16 +4,19 @@
 
 mod actions;
 mod draw;
+pub(crate) mod instruments;
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use daw_model::{
     Clip, ClipId, MidiClip, MidiPart, NoteId, PPQN, PartNumber, PlacementId, ProjectState, Tick,
     TickRange, TrackId, loop_passes, loops,
 };
+use iced::advanced::mouse::{Click, click::Kind};
 use iced::widget::canvas::{self, Action, Canvas, Geometry};
-use iced::widget::{Space, container, row, stack};
+use iced::widget::{Space, column, container, row};
 use iced::{
     Alignment, Element, Length, Padding, Point, Rectangle, Renderer, Theme, keyboard, mouse,
 };
@@ -29,6 +32,8 @@ use crate::timeline_math::{Snap, SnapSetting, Viewport, effective_snap};
 use crate::toolbar::snap_controls;
 use crate::wheel::{self, Wheel};
 
+pub use instruments::{InstrumentMessage, InstrumentPick};
+
 /// A quarter note is 96 px wide, so a sixteenth is easy to hit.
 const DEFAULT_PX_PER_TICK: f64 = 0.1;
 const DEFAULT_VELOCITY: u8 = 100;
@@ -40,6 +45,8 @@ const MAX_ROW_HEIGHT: f32 = 30.0;
 const ROW_ZOOM_PER_PX: f32 = 1.01;
 /// How far the pointer must travel before a press on a note drags it.
 const DRAG_THRESHOLD_PX: f32 = 3.0;
+/// Where the label of dragged notes sits from the pointer.
+const DRAG_LABEL_OFFSET_PX: f32 = 12.0;
 
 #[derive(Debug, Clone)]
 pub enum PianoRollMessage {
@@ -77,7 +84,17 @@ pub enum PianoRollMessage {
         velocity: u8,
     },
     PressKey(u8),
+    /// Ctrl+click on a faint note: write for the instrument that plays `part`.
+    ShowInstrument(PartNumber),
     Released,
+    /// A dragged note is left of the grid, at this point of the window.
+    DragOut(Point),
+    /// Opens the menu of the selected notes. A `note` that is not selected is selected alone
+    /// first.
+    OpenNoteMenu {
+        note: Option<NoteId>,
+        at: Point,
+    },
     SetSnap(Snap),
     /// The magnet: snapping on or off.
     ToggleSnap,
@@ -105,6 +122,8 @@ pub struct PianoRollState {
     pub snap: SnapSetting,
     pub row_height: f32,
     pub selected: BTreeSet<NoteId>,
+    /// The instrument chosen on each track, kept until the project closes.
+    pub(crate) picks: BTreeMap<TrackId, InstrumentPick>,
     /// The length and velocity of the next note drawn: those of the note last touched.
     pub next_length: Tick,
     pub next_velocity: u8,
@@ -132,6 +151,7 @@ impl Default for PianoRollState {
             },
             row_height: ROW_HEIGHT,
             selected: BTreeSet::new(),
+            picks: BTreeMap::new(),
             next_length: Tick(PPQN),
             next_velocity: DEFAULT_VELOCITY,
             shown: None,
@@ -149,8 +169,11 @@ pub(crate) struct ShownClip<'a> {
     pub track: TrackId,
     pub clip_id: ClipId,
     pub clip: &'a MidiClip,
-    /// The part shown and edited: the one the track's first instrument plays.
+    /// The chosen instrument's part: the one drawn into.
     pub part: PartNumber,
+    /// Every instrument's notes are shown and edited, not `part`'s only.
+    pub all: bool,
+    contents: Cow<'a, MidiPart>,
     /// The project tick of the clip's start in its first pass, negative for a placement
     /// trimmed past it.
     pub origin: i64,
@@ -161,9 +184,14 @@ pub(crate) struct ShownClip<'a> {
 }
 
 impl<'a> ShownClip<'a> {
-    /// The notes and controllers shown and edited.
-    pub fn contents(&self) -> &'a MidiPart {
-        self.clip.part(self.part)
+    /// The notes shown solid and edited.
+    pub fn contents(&self) -> &MidiPart {
+        &self.contents
+    }
+
+    /// The part that holds `note`.
+    pub fn part_of(&self, note: NoteId) -> Option<PartNumber> {
+        self.clip.find_note(note).map(|(part, _)| part)
     }
 
     /// Whether the placement reaches the clip's end and starts it again.
@@ -202,16 +230,38 @@ pub(crate) fn first_part(state: &ProjectState, track: TrackId) -> PartNumber {
         .unwrap_or_default()
 }
 
-fn clip_on(state: &ProjectState, id: PlacementId) -> Option<ShownClip<'_>> {
+/// The notes of several parts as one. Note IDs are unique across a clip.
+fn merged(clip: &MidiClip, parts: impl IntoIterator<Item = PartNumber>) -> MidiPart {
+    let mut merged = MidiPart::default();
+    for part in parts {
+        let notes = clip.part(part).notes.iter();
+        merged.notes.extend(notes.map(|(id, note)| (*id, *note)));
+    }
+    merged
+}
+
+fn clip_on<'a>(
+    state: &'a ProjectState,
+    picks: &BTreeMap<TrackId, InstrumentPick>,
+    id: PlacementId,
+) -> Option<ShownClip<'a>> {
     let placement = state.placements.get(&id)?;
     let clip = state.clips.get(&placement.clip).and_then(Clip::as_midi)?;
     let offset = placement.source_offset_ticks % clip.length.0.max(1);
+    let chosen = instruments::pick(state, picks, placement.track);
+    let contents = if chosen.all {
+        Cow::Owned(merged(clip, state.parts_played(placement.track)))
+    } else {
+        Cow::Borrowed(clip.part(chosen.part))
+    };
     Some(ShownClip {
         placement: id,
         track: placement.track,
         clip_id: placement.clip,
         clip,
-        part: first_part(state, placement.track),
+        part: chosen.part,
+        all: chosen.all,
+        contents,
         origin: placement.range.start.0.cast_signed() - offset.cast_signed(),
         range: placement.range,
         offset,
@@ -219,12 +269,16 @@ fn clip_on(state: &ProjectState, id: PlacementId) -> Option<ShownClip<'_>> {
 }
 
 /// Every MIDI placement on a track, the earliest first.
-fn track_clips(state: &ProjectState, track: TrackId) -> Vec<ShownClip<'_>> {
+fn track_clips<'a>(
+    state: &'a ProjectState,
+    picks: &BTreeMap<TrackId, InstrumentPick>,
+    track: TrackId,
+) -> Vec<ShownClip<'a>> {
     let mut clips: Vec<ShownClip<'_>> = state
         .placements
         .iter()
         .filter(|(_, placement)| placement.track == track)
-        .filter_map(|(id, _)| clip_on(state, *id))
+        .filter_map(|(id, _)| clip_on(state, picks, *id))
         .collect();
     clips.sort_by_key(|clip| clip.range.start);
     clips
@@ -233,7 +287,8 @@ fn track_clips(state: &ProjectState, track: TrackId) -> Vec<ShownClip<'_>> {
 /// The clip of the selected placement, which is the one being edited.
 pub(crate) fn shown_clip(app: &App) -> Option<ShownClip<'_>> {
     let state = app.session.as_ref()?.state();
-    clip_on(state, app.view.selected_placement?)
+    let picks = &app.view.piano_roll.picks;
+    clip_on(state, picks, app.view.selected_placement?)
 }
 
 /// The height the rows show through, between the ruler and the velocity lane.
@@ -337,10 +392,7 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
         .as_ref()
         .and_then(|session| session.state().tracks.get(&shown.track))
         .map_or_else(String::new, |track| track.name.clone());
-    let count = match shown.contents().notes.len() {
-        1 => "1 note".to_owned(),
-        count => format!("{count} notes"),
-    };
+    let count = count_text(app, shown);
     let [magnet, snap] = snap_controls(
         app.view.piano_roll.snap,
         Snap::PIANO_ROLL,
@@ -362,53 +414,59 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
     .into()
 }
 
-/// What to say about notes the roll does not show, because it shows part `shown` only.
-fn other_parts_notice(clip: &MidiClip, shown: PartNumber) -> Option<String> {
-    let others = clip
-        .parts
-        .iter()
-        .filter(|(number, part)| **number != shown && !part.notes.is_empty())
-        .count();
-    match others {
-        0 => None,
-        1 => Some("This clip has notes for 1 other part.".to_owned()),
-        count => Some(format!("This clip has notes for {count} other parts.")),
+/// How many notes the roll edits, with whose they are when the track has several instruments.
+fn count_text(app: &App, shown: &ShownClip) -> String {
+    let count = match shown.contents().notes.len() {
+        1 => "1 note".to_owned(),
+        count => format!("{count} notes"),
+    };
+    if shown.all {
+        return match app.view.piano_roll.selected.len() {
+            0 => count,
+            selected => format!("{count} \u{b7} {selected} selected"),
+        };
+    }
+    let rows = app.session.as_ref().map_or_else(Vec::new, |session| {
+        instruments::rows(session.state(), shown.track)
+    });
+    match rows.iter().find(|row| row.part == shown.part) {
+        Some(row) if rows.len() > 1 => format!("{count} in {}", row.name),
+        _ => count,
     }
 }
 
-/// The notice at the top right of the grid, under the ruler. Presses go through it to the
-/// canvas, and it is empty without a notice, so the canvas keeps its state either way.
-fn notice_layer<'a>(shown: &ShownClip) -> Element<'a, Message> {
-    let Some(notice) = other_parts_notice(shown.clip, shown.part) else {
+/// The notes being dragged off the grid, and what letting go would do, at the pointer. It
+/// takes no events.
+pub(crate) fn drag_layer(app: &App) -> Element<'_, Message> {
+    let Some(ghost) = app.note_ghost() else {
         return Space::new().into();
     };
-    let info = theme::icon(Icon::Info)
-        .size(theme::SMALL_GLYPH_SIZE)
-        .color(theme::CYCLE);
-    let card = container(
-        row![info, theme::label(notice)]
-            .spacing(10)
-            .align_y(Alignment::Center),
-    )
-    .padding([7, 12])
-    .style(theme::card(theme::PANEL, 6.0));
-    container(card)
-        .align_right(Length::Fill)
+    let mut bars = column![].spacing(2);
+    for width in ghost.widths {
+        let bar = container(Space::new())
+            .width(width)
+            .height(4)
+            .style(theme::rounded(ghost.color, 2.0));
+        bars = bars.push(bar);
+    }
+    let label = container(column![theme::label(ghost.text).color(theme::TEXT), bars].spacing(4))
+        .padding([4, 8])
+        .style(theme::rounded(theme::RAISED, 4.0));
+    container(label)
         .padding(Padding {
-            top: RULER_HEIGHT + 8.0,
-            right: 14.0,
-            bottom: 0.0,
-            left: 14.0,
+            left: ghost.at.x + DRAG_LABEL_OFFSET_PX,
+            top: ghost.at.y + DRAG_LABEL_OFFSET_PX,
+            ..Padding::ZERO
         })
         .into()
 }
 
 pub(crate) fn view<'a>(app: &'a App, shown: ShownClip<'a>) -> Element<'a, Message> {
-    let notice = notice_layer(&shown);
+    let list = instruments::view(app, shown.track);
     let canvas = Canvas::new(PianoRoll { app, shown })
         .width(Length::Fill)
         .height(Length::Fill);
-    stack![canvas, notice].into()
+    row![list, canvas].into()
 }
 
 struct PianoRoll<'a> {
@@ -422,6 +480,12 @@ pub(crate) struct RollCanvasState {
     drag: Option<Drag>,
     /// The placement the drag works on, and its clip's origin in the pass that was pressed.
     target: Option<(PlacementId, i64)>,
+    /// The part and All that were chosen at the press.
+    chosen: Option<(PartNumber, bool)>,
+    /// Where the button went down, in the window, for a menu to open at.
+    pressed_at: Point,
+    /// The last press on a note, to tell a double-click on it.
+    last_click: Option<(Click, NoteId)>,
 }
 
 /// What the button now held down is doing. Points are from the canvas's top left.
@@ -484,7 +548,8 @@ impl PianoRoll<'_> {
         let Some(session) = self.app.session.as_ref() else {
             return Vec::new();
         };
-        let mut clips = track_clips(session.state(), self.shown.track);
+        let picks = &self.app.view.piano_roll.picks;
+        let mut clips = track_clips(session.state(), picks, self.shown.track);
         clips.retain(|clip| clip.placement != self.shown.placement);
         clips
     }
@@ -507,7 +572,8 @@ impl PianoRoll<'_> {
         if placement == self.shown.placement {
             return Some(self.shown.clone());
         }
-        clip_on(self.app.session.as_ref()?.state(), placement)
+        let picks = &self.app.view.piano_roll.picks;
+        clip_on(self.app.session.as_ref()?.state(), picks, placement)
     }
 
     /// The notes selected in a clip. Only the edited one has a selection.
@@ -554,6 +620,7 @@ impl PianoRoll<'_> {
         let target = self.clip_under(tick);
         let axes = self.axes(size, target.origin_at(tick));
         state.target = Some((target.placement, axes.origin));
+        state.chosen = Some((target.part, target.all));
         match (button, zone) {
             (mouse::Button::Middle, _) if state.modifiers.control() => {
                 state.drag = Some(Drag::RowZoom {
@@ -565,6 +632,13 @@ impl PianoRoll<'_> {
             (mouse::Button::Middle, _) => {
                 state.drag = Some(Drag::Pan { last: position });
                 Some(Action::capture())
+            }
+            // With several notes selected the right button is for their menu, not for erasing.
+            (mouse::Button::Right, Zone::Grid) if self.app.view.piano_roll.selected.len() > 1 => {
+                publish(PianoRollMessage::OpenNoteMenu {
+                    note: None,
+                    at: state.pressed_at,
+                })
             }
             (mouse::Button::Right, Zone::Grid) => {
                 state.drag = Some(Drag::Erase { last: position });
@@ -651,7 +725,25 @@ impl PianoRoll<'_> {
             moved: false,
             edge,
         };
-        if let Some(hit) = note_hit(target.contents(), axes, position) {
+        let hit = note_hit(target.contents(), axes, position);
+        let last_click = state.last_click.take();
+        if let Some(hit) = hit {
+            let click = Click::new(
+                position,
+                mouse::Button::Left,
+                last_click.map(|(click, _)| click),
+            );
+            state.last_click = Some((click, hit.note));
+            let again = last_click.is_some_and(|(_, note)| note == hit.note);
+            if again && click.kind() == Kind::Double {
+                return self.publish_on(
+                    target,
+                    PianoRollMessage::OpenNoteMenu {
+                        note: Some(hit.note),
+                        at: state.pressed_at,
+                    },
+                );
+            }
             state.drag = Some(drag(hit.edge));
             return self.publish_on(
                 target,
@@ -663,7 +755,8 @@ impl PianoRoll<'_> {
                 },
             );
         }
-        if before_clip {
+        // In All there is no one instrument to draw for.
+        if before_clip || target.all {
             return Some(Action::capture());
         }
         let session = self.app.session.as_ref()?;
@@ -699,7 +792,11 @@ impl PianoRoll<'_> {
         position: Point,
     ) -> Option<Action<Message>> {
         let selected = self.selected_in(target);
-        let notes = velocity_targets(target.contents(), axes, from_x, position.x, &selected);
+        let mut notes = velocity_targets(target.contents(), axes, from_x, position.x, &selected);
+        // In All a sweep would reach every instrument's stems, and only the selected show.
+        if target.all {
+            notes.retain(|note| selected.contains(note));
+        }
         if notes.is_empty() || outside_loop(target, self.tick_at(axes.size, position.x)) {
             return Some(Action::capture());
         }
@@ -712,12 +809,43 @@ impl PianoRoll<'_> {
         )
     }
 
-    fn dragged(
+    /// A Ctrl+click that found no solid note: the instrument of the faint note under it, if
+    /// there is one. Grey notes, which nothing plays, do not react.
+    fn faint_note_clicked(
         &self,
-        state: &mut RollCanvasState,
+        state: &RollCanvasState,
         size: iced::Size,
         position: Point,
     ) -> Option<Action<Message>> {
+        let (placement, origin) = state.target?;
+        let target = self.dragged_clip(placement)?;
+        let axes = self.axes(size, origin);
+        if target.all
+            || axes.zone_at(position) != Zone::Grid
+            || outside_loop(&target, self.tick_at(size, position.x))
+            || note_hit(target.contents(), &axes, position).is_some()
+        {
+            return None;
+        }
+        let played = self
+            .app
+            .session
+            .as_ref()?
+            .state()
+            .parts_played(target.track);
+        let others = played.into_iter().filter(|part| *part != target.part);
+        let faint = merged(target.clip, others);
+        let part = target.part_of(note_hit(&faint, &axes, position)?.note)?;
+        self.publish_on(&target, PianoRollMessage::ShowInstrument(part))
+    }
+
+    fn dragged(
+        &self,
+        state: &mut RollCanvasState,
+        bounds: Rectangle,
+        position: Point,
+    ) -> Option<Action<Message>> {
+        let size = bounds.size();
         let (placement, origin) = state.target?;
         let target = self.dragged_clip(placement)?;
         // A move, a resize and a box stay in the pass they started in. Erasing and sweeping
@@ -725,6 +853,15 @@ impl PianoRoll<'_> {
         let tick = self.tick_at(size, position.x);
         let pressed = self.axes(size, origin);
         let under = self.axes(size, target.origin_at(tick));
+        // A digit key switched instrument mid-press: what is left of it must not edit the new one.
+        let edits = matches!(
+            state.drag?,
+            Drag::Box { .. } | Drag::Erase { .. } | Drag::Velocity { .. }
+        );
+        if edits && state.chosen != Some((target.part, target.all)) {
+            state.drag = None;
+            return None;
+        }
         match state.drag? {
             Drag::Playhead { grab_offset, last } => {
                 let tick = self.playhead_at(state, position.x, grab_offset)?;
@@ -746,6 +883,11 @@ impl PianoRoll<'_> {
                     moved: true,
                     edge,
                 });
+                // Left of the grid is the instrument list, which takes dragged notes.
+                if edge.is_none() && position.x < 0.0 {
+                    let at = Point::new(bounds.x + position.x, bounds.y + position.y);
+                    return publish(PianoRollMessage::DragOut(at));
+                }
                 publish(PianoRollMessage::DragTo {
                     tick: pressed.x_to_tick(position.x),
                     pitch: pressed.y_to_pitch(position.y),
@@ -833,6 +975,7 @@ impl canvas::Program<Message> for PianoRoll<'_> {
                     return None;
                 }
                 let position = cursor.position_in(bounds)?;
+                state.pressed_at = cursor.position()?;
                 self.pressed(state, bounds.size(), *button, position)
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
@@ -843,14 +986,20 @@ impl canvas::Program<Message> for PianoRoll<'_> {
                 // A drag carries on outside the canvas.
                 let position = cursor.position()?;
                 let position = Point::new(position.x - bounds.x, position.y - bounds.y);
-                self.dragged(state, bounds.size(), position)
+                self.dragged(state, bounds, position)
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(button)) => {
                 let drag = state.drag.filter(|drag| drag.button() == *button)?;
                 state.drag = None;
                 match drag {
-                    // Only the box is left to clear.
-                    Drag::Box { .. } => Some(Action::request_redraw().and_capture()),
+                    // Only the box is left to clear, unless it was no box but a click.
+                    Drag::Box { from, to } => {
+                        let clicked = from.distance(to) < DRAG_THRESHOLD_PX;
+                        clicked
+                            .then(|| self.faint_note_clicked(state, bounds.size(), from))
+                            .flatten()
+                            .or_else(|| Some(Action::request_redraw().and_capture()))
+                    }
                     Drag::Playhead { .. } | Drag::Pan { .. } | Drag::RowZoom { .. } => {
                         Some(Action::capture())
                     }
@@ -896,6 +1045,7 @@ impl canvas::Program<Message> for PianoRoll<'_> {
         match note_hit(target.contents(), &axes, position) {
             Some(hit) if hit.edge.is_some() => mouse::Interaction::ResizingHorizontally,
             Some(_) => mouse::Interaction::Grab,
+            None if target.all => mouse::Interaction::default(),
             None => mouse::Interaction::Crosshair,
         }
     }
@@ -941,7 +1091,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::app::tests::app_with_project;
+    use crate::app::tests::{add_chain, app_with_project, wrap};
+    use crate::context_menu::MenuSubject;
 
     const BOUNDS: Rectangle = Rectangle {
         x: 0.0,
@@ -1074,6 +1225,221 @@ mod tests {
         );
 
         assert_eq!(note_count(&app), 0);
+    }
+
+    fn click(app: &mut App, state: &mut RollCanvasState, at: Point) {
+        press(app, state, mouse::Button::Left, at);
+        feed(
+            app,
+            state,
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            at,
+        );
+    }
+
+    #[test]
+    fn a_ctrl_click_on_a_faint_note_switches_to_its_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = wrap(&mut app);
+        let second: PartNumber = "2".parse().unwrap();
+        add_chain(&mut app, container, "Sub", Some(second), None);
+        let track = app.view.selected_track.unwrap();
+        drop(app.update(Message::PencilClick {
+            track,
+            tick: Tick(0),
+        }));
+        let clip = shown_clip(&app).unwrap().clip_id;
+        // A grey note, which nothing plays, then one of the second instrument's.
+        let grey: PartNumber = "7".parse().unwrap();
+        for (part, pitch) in [(grey, 62), (second, 60)] {
+            drop(app.update(Message::Edit(EditCommand::MidiNoteAdd {
+                part,
+                clip,
+                start: Tick(0),
+                length: Tick(PPQN),
+                pitch,
+                velocity: 100,
+                channel: 0,
+            })));
+        }
+        let on_note = |app: &App, pitch| {
+            let axes = axes(app);
+            Point::new(axes.tick_to_x(PPQN / 2), axes.pitch_to_y(pitch) + 2.0)
+        };
+        let mut state = RollCanvasState {
+            modifiers: keyboard::Modifiers::CTRL,
+            ..RollCanvasState::default()
+        };
+
+        let at = on_note(&app, 62);
+        click(&mut app, &mut state, at);
+        assert_eq!(app.instrument_pick(track).part, PartNumber::FIRST);
+
+        let at = on_note(&app, 60);
+        click(&mut app, &mut state, at);
+        assert_eq!(app.instrument_pick(track).part, second);
+        assert_eq!(note_count(&app), 1);
+    }
+
+    /// Two instruments, with a note of the first at pitch 62 and one of the second at 60,
+    /// and both at 64.
+    fn two_instruments(dir: &TempDir) -> (App, TrackId, PartNumber) {
+        let mut app = app_with_project(dir);
+        let (container, _) = wrap(&mut app);
+        let second: PartNumber = "2".parse().unwrap();
+        add_chain(&mut app, container, "Sub", Some(second), None);
+        let track = app.view.selected_track.unwrap();
+        drop(app.update(Message::PencilClick {
+            track,
+            tick: Tick(0),
+        }));
+        for (part, pitch) in [
+            (PartNumber::FIRST, 62),
+            (second, 60),
+            (PartNumber::FIRST, 64),
+            (second, 64),
+        ] {
+            add_note(&mut app, part, pitch);
+        }
+        (app, track, second)
+    }
+
+    fn add_note(app: &mut App, part: PartNumber, pitch: u8) {
+        let clip = shown_clip(app).unwrap().clip_id;
+        drop(app.update(Message::Edit(EditCommand::MidiNoteAdd {
+            part,
+            clip,
+            start: Tick(0),
+            length: Tick(PPQN),
+            pitch,
+            velocity: 100,
+            channel: 0,
+        })));
+    }
+
+    fn choose(app: &mut App, message: InstrumentMessage) {
+        drop(app.update(Message::Instrument(message)));
+    }
+
+    fn on_note(app: &App, pitch: u8) -> Point {
+        let axes = axes(app);
+        Point::new(axes.tick_to_x(PPQN / 2), axes.pitch_to_y(pitch) + 2.0)
+    }
+
+    fn drag_between(app: &mut App, state: &mut RollCanvasState, from: Point, to: Point) {
+        press(app, state, mouse::Button::Left, from);
+        feed(app, state, mouse::Event::CursorMoved { position: to }, to);
+        feed(
+            app,
+            state,
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            to,
+        );
+    }
+
+    #[test]
+    fn a_solid_note_wins_over_a_faint_one_and_a_ctrl_drag_still_boxes() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, track, _) = two_instruments(&dir);
+        let mut state = RollCanvasState {
+            modifiers: keyboard::Modifiers::CTRL,
+            ..RollCanvasState::default()
+        };
+
+        let at = on_note(&app, 64);
+        click(&mut app, &mut state, at);
+        assert_eq!(app.instrument_pick(track).part, PartNumber::FIRST);
+
+        let (from, to) = (on_note(&app, 66), on_note(&app, 58));
+        drag_between(&mut app, &mut state, from, to);
+        assert_eq!(app.view.piano_roll.selected.len(), 2);
+        assert_eq!(app.instrument_pick(track).part, PartNumber::FIRST);
+    }
+
+    #[test]
+    fn a_ctrl_click_on_a_faint_note_of_another_clip_switches_clip_and_instrument() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, track, second) = two_instruments(&dir);
+        let first_clip = shown_clip(&app).unwrap().placement;
+        drop(app.update(Message::PencilClick {
+            track,
+            tick: Tick(4 * PPQN),
+        }));
+        add_note(&mut app, second, 57);
+        drop(app.update(Message::PianoRoll(PianoRollMessage::On {
+            placement: first_clip,
+            then: Box::new(PianoRollMessage::Released),
+        })));
+        let other = Point::new(
+            axes(&app).project_tick_to_x((4 * PPQN + PPQN / 2).cast_signed()),
+            axes(&app).pitch_to_y(57) + 2.0,
+        );
+        let mut state = RollCanvasState {
+            modifiers: keyboard::Modifiers::CTRL,
+            ..RollCanvasState::default()
+        };
+
+        click(&mut app, &mut state, other);
+
+        assert_ne!(shown_clip(&app).unwrap().placement, first_clip);
+        assert_eq!(app.instrument_pick(track).part, second);
+    }
+
+    #[test]
+    fn all_draws_nothing_and_a_sweep_changes_selected_velocities_only() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, _) = two_instruments(&dir);
+        choose(&mut app, InstrumentMessage::ShowAll);
+        let mut state = RollCanvasState::default();
+
+        let empty = on_note(&app, 67);
+        click(&mut app, &mut state, empty);
+        assert_eq!(note_count(&app), 4);
+
+        let selected = *shown_clip(&app)
+            .unwrap()
+            .contents()
+            .notes
+            .keys()
+            .next()
+            .unwrap();
+        drop(app.update(Message::PianoRoll(PianoRollMessage::Select(
+            BTreeSet::from([selected]),
+        ))));
+        let x = axes(&app).tick_to_x(0);
+        let low = BOUNDS.height - 4.0;
+        drag_between(
+            &mut app,
+            &mut state,
+            Point::new(x + 1.0, low),
+            Point::new(x + 10.0, low),
+        );
+
+        let shown = shown_clip(&app).unwrap();
+        for (id, note) in &shown.contents().notes {
+            assert_eq!(note.velocity == 100, *id != selected, "note {id:?}");
+        }
+    }
+
+    #[test]
+    fn a_digit_key_during_an_erase_ends_it_before_the_next_instrument() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, _) = two_instruments(&dir);
+        let mut state = RollCanvasState::default();
+        let from = on_note(&app, 67);
+        press(&mut app, &mut state, mouse::Button::Right, from);
+
+        choose(&mut app, InstrumentMessage::Number(2));
+        let at = on_note(&app, 60);
+        feed(
+            &mut app,
+            &mut state,
+            mouse::Event::CursorMoved { position: at },
+            at,
+        );
+
+        assert_eq!(note_count(&app), 2);
     }
 
     /// A middle-button drag from a row in the grid, straight up or down by `dy`.
@@ -1230,52 +1596,236 @@ mod tests {
         assert_eq!(note_starts(&app), [BAR - 1]);
     }
 
+    fn notes_of(app: &App, part: PartNumber) -> Vec<(u8, u64)> {
+        let shown = shown_clip(app).unwrap();
+        let mut notes: Vec<(u8, u64)> = shown
+            .clip
+            .part(part)
+            .notes
+            .values()
+            .map(|note| (note.pitch, note.start.0))
+            .collect();
+        notes.sort_unstable();
+        notes
+    }
+
+    /// Left of the canvas, where the instrument list is.
+    fn over_list(from: Point) -> Point {
+        Point::new(-30.0, from.y)
+    }
+
+    fn move_to(app: &mut App, state: &mut RollCanvasState, at: Point) {
+        feed(app, state, mouse::Event::CursorMoved { position: at }, at);
+    }
+
+    fn let_go(app: &mut App, state: &mut RollCanvasState, at: Point) {
+        feed(
+            app,
+            state,
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+            at,
+        );
+    }
+
+    /// Presses the note on `pitch`, takes it over the row of `part`, and lets go.
+    fn drop_on_row(app: &mut App, pitch: u8, part: PartNumber, shift: bool) {
+        let mut state = RollCanvasState::default();
+        if shift {
+            state.modifiers = keyboard::Modifiers::SHIFT;
+        }
+        let from = on_note(app, pitch);
+        press(app, &mut state, mouse::Button::Left, from);
+        move_to(app, &mut state, over_list(from));
+        choose(app, InstrumentMessage::RowEnter(part));
+        let_go(app, &mut state, over_list(from));
+    }
+
     #[test]
-    fn the_notice_counts_the_other_parts_that_hold_notes() {
-        let mut clip = MidiClip {
-            grown_from: None,
-            length: Tick(PPQN),
-            parts: Default::default(),
-        };
-        let note = daw_model::MidiNote {
-            start: Tick(0),
-            length: Tick(PPQN),
-            pitch: 60,
-            velocity: 100,
-            channel: 0,
-        };
-        let part = |number: &str| number.parse::<PartNumber>().unwrap();
-        let add_note = |clip: &mut MidiClip, number: &str| {
-            clip.edit_part(part(number), |p| {
-                p.notes.insert(NoteId::new(1), note);
-            });
-        };
-        add_note(&mut clip, "1");
-        clip.edit_part(part("4"), |p| {
-            p.controllers.push(daw_model::MidiController {
-                tick: Tick(0),
-                channel: 0,
-                controller: 64,
-                value: 127,
-            });
-        });
-        assert_eq!(other_parts_notice(&clip, PartNumber::FIRST), None);
+    fn a_note_dropped_on_a_row_moves_to_that_instrument_in_one_step() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_instruments(&dir);
+        let first = notes_of(&app, PartNumber::FIRST);
+        let others = notes_of(&app, second);
+        let length = shown_clip(&app).unwrap().clip.length;
 
-        add_note(&mut clip, "2");
-        assert_eq!(
-            other_parts_notice(&clip, PartNumber::FIRST).as_deref(),
-            Some("This clip has notes for 1 other part.")
-        );
+        drop_on_row(&mut app, 62, second, false);
 
-        add_note(&mut clip, "3");
+        assert_eq!(notes_of(&app, PartNumber::FIRST), [(64, 0)]);
+        assert_eq!(notes_of(&app, second), [(60, 0), (62, 0), (64, 0)]);
+        assert_eq!(shown_clip(&app).unwrap().part, PartNumber::FIRST);
+        assert_eq!(shown_clip(&app).unwrap().clip.length, length);
+        assert!(!app.piano_roll_is_busy());
+
+        drop(app.update(Message::Undo));
+        assert_eq!(notes_of(&app, PartNumber::FIRST), first);
+        assert_eq!(notes_of(&app, second), others);
+    }
+
+    #[test]
+    fn with_shift_the_note_is_copied_to_the_row() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_instruments(&dir);
+        let first = notes_of(&app, PartNumber::FIRST);
+
+        drop_on_row(&mut app, 62, second, true);
+
+        assert_eq!(notes_of(&app, PartNumber::FIRST), first);
+        assert_eq!(notes_of(&app, second), [(60, 0), (62, 0), (64, 0)]);
+    }
+
+    #[test]
+    fn a_drag_that_leaves_the_grid_puts_the_notes_back_until_it_returns() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, ..) = two_instruments(&dir);
+        let first = notes_of(&app, PartNumber::FIRST);
+        let from = on_note(&app, 62);
+        let later = Point::new(axes(&app).tick_to_x(PPQN * 3 / 2), from.y);
+        let mut state = RollCanvasState::default();
+
+        press(&mut app, &mut state, mouse::Button::Left, from);
+        move_to(&mut app, &mut state, later);
+        assert_eq!(notes_of(&app, PartNumber::FIRST), [(62, PPQN), (64, 0)]);
+        move_to(&mut app, &mut state, over_list(from));
+        assert_eq!(notes_of(&app, PartNumber::FIRST), first);
+        move_to(&mut app, &mut state, later);
+        let_go(&mut app, &mut state, later);
+
+        assert_eq!(notes_of(&app, PartNumber::FIRST), [(62, PPQN), (64, 0)]);
+    }
+
+    #[test]
+    fn letting_go_beside_the_rows_leaves_no_copy_and_no_undo_step() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_instruments(&dir);
+        let first = notes_of(&app, PartNumber::FIRST);
+        let others = notes_of(&app, second);
+        let from = on_note(&app, 62);
+        let later = Point::new(axes(&app).tick_to_x(PPQN * 3 / 2), from.y);
+        let mut state = RollCanvasState {
+            modifiers: keyboard::Modifiers::SHIFT,
+            ..RollCanvasState::default()
+        };
+
+        press(&mut app, &mut state, mouse::Button::Left, from);
+        move_to(&mut app, &mut state, later);
+        move_to(&mut app, &mut state, over_list(from));
+        let_go(&mut app, &mut state, over_list(from));
+
+        assert_eq!(notes_of(&app, PartNumber::FIRST), first);
+        // The last step is still the last note added.
+        drop(app.update(Message::Undo));
+        assert_eq!(notes_of(&app, second).len(), others.len() - 1);
+    }
+
+    #[test]
+    fn a_note_just_drawn_can_be_dropped_on_a_row() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_instruments(&dir);
+        let from = on_note(&app, 57);
+        let mut state = RollCanvasState::default();
+
+        press(&mut app, &mut state, mouse::Button::Left, from);
+        move_to(&mut app, &mut state, over_list(from));
+        choose(&mut app, InstrumentMessage::RowEnter(second));
+        let_go(&mut app, &mut state, over_list(from));
+
+        assert!(notes_of(&app, second).iter().any(|note| note.0 == 57));
+        assert!(!notes_of(&app, PartNumber::FIRST).iter().any(|n| n.0 == 57));
+    }
+
+    #[test]
+    fn in_all_a_drop_leaves_the_notes_already_on_that_instrument() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_instruments(&dir);
+        choose(&mut app, InstrumentMessage::ShowAll);
+        let every: BTreeSet<NoteId> = shown_clip(&app)
+            .unwrap()
+            .contents()
+            .notes
+            .keys()
+            .copied()
+            .collect();
+        drop(app.update(Message::PianoRoll(PianoRollMessage::Select(every))));
+
+        drop_on_row(&mut app, 62, second, true);
+
+        // Part 2 had two notes and takes a copy of each of part 1's.
+        assert_eq!(notes_of(&app, second).len(), 4);
+        assert_eq!(notes_of(&app, PartNumber::FIRST).len(), 2);
+    }
+
+    fn select_first_part(app: &mut App, count: usize) {
+        let notes: BTreeSet<NoteId> = shown_clip(app)
+            .unwrap()
+            .contents()
+            .notes
+            .keys()
+            .copied()
+            .take(count)
+            .collect();
+        drop(app.update(Message::PianoRoll(PianoRollMessage::Select(notes))));
+    }
+
+    #[test]
+    fn a_right_click_opens_the_note_menu_only_with_several_notes_selected() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, ..) = two_instruments(&dir);
+        select_first_part(&mut app, 2);
+        let empty = on_note(&app, 57);
+        let note = on_note(&app, 62);
+        let mut state = RollCanvasState::default();
+
+        press(&mut app, &mut state, mouse::Button::Right, empty);
         assert_eq!(
-            other_parts_notice(&clip, PartNumber::FIRST).as_deref(),
-            Some("This clip has notes for 2 other parts.")
+            app.view.context_menu.map(|menu| menu.subject),
+            Some(MenuSubject::Notes)
         );
-        // Seen from a part with no notes of its own, all three are others.
+        // Dragging on from it erases nothing.
+        move_to(&mut app, &mut state, note);
+        assert_eq!(notes_of(&app, PartNumber::FIRST).len(), 2);
+        assert_eq!(app.view.piano_roll.selected.len(), 2);
+
+        drop(app.update(Message::CloseMenu));
+        select_first_part(&mut app, 1);
+        press(&mut app, &mut state, mouse::Button::Right, note);
+        feed(
+            &mut app,
+            &mut state,
+            mouse::Event::ButtonReleased(mouse::Button::Right),
+            note,
+        );
+        assert_eq!(app.view.context_menu, None);
+        assert_eq!(notes_of(&app, PartNumber::FIRST).len(), 1);
+    }
+
+    #[test]
+    fn a_double_click_on_a_note_opens_its_menu() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, ..) = two_instruments(&dir);
+        select_first_part(&mut app, 0);
+        let note = on_note(&app, 62);
+        let mut state = RollCanvasState::default();
+        for _ in 0..2 {
+            press(&mut app, &mut state, mouse::Button::Left, note);
+            let_go(&mut app, &mut state, note);
+        }
         assert_eq!(
-            other_parts_notice(&clip, part("4")).as_deref(),
-            Some("This clip has notes for 3 other parts.")
+            app.view.context_menu.map(|menu| menu.subject),
+            Some(MenuSubject::Notes)
         );
+        assert_eq!(app.view.piano_roll.selected.len(), 1);
+    }
+
+    #[test]
+    fn clicking_twice_on_empty_grid_only_draws() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, ..) = two_instruments(&dir);
+        let empty = on_note(&app, 57);
+        let mut state = RollCanvasState::default();
+        for _ in 0..2 {
+            press(&mut app, &mut state, mouse::Button::Left, empty);
+            let_go(&mut app, &mut state, empty);
+        }
+        assert_eq!(app.view.context_menu, None);
     }
 }

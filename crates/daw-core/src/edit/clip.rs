@@ -4,7 +4,9 @@ use super::Applied;
 use super::placement::reconcile_placements;
 use crate::error::{CoreError, EntityKind};
 use crate::media::import::ImportedAsset;
-use daw_model::{Asset, AssetId, AudioClip, Clip, ClipId, ProjectState, frames_to_project_samples};
+use daw_model::{
+    Asset, AssetId, AudioClip, Clip, ClipId, ProjectState, TrackId, frames_to_project_samples,
+};
 
 pub(super) fn audio_clip_mut(
     state: &mut ProjectState,
@@ -122,6 +124,26 @@ pub(super) fn clip_samples(state: &ProjectState, id: ClipId) -> Result<u64, Core
             expected: "measured in samples",
         }),
     }
+}
+
+/// The clip to change so that only `track` hears it: `clip` itself, or, when it is also on
+/// another track, a copy that this track's placements now use.
+pub(super) fn clip_for_track(state: &mut ProjectState, clip: ClipId, track: TrackId) -> ClipId {
+    let is_shared = state
+        .placements
+        .values()
+        .any(|placement| placement.clip == clip && placement.track != track);
+    let Some(content) = state.clips.get(&clip).filter(|_| is_shared).cloned() else {
+        return clip;
+    };
+    let copy = ClipId::new(state.allocate_id());
+    state.clips.insert(copy, content);
+    for (_, placement) in state.placements.iter_mut() {
+        if placement.clip == clip && placement.track == track {
+            placement.clip = copy;
+        }
+    }
+    copy
 }
 
 pub(super) fn clip_ref(state: &ProjectState, id: ClipId) -> Result<&Clip, CoreError> {

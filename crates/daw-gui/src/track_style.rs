@@ -2,10 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use daw_model::{OutputTarget, ProjectState, TrackId, TrackKind};
+use daw_model::{
+    ChainId, DeviceCategory, DeviceInstance, DeviceTarget, OutputTarget, PartNumber, ProjectState,
+    TrackId, TrackKind,
+};
 use iced::Color;
 
-use crate::theme::Icon;
+use crate::dock::piano_roll::instruments::instrument_container;
+use crate::theme::{self, Icon};
 
 /// The design's warm track tokens: coral and amber.
 const AUDIO_PALETTE: [Color; 2] = [
@@ -19,6 +23,8 @@ const INSTRUMENT_PALETTE: [Color; 3] = [
     Color::from_rgb8(0x4F, 0xBF, 0xC4),
 ];
 const BUS_COLOR: Color = Color::from_rgb8(0xA6, 0xA8, 0xAD);
+/// The grey of notes that no instrument plays.
+pub const UNPLAYED_COLOR: Color = BUS_COLOR;
 
 /// The color a new track of `kind` is offered in, before it exists.
 pub fn kind_color(kind: TrackKind) -> Color {
@@ -31,6 +37,59 @@ pub fn kind_color(kind: TrackKind) -> Color {
 /// The color of an instrument by its place on the track, counted from 0.
 pub fn instrument_color(place: usize) -> Color {
     INSTRUMENT_PALETTE[place % INSTRUMENT_PALETTE.len()]
+}
+
+/// The color of each part `track` plays: the track's own for a plain instrument, and the
+/// instrument's for one in a container. A part that nothing plays is left out, to be drawn
+/// in [`UNPLAYED_COLOR`].
+pub fn part_colors(state: &ProjectState, track: TrackId) -> HashMap<PartNumber, Color> {
+    let parts = state.parts_played(track);
+    if instrument_container(state, track).is_none() {
+        let color = track_color(state, track);
+        return parts.into_iter().map(|part| (part, color)).collect();
+    }
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(place, part)| (part, instrument_color(place)))
+        .collect()
+}
+
+/// The color of a chain: rose in an effect container, its instrument's in a track's own
+/// instrument container, and in a nested instrument container that of the chain around it.
+pub fn chain_color(state: &ProjectState, chain: ChainId) -> Color {
+    let Some(container) = state.container_of(chain) else {
+        return UNPLAYED_COLOR;
+    };
+    let category = state.devices.get(&container).map(DeviceInstance::category);
+    if category == Some(DeviceCategory::Effect) {
+        return theme::EFFECT;
+    }
+    match state.chain_owner(container) {
+        Some(DeviceTarget::Chain(around)) => chain_color(state, around),
+        Some(DeviceTarget::Track(track)) => {
+            let part = state.chains.get(&chain).and_then(|chain| chain.part);
+            part.and_then(|part| part_colors(state, track).remove(&part))
+                .unwrap_or_else(|| track_color(state, track))
+        }
+        Some(DeviceTarget::Master) | None => theme::PLAY,
+    }
+}
+
+/// Which of its track's instruments a chain is, counted from 1. Layered chains share a number,
+/// and only the chains of a track's own instrument container have one.
+pub fn chain_number(state: &ProjectState, chain: ChainId) -> Option<usize> {
+    let container = state.container_of(chain)?;
+    let track = state.track_of_device(container)?;
+    if instrument_container(state, track).map(|(id, _)| id) != Some(container) {
+        return None;
+    }
+    let part = state.chains.get(&chain)?.part?;
+    let parts = state.parts_played(track);
+    parts
+        .iter()
+        .position(|played| *played == part)
+        .map(|place| place + 1)
 }
 
 /// Every track's color. A bus is grey; the others cycle their own kind's palette in row order.
@@ -128,6 +187,9 @@ pub fn bus_source_names(state: &ProjectState, bus: TrackId) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    use daw_model::{Chain, Container, Track};
+    use daw_model::{DeviceId, DeviceKind};
+
     use super::*;
 
     #[test]
@@ -224,5 +286,49 @@ mod tests {
     fn a_bus_lists_everything_that_outputs_or_sends_to_it() {
         let (state, _, _, reverb) = project_with_a_bus();
         assert_eq!(bus_source_names(&state, reverb), ["Drums", "Bass"]);
+    }
+
+    #[test]
+    fn a_part_takes_its_instruments_color_and_an_unplayed_one_has_none() {
+        let mut state = ProjectState::new(48_000, 120.0).expect("a valid project");
+        let track = TrackId::new(1);
+        let mut found = Track::new("Keys".to_owned(), OutputTarget::Master);
+        found.kind = TrackKind::Instrument;
+        state.tracks.insert(track, found);
+        state.track_order.push(track);
+        let one = PartNumber::FIRST;
+        let two: PartNumber = "2".parse().expect("a part number");
+
+        // A plain instrument takes the track's color.
+        let plain = part_colors(&state, track);
+        assert_eq!(plain.get(&one), Some(&track_color(&state, track)));
+        assert_eq!(plain.get(&two), None);
+
+        let [container, first, second] = [2, 3, 4];
+        let container = DeviceId::new(container);
+        let chains = [ChainId::new(first), ChainId::new(second)];
+        state.devices.insert(
+            container,
+            DeviceInstance {
+                id: container,
+                name: "Instruments".to_owned(),
+                bypassed: false,
+                kind: DeviceKind::Container(Container {
+                    category: DeviceCategory::Generator,
+                    chains: chains.to_vec(),
+                }),
+            },
+        );
+        state.tracks[&track].device_chain.push(container);
+        for (id, part) in chains.into_iter().zip([one, two]) {
+            let mut chain = Chain::new("Chain".to_owned());
+            chain.part = Some(part);
+            state.chains.insert(id, chain);
+        }
+
+        let parts = part_colors(&state, track);
+        assert_eq!(parts.get(&one), Some(&instrument_color(0)));
+        assert_eq!(parts.get(&two), Some(&instrument_color(1)));
+        assert_eq!(chain_color(&state, chains[1]), instrument_color(1));
     }
 }

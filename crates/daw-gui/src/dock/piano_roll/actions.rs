@@ -5,15 +5,19 @@ use std::collections::BTreeSet;
 
 use std::time::Instant;
 
+use iced::{Color, Point};
+
 use daw_model::{
-    AuditionNote, ClipId, EditCommand, MidiNote, MidiPart, NoteId, PartNumber, PlacementId,
-    RuntimeAction, Tick, TrackId, loops,
+    AuditionNote, ClipId, EditCommand, MidiNote, NoteId, PartNumber, PlacementId, RuntimeAction,
+    Tick, TrackId, loops,
 };
 
-use super::{PianoRollMessage, first_part, grid_height, max_scroll_y, shown_clip};
+use super::{InstrumentPick, PianoRollMessage, grid_height, instruments, max_scroll_y, shown_clip};
 use crate::app::{App, ClipFade, ClipFadeKind};
+use crate::context_menu::MenuSubject;
 use crate::dock::DockTab;
 use crate::piano_roll_math::{grown_end, moved_notes, resized_notes, snap_clip_tick};
+use crate::theme;
 use crate::timeline_hit::Edge;
 use crate::timeline_math::Snap;
 
@@ -32,7 +36,33 @@ pub(crate) struct NoteDrag {
     copy_pending: bool,
     /// How far into the clip the notes reached before the drag.
     reach_before: u64,
+    /// Shift was held at the press: the notes are copied, not moved.
+    copy: bool,
+    /// What the copies were made of, while there are copies.
+    copied_from: Option<CopySources>,
+    /// Where the pointer is in the window while the drag is off the grid.
+    over_list: Option<Point>,
 }
+
+/// The drag as it was before its copies were made, to go back to.
+#[derive(Debug, Clone)]
+struct CopySources {
+    originals: Vec<(NoteId, MidiNote)>,
+    grabbed: NoteId,
+    reach_before: u64,
+}
+
+/// The label that follows notes dragged off the grid.
+pub(crate) struct NoteGhost {
+    pub at: Point,
+    pub text: String,
+    /// The width of a bar for each of the first few notes.
+    pub widths: Vec<f32>,
+    pub color: Color,
+}
+
+/// The most bars the label draws.
+const GHOST_BARS: usize = 4;
 
 fn reach<'a>(notes: impl Iterator<Item = &'a MidiNote>) -> u64 {
     notes
@@ -85,11 +115,30 @@ impl App {
                 self.set_velocity(&notes, velocity);
             }
             PianoRollMessage::PressKey(pitch) => {
-                if let Some(track) = shown_clip(self).map(|shown| shown.track) {
-                    self.audition(track, pitch, self.view.piano_roll.next_velocity);
+                if let Some((track, part)) = shown_clip(self).map(|shown| (shown.track, shown.part))
+                {
+                    self.audition(track, part, pitch, self.view.piano_roll.next_velocity);
                 }
             }
-            PianoRollMessage::Released => self.release_piano_roll(),
+            PianoRollMessage::ShowInstrument(part) => {
+                if let Some(track) = shown_clip(self).map(|shown| shown.track) {
+                    self.choose_instrument(track, InstrumentPick { part, all: false });
+                }
+            }
+            PianoRollMessage::Released => {
+                self.drop_dragged_notes();
+                self.release_piano_roll();
+            }
+            PianoRollMessage::DragOut(at) => self.drag_off_grid(at),
+            PianoRollMessage::OpenNoteMenu { note, at } => {
+                if let Some(note) = note
+                    && !roll.selected.contains(&note)
+                {
+                    roll.selected = BTreeSet::from([note]);
+                }
+                self.release_piano_roll();
+                self.open_context_menu(MenuSubject::Notes, at);
+            }
         }
     }
 
@@ -141,12 +190,6 @@ impl App {
         true
     }
 
-    /// The ID of the shown clip, and the part of it being edited.
-    fn edited_part(&self) -> Option<(ClipId, &MidiPart)> {
-        let shown = shown_clip(self)?;
-        Some((shown.clip_id, shown.contents()))
-    }
-
     /// One edit of the open press. The first one opens the undo step, under `label`.
     fn roll_edit(&mut self, label: &str, command: EditCommand) -> Option<u64> {
         self.view.piano_roll.editing = shown_clip(self).map(|shown| shown.placement);
@@ -185,8 +228,11 @@ impl App {
             grab_offset: pointer.cast_signed() - tick.cast_signed(),
             copy_pending: false,
             reach_before: 0,
+            copy: false,
+            copied_from: None,
+            over_list: None,
         });
-        self.audition(track, pitch, note.velocity);
+        self.audition(track, part, pitch, note.velocity);
     }
 
     fn grab_note(&mut self, id: NoteId, edge: Option<Edge>, tick: u64, duplicate: bool) {
@@ -198,6 +244,7 @@ impl App {
         let Some(note) = shown.contents().notes.get(&id).copied() else {
             return;
         };
+        let part = shown.part_of(id).unwrap_or(shown.part);
         let mut selected = self.view.piano_roll.selected.clone();
         if !selected.contains(&id) {
             selected = BTreeSet::from([id]);
@@ -218,16 +265,22 @@ impl App {
             edge,
             grab_offset: tick.cast_signed() - held_edge.cast_signed(),
             copy_pending: duplicate && edge.is_none(),
+            copy: duplicate && edge.is_none(),
+            copied_from: None,
+            over_list: None,
         };
         let roll = &mut self.view.piano_roll;
         roll.selected = selected;
         roll.next_length = note.length;
         roll.next_velocity = note.velocity;
         roll.drag = Some(drag);
-        self.audition(track, note.pitch, note.velocity);
+        self.audition(track, part, note.pitch, note.velocity);
     }
 
     fn drag_notes(&mut self, tick: u64, pitch: u8, snap: Snap, origin: i64) {
+        if let Some(drag) = self.view.piano_roll.drag.as_mut() {
+            drag.over_list = None;
+        }
         let Some(mut drag) = self.view.piano_roll.drag.clone() else {
             return;
         };
@@ -238,6 +291,8 @@ impl App {
             return;
         };
         let (track, clip_id) = (shown.track, shown.clip_id);
+        // A grabbed note sounds on its own instrument.
+        let part = shown.part_of(drag.grabbed).unwrap_or(shown.part);
         let loop_end = shown.looped().then_some(shown.clip.length.0);
         let signatures = &session.state().time_signatures;
         let wanted_tick = tick.cast_signed() - drag.grab_offset;
@@ -293,7 +348,7 @@ impl App {
         self.view.piano_roll.next_length = grabbed.length;
         self.view.piano_roll.drag = Some(drag);
         if self.view.piano_roll.audition != Some(grabbed.pitch) {
-            self.audition(track, grabbed.pitch, grabbed.velocity);
+            self.audition(track, part, grabbed.pitch, grabbed.velocity);
         }
     }
 
@@ -302,10 +357,18 @@ impl App {
     fn copy_and_drag(&mut self, clip: ClipId, drag: &mut NoteDrag, next: &[(NoteId, MidiNote)]) {
         let mut originals = Vec::with_capacity(next.len());
         let mut grabbed = drag.grabbed;
-        let Some(part) = shown_clip(self).map(|shown| shown.part) else {
+        // Each copy goes in its source's part, read before the first copy is made.
+        let Some(parts) = shown_clip(self).map(|shown| {
+            let part_of = |(id, _): &(NoteId, MidiNote)| shown.part_of(*id).unwrap_or(shown.part);
+            drag.originals
+                .iter()
+                .map(part_of)
+                .collect::<Vec<PartNumber>>()
+        }) else {
             return;
         };
-        for ((source, original), (_, wanted)) in drag.originals.iter().zip(next) {
+        for (((source, original), (_, wanted)), part) in drag.originals.iter().zip(next).zip(parts)
+        {
             let Some(created) = self.roll_edit("Duplicate notes", add_command(clip, part, wanted))
             else {
                 continue;
@@ -317,45 +380,212 @@ impl App {
             originals.push((copy, *original));
         }
         self.view.piano_roll.selected = originals.iter().map(|(id, _)| *id).collect();
-        drag.originals = originals;
+        drag.copied_from = Some(CopySources {
+            originals: std::mem::replace(&mut drag.originals, originals),
+            grabbed: drag.grabbed,
+            reach_before: drag.reach_before,
+        });
         drag.grabbed = grabbed;
         drag.copy_pending = false;
         // Copies reach nowhere until they are made.
         drag.reach_before = 0;
     }
 
-    fn erase_notes(&mut self, notes: &[NoteId]) {
-        let Some((clip, part)) = self.edited_part() else {
+    /// A move drag has left the grid: the notes go back where they were, and copies go away,
+    /// until it returns or ends on an instrument's row.
+    fn drag_off_grid(&mut self, at: Point) {
+        let Some(mut drag) = self.view.piano_roll.drag.clone() else {
             return;
         };
-        let present: Vec<NoteId> = notes
+        if drag.over_list.replace(at).is_none() {
+            self.put_back(&mut drag);
+            self.end_audition();
+        }
+        self.view.piano_roll.drag = Some(drag);
+    }
+
+    fn put_back(&mut self, drag: &mut NoteDrag) {
+        let Some(shown) = shown_clip(self) else {
+            return;
+        };
+        let clip = shown.clip_id;
+        if let Some(sources) = drag.copied_from.take() {
+            for &(copy, _) in &drag.originals {
+                self.roll_edit(
+                    "Duplicate notes",
+                    EditCommand::MidiNoteRemove { clip, note: copy },
+                );
+            }
+            drag.originals = sources.originals;
+            drag.grabbed = sources.grabbed;
+            drag.reach_before = sources.reach_before;
+            drag.copy_pending = true;
+            self.view.piano_roll.selected = drag.originals.iter().map(|(id, _)| *id).collect();
+            return;
+        }
+        let moved: Vec<(NoteId, MidiNote)> = drag
+            .originals
             .iter()
-            .filter(|id| part.notes.contains_key(*id))
+            .filter(|(id, note)| shown.contents().notes.get(id) != Some(note))
             .copied()
             .collect();
-        let erased: Vec<(NoteId, MidiNote)> = present
+        for (id, note) in moved {
+            self.roll_edit("Move notes", set_command(clip, id, &note));
+        }
+    }
+
+    /// The row that notes dragged off the grid would land on.
+    pub(crate) fn dragged_notes_part(&self) -> Option<PartNumber> {
+        self.view.piano_roll.drag.as_ref()?.over_list?;
+        self.view.instrument_list.hovered
+    }
+
+    /// Moves or copies notes let go over a row. One undo step with the drag.
+    fn drop_dragged_notes(&mut self) {
+        let Some(part) = self.dragged_notes_part() else {
+            return;
+        };
+        let Some(drag) = self.view.piano_roll.drag.take() else {
+            return;
+        };
+        let notes: Vec<NoteId> = drag.originals.iter().map(|(id, _)| *id).collect();
+        let label = if drag.copy {
+            "Copy notes to instrument"
+        } else {
+            "Move notes to instrument"
+        };
+        for command in self.commands_to_part(&notes, part, drag.copy) {
+            self.roll_edit(label, command);
+        }
+    }
+
+    /// What puts those of `notes` that are in another part into `to`, as moves or as copies.
+    fn commands_to_part(&self, notes: &[NoteId], to: PartNumber, copy: bool) -> Vec<EditCommand> {
+        let Some(shown) = shown_clip(self) else {
+            return Vec::new();
+        };
+        let clip = shown.clip_id;
+        notes
             .iter()
-            .filter_map(|id| Some((*id, *part.notes.get(id)?)))
+            .filter(|id| shown.part_of(**id) != Some(to))
+            .filter_map(|&id| {
+                let (_, note) = shown.clip.find_note(id)?;
+                Some(if copy {
+                    add_command(clip, to, note)
+                } else {
+                    EditCommand::MidiNoteSet {
+                        clip,
+                        note: id,
+                        part: Some(to),
+                        start: None,
+                        length: None,
+                        pitch: None,
+                        velocity: None,
+                        channel: None,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Whether any selected note is in another part than `part`.
+    pub(crate) fn selected_would_move(&self, part: PartNumber) -> bool {
+        let Some(shown) = shown_clip(self) else {
+            return false;
+        };
+        let selected = &self.view.piano_roll.selected;
+        selected.iter().any(|id| shown.part_of(*id) != Some(part))
+    }
+
+    /// Moves or copies the selected notes to the instrument that plays `part`.
+    pub(crate) fn send_selected_notes(&mut self, part: PartNumber, copy: bool) {
+        self.release_piano_roll();
+        let notes: Vec<NoteId> = self.view.piano_roll.selected.iter().copied().collect();
+        let commands = self.commands_to_part(&notes, part, copy);
+        if commands.is_empty() {
+            return;
+        }
+        let label = if copy {
+            "Copy notes to instrument"
+        } else {
+            "Move notes to instrument"
+        };
+        self.apply_as_one_step(label, commands);
+    }
+
+    pub(crate) fn note_ghost(&self) -> Option<NoteGhost> {
+        let drag = self.view.piano_roll.drag.as_ref()?;
+        let at = drag.over_list?;
+        let shown = shown_clip(self)?;
+        let rows = instruments::rows(self.session.as_ref()?.state(), shown.track);
+        let row = self
+            .dragged_notes_part()
+            .and_then(|part| rows.iter().find(|row| row.part == part));
+        // Notes already on the row stay as they are.
+        let notes: Vec<&MidiNote> = drag
+            .originals
+            .iter()
+            .filter(|(id, _)| row.is_none_or(|row| shown.part_of(*id) != Some(row.part)))
+            .map(|(_, note)| note)
             .collect();
-        for (id, note) in erased {
+        if notes.is_empty() {
+            return None;
+        }
+        let verb = if drag.copy { "Copy" } else { "Move" };
+        let count = match notes.len() {
+            1 => "1 note".to_owned(),
+            count => format!("{count} notes"),
+        };
+        let text = match row {
+            Some(row) => format!("{verb} {count} to {}", row.name),
+            None => format!("{verb} {count}"),
+        };
+        let px_per_tick = self.view.piano_roll.viewport.px_per_tick;
+        let widths = notes
+            .iter()
+            .take(GHOST_BARS)
+            .map(|note| ((note.length.0 as f64 * px_per_tick) as f32).clamp(6.0, 96.0))
+            .collect();
+        Some(NoteGhost {
+            at,
+            text,
+            widths,
+            color: row.map_or(theme::TEXT_MUTED, |row| row.color),
+        })
+    }
+
+    fn erase_notes(&mut self, notes: &[NoteId]) {
+        let Some(shown) = shown_clip(self) else {
+            return;
+        };
+        let clip = shown.clip_id;
+        let erased: Vec<(NoteId, PartNumber, MidiNote)> = notes
+            .iter()
+            .filter_map(|&id| {
+                let note = *shown.contents().notes.get(&id)?;
+                Some((id, shown.part_of(id)?, note))
+            })
+            .collect();
+        for (id, part, note) in erased {
             self.roll_edit(
                 "Erase notes",
                 EditCommand::MidiNoteRemove { clip, note: id },
             );
             self.clip_fades.push(ClipFade {
-                kind: ClipFadeKind::Note { clip, note },
+                kind: ClipFadeKind::Note { clip, part, note },
                 started: Instant::now(),
             });
         }
     }
 
     fn set_velocity(&mut self, notes: &[NoteId], velocity: u8) {
-        let Some((clip, part)) = self.edited_part() else {
+        let Some(shown) = shown_clip(self) else {
             return;
         };
+        let clip = shown.clip_id;
         let changed: Vec<(NoteId, MidiNote)> = notes
             .iter()
-            .filter_map(|id| Some((*id, *part.notes.get(id)?)))
+            .filter_map(|id| Some((*id, *shown.contents().notes.get(id)?)))
             .filter(|(_, note)| note.velocity != velocity)
             .collect();
         self.view.piano_roll.next_velocity = velocity;
@@ -386,11 +616,10 @@ impl App {
             return;
         }
         let origin = range.start.0.cast_signed() - offset.cast_signed();
-        let part = clip.part(first_part(state, placement.track));
         let dragged = drag
             .originals
             .iter()
-            .filter_map(|(id, _)| part.notes.get(id));
+            .filter_map(|(id, _)| clip.find_note(*id).map(|(_, note)| note));
         let visible_end = (offset + range.length()).min(clip.length.0);
         let Some(end) = grown_end(
             &state.time_signatures,
@@ -486,11 +715,10 @@ impl App {
         }
     }
 
-    pub(crate) fn audition(&mut self, track: TrackId, pitch: u8, velocity: u8) {
-        let Some(session) = self.session.as_ref() else {
+    pub(crate) fn audition(&mut self, track: TrackId, part: PartNumber, pitch: u8, velocity: u8) {
+        if self.session.is_none() {
             return;
-        };
-        let part = first_part(session.state(), track);
+        }
         self.view.piano_roll.audition = Some(pitch);
         self.send_audition(Some(AuditionNote {
             track,

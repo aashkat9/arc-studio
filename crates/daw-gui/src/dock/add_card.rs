@@ -68,6 +68,10 @@ pub fn view<'a>(target: Option<DeviceTarget>, height: f32) -> Element<'a, Messag
             StockDevice::ParametricEq(ParametricEqParams::default())
         ),
         card_button("Plugins\u{2026}", browse),
+        card_button(
+            "Container",
+            target.map(|target| Message::Dock(DockMessage::AddContainer(target))),
+        ),
     ]
     .spacing(CONTENT_GAP)
     .align_x(Alignment::Center);

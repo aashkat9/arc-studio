@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::app::{App, ClipFade, ClipFadeKind, MenuMessage, MenuState, Message};
 use crate::control_bar::{signature_id, tempo_id};
 use crate::dialogs::{Dialog, Recovery};
-use crate::dock::{chain_of, selected_device_slot};
+use crate::dock::{chain_of, selected_device_slot, selected_effects};
 
 impl App {
     pub(crate) fn menu_message(&mut self, message: MenuMessage) {
@@ -43,6 +43,9 @@ impl App {
             }
             MenuMessage::Submenu(entry) => {
                 if let Some(menu) = self.view.menu.as_mut() {
+                    menu.submenu = entry;
+                }
+                if let Some(menu) = self.view.context_menu.as_mut() {
                     menu.submenu = entry;
                 }
             }
@@ -128,6 +131,10 @@ impl App {
         if self.delete_selected_notes() {
             return;
         }
+        if selected_effects(self).len() > 1 {
+            self.delete_selected_devices();
+            return;
+        }
         if let Some(device) = self.view.selected_device {
             // On a Drum Kit the key empties the selected pad.
             if self.clear_pad(device, self.pad_view(device).selected) {
@@ -205,11 +212,11 @@ impl App {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some(clip) = session
+        let Some((clip, from)) = session
             .state()
             .placements
             .get(&placement)
-            .map(|found| found.clip)
+            .map(|found| (found.clip, found.track))
         else {
             return;
         };
@@ -221,7 +228,9 @@ impl App {
             end: None,
         });
         if let Some(created) = applied.and_then(|applied| applied.created) {
-            self.select_placement(Some(daw_model::PlacementId::new(created)));
+            let created = daw_model::PlacementId::new(created);
+            self.select_placement(Some(created));
+            self.note_arrivals([(created, from)]);
         }
     }
 

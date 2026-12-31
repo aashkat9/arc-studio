@@ -117,14 +117,15 @@ From Phase 10 on, every phase that bumps `SCHEMA_VERSION` also adds a step that 
 
 * **Goal:** Write for several instruments in one clip without having to know what a container is.
 * **Deliverables:**
-  * Prototype the instrument list, container card and chain strips in FigCraft first.
-  * **Instrument list** beside the piano roll's keys: switch by click, number key or Ctrl+click on a faint note, with mute, solo and an **All** view.
-  * **+ Instrument**, which creates the container when the track has only one instrument, and **Layer with this instrument**, which adds one that plays the same notes.
-  * **Group into container**, **Insert effect container** and **Unwrap** on the device cards.
-  * Drag notes onto an instrument to move or copy them, and list notes whose instrument was removed under **No instrument**, where they can be moved or deleted together with their controllers.
-  * Import `.mid` files into the selected instrument, and offer to choose an instrument when a dropped clip has parts that nothing on the track plays.
-  * Show the other instruments' notes faintly in their own colours, and colour the notes in the Arrange view.
-  * Show chains inside the Uniform Device Shell with fold and unfold, and unfold them as strips in the Mixer.
+  * ✅ Prototype the instrument list, container card and chain strips in FigCraft first.
+  * ✅ **Instrument list** beside the piano roll's keys: switch by click, number key or Ctrl+click on a faint note, with mute, solo and an **All** view. A right-click menu renames, changes, moves and removes instruments, and the list narrows to colours and numbers.
+  * ✅ **+ Instrument**, which creates the container when the track has only one instrument, and **Layer with this instrument**, which adds one that plays the same notes.
+  * ✅ **Group into container**, **Insert effect container** and **Unwrap** on the device cards, with Shift+click to select a range of effects.
+  * ✅ Drag notes onto an instrument to move or copy them, and list notes whose instrument was removed under **No instrument**, where they can be moved or deleted together with their controllers. A menu on the selected notes moves, copies and deletes them without dragging.
+  * ✅ Import `.mid` files into the selected instrument, and offer to choose an instrument when a dropped clip has parts that nothing on the track plays.
+  * ✅ Show the other instruments' notes faintly in their own colours in the piano roll.
+  * ✅ Colour the notes in the Arrange view by instrument.
+  * ✅ Show chains inside the Uniform Device Shell with fold and unfold, and unfold them as strips in the Mixer.
 
 ---
 

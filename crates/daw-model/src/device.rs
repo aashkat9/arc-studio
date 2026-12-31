@@ -133,6 +133,14 @@ impl Chain {
             devices: Vec::new(),
         }
     }
+
+    /// Whether the fader, pan and mute are where a new chain has them, so that taking the
+    /// chain away changes nothing about how its devices sound. Solo is left out: it only
+    /// matters beside other chains.
+    #[must_use]
+    pub fn has_default_mixer(&self) -> bool {
+        self.gain_db == 0.0 && self.pan == 0.0 && !self.mute
+    }
 }
 
 /// What an instrument can do with the notes it is sent.
