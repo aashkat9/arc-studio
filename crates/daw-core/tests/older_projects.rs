@@ -265,3 +265,32 @@ fn a_project_from_before_containers_keeps_its_parts_and_overlap_setting() {
     render_mixdown(&path, &read_project(&path).unwrap(), &out).unwrap();
     assert!(fs::metadata(out).unwrap().len() > 10_000);
 }
+
+/// `format_14.arc` was written before sub-tracks: an instrument track with a two-chain
+/// container and a MIDI clip, and an audio track with two overlapping placements.
+#[test]
+fn a_project_from_before_sub_tracks_keeps_its_clips() {
+    init_state_dir();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("Song.arc");
+    fs::copy(fixtures().join("format_14.arc"), &path).unwrap();
+    let before = project_json(&path);
+
+    let mut session = open(&path);
+
+    let state = session.state();
+    assert!(state.sub_tracks.is_empty());
+    assert_eq!(state.chains.len(), 2);
+    assert_eq!(state.placements.len(), 3);
+    assert!(state.placements.values().all(|p| p.sub_track.is_none()));
+    edit(&mut session);
+    session.save().unwrap();
+    assert_eq!(
+        project_json(&dir.path().join("Song (format 14).arc")),
+        before
+    );
+
+    let out = dir.path().join("out.wav");
+    render_mixdown(&path, &read_project(&path).unwrap(), &out).unwrap();
+    assert!(fs::metadata(out).unwrap().len() > 10_000);
+}

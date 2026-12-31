@@ -4,12 +4,15 @@ use super::Applied;
 use super::clip::clip_ref;
 use super::clip::clip_samples;
 use super::clip::not_an_audio_clip;
-use super::track_mut;
+use super::sub_track::check_row;
 use crate::error::{CoreError, EntityKind};
 use daw_model::{
-    Clip, ClipId, EmptyClip, MAX_LOOP_PASSES, Placement, PlacementId, ProjectState, TempoMap, Tick,
-    TickRange, TrackId, frames_to_project_samples, sample_to_tick, tick_to_sample,
+    Clip, ClipId, EmptyClip, MAX_LOOP_PASSES, Placement, PlacementId, ProjectState, SubTrackId,
+    TempoMap, Tick, TickRange, TrackId, frames_to_project_samples, sample_to_tick, tick_to_sample,
 };
+
+/// A row of a track: the sub-track, or `None` for the main row.
+type Row = (TrackId, Option<SubTrackId>);
 
 /// A trim moves where the clip's audio starts, but a placement's offset counts from that
 /// start. This finds, for every placement of the clip, the range and offset that keep it
@@ -67,11 +70,11 @@ pub(super) fn reconcile_placements(
 pub(super) fn add_placement(
     state: &mut ProjectState,
     clip: ClipId,
-    track: TrackId,
+    (track, sub_track): Row,
     start: Tick,
     end: Option<Tick>,
 ) -> Result<Applied, CoreError> {
-    track_mut(state, track)?;
+    check_row(state, track, sub_track)?;
     let end = match end {
         Some(end) => end,
         None => whole_clip_end(state, clip, start)?,
@@ -85,6 +88,7 @@ pub(super) fn add_placement(
         Placement {
             clip,
             track,
+            sub_track,
             range: TickRange { start, end },
             source_offset_samples: 0,
             source_offset_ticks: 0,
@@ -119,10 +123,17 @@ pub(super) fn move_placement(
     id: PlacementId,
     start: Tick,
     track: Option<TrackId>,
+    sub_track: Option<SubTrackId>,
 ) -> Result<(), CoreError> {
-    if let Some(track) = track {
-        track_mut(state, track)?;
-    }
+    let current = placement_ref(state, id)?;
+    // Naming neither keeps the row. Checked before anything is written: a drag is a live edit.
+    let row = if track.is_none() && sub_track.is_none() {
+        (current.track, current.sub_track)
+    } else {
+        let row = (track.unwrap_or(current.track), sub_track);
+        check_row(state, row.0, row.1)?;
+        row
+    };
     let placement = state
         .placements
         .get_mut(&id)
@@ -135,9 +146,7 @@ pub(super) fn move_placement(
         start,
         end: Tick(end),
     };
-    if let Some(track) = track {
-        placement.track = track;
-    }
+    (placement.track, placement.sub_track) = row;
     Ok(())
 }
 
@@ -303,6 +312,7 @@ pub(super) fn split_placements(
         let second = Placement {
             clip: first.clip,
             track: first.track,
+            sub_track: first.sub_track,
             range: TickRange {
                 start: at,
                 end: first.range.end,
@@ -323,10 +333,10 @@ pub(super) fn split_placements(
 pub(super) fn duplicate_placement(
     state: &mut ProjectState,
     id: PlacementId,
-    track: TrackId,
+    (track, sub_track): Row,
     start: Tick,
 ) -> Result<Applied, CoreError> {
-    track_mut(state, track)?;
+    check_row(state, track, sub_track)?;
     let original = placement_ref(state, id)?.clone();
     let end = start
         .0
@@ -337,6 +347,7 @@ pub(super) fn duplicate_placement(
         copy_id,
         Placement {
             track,
+            sub_track,
             range: TickRange {
                 start,
                 end: Tick(end),
@@ -349,11 +360,11 @@ pub(super) fn duplicate_placement(
 
 pub(super) fn add_empty_placement(
     state: &mut ProjectState,
-    track: TrackId,
+    (track, sub_track): Row,
     start: Tick,
     end: Tick,
 ) -> Result<Applied, CoreError> {
-    track_mut(state, track)?;
+    check_row(state, track, sub_track)?;
     if end <= start {
         return Err(CoreError::EmptyRange);
     }
@@ -373,6 +384,7 @@ pub(super) fn add_empty_placement(
         Placement {
             clip: clip_id,
             track,
+            sub_track,
             range: TickRange { start, end },
             source_offset_samples: 0,
             source_offset_ticks: 0,

@@ -15,10 +15,10 @@ use iced::widget::scrollable::AbsoluteOffset;
 use std::time::Instant;
 
 use crate::app::{App, ClipFade, ClipFadeKind, Message};
+use crate::arrange_rows::{Lane, RowKind};
 use crate::dialogs::{AddTrackForm, Dialog};
 use crate::dock::DockTab;
 use crate::instruments::InstrumentChoice;
-use crate::layout;
 use crate::timeline_hit::drop_refusal;
 use crate::tracks::headers_id;
 use daw_core::Applied;
@@ -55,8 +55,9 @@ impl App {
         let Some(found) = session.state().placements.get(&id) else {
             return;
         };
-        let track = found.track;
+        let (track, sub_track) = (found.track, found.sub_track);
         self.select_track(track);
+        self.view.selected_sub_track = sub_track;
         // A clip is edited in the Editor; `select_track` showed the Devices tab.
         self.view.dock_tab = DockTab::Editor;
     }
@@ -69,30 +70,34 @@ impl App {
         self.view.selected_placements = placements;
     }
 
-    pub(crate) fn move_placement(&mut self, placement: PlacementId, start: Tick, track: TrackId) {
+    pub(crate) fn move_placement(&mut self, placement: PlacementId, start: Tick, lane: Lane) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let Some(current) = session.state().placements.get(&placement) else {
             return;
         };
-        if current.range.start == start && current.track == track {
+        if current.range.start == start && Lane::of(current) == lane {
             return;
         }
         // The project check runs only when the drag ends, so a wrong row is refused here.
-        if drop_refusal(session.state(), placement, track).is_some() {
+        if drop_refusal(session.state(), placement, lane.track).is_some() {
             return;
         }
-        let origin = current.track;
+        let origin = Lane::of(current);
         self.drag_origins.entry(placement).or_insert(origin);
         self.drag_edit(
             "Move placement".to_owned(),
             EditCommand::PlacementMove {
                 placement,
                 start,
-                track: Some(track),
+                track: Some(lane.track),
+                sub_track: lane.sub_track,
             },
         );
+        if self.view.selected_placement == Some(placement) {
+            self.follow_selected_clip(lane);
+        }
     }
 
     /// One step of dragging a placement's edge.
@@ -127,7 +132,8 @@ impl App {
     /// one bar long: MIDI on an instrument track, an empty placeholder on an audio track. The
     /// new placement becomes the selection, so the next click on the same track stamps it
     /// again.
-    pub(crate) fn pencil_click(&mut self, track: TrackId, tick: Tick) {
+    pub(crate) fn pencil_click(&mut self, lane: Lane, tick: Tick) {
+        let Lane { track, sub_track } = lane;
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -153,18 +159,21 @@ impl App {
                 placement,
                 track,
                 start: tick,
+                sub_track,
             }),
             (None, TrackKind::Audio) => self.created_by(EditCommand::PlacementAddEmpty {
                 track,
                 start: tick,
                 end: Tick(tick.0 + bar_ticks),
+                sub_track,
             }),
-            (None, TrackKind::Instrument) => self.add_midi_placement(track, tick, Tick(bar_ticks)),
+            (None, TrackKind::Instrument) => self.add_midi_placement(lane, tick, Tick(bar_ticks)),
         };
         if let Some(created) = created {
             let created = PlacementId::new(created);
             self.view.selected_placement = Some(created);
             self.view.selected_placements.clear();
+            self.follow_selected_clip(lane);
             if template.is_none() && kind == TrackKind::Instrument {
                 // A new MIDI clip is there to be written in.
                 self.select_placement(Some(created));
@@ -182,7 +191,7 @@ impl App {
     }
 
     /// A new MIDI clip on `track`, as one undo step.
-    fn add_midi_placement(&mut self, track: TrackId, start: Tick, length: Tick) -> Option<u64> {
+    fn add_midi_placement(&mut self, lane: Lane, start: Tick, length: Tick) -> Option<u64> {
         self.begin_gesture("Add MIDI clip".to_owned());
         self.gesture.as_ref()?;
         let placement = self
@@ -190,9 +199,10 @@ impl App {
             .and_then(|clip| {
                 self.created_by(EditCommand::PlacementAdd {
                     clip: ClipId::new(clip),
-                    track,
+                    track: lane.track,
                     start,
                     end: None,
+                    sub_track: lane.sub_track,
                 })
             });
         self.end_gesture();
@@ -233,12 +243,8 @@ impl App {
 
     /// Scrolls the canvas and keeps the header column level with it.
     pub(crate) fn scroll(&mut self, dx_px: f32, dy_px: f32) -> Task<Message> {
-        let track_count = self
-            .session
-            .as_ref()
-            .map_or(0, |session| session.state().track_order.len());
         // The last row may scroll up to the top, which needs no knowledge of the window height.
-        let max_scroll_y = track_count.saturating_sub(1) as f32 * layout::TRACK_ROW_HEIGHT;
+        let max_scroll_y = self.arrange_rows().rows().last().map_or(0.0, |row| row.top);
         self.view.viewport.scroll_by(dx_px, dy_px, max_scroll_y);
         operation::scroll_to(
             headers_id(),
@@ -397,14 +403,19 @@ impl App {
         }));
     }
 
-    pub(crate) fn start_rename(&mut self, track: TrackId) {
-        let Some(session) = self.session.as_ref() else {
+    pub(crate) fn start_rename(&mut self, row: RowKind) {
+        let Some(name) = self.row_name(row) else {
             return;
         };
-        let Some(found) = session.state().tracks.get(&track) else {
-            return;
-        };
-        self.view.renaming = Some((track, found.name.clone()));
+        self.view.renaming = Some((row, name));
+    }
+
+    fn row_name(&self, row: RowKind) -> Option<String> {
+        let state = self.session.as_ref()?.state();
+        match row {
+            RowKind::Track(track) => Some(state.tracks.get(&track)?.name.clone()),
+            RowKind::SubTrack(sub_track) => Some(state.sub_tracks.get(&sub_track)?.name.clone()),
+        }
     }
 
     pub(crate) fn change_rename(&mut self, text: String) {
@@ -414,23 +425,25 @@ impl App {
     }
 
     pub(crate) fn commit_rename(&mut self) {
-        let Some((track, text)) = self.view.renaming.clone() else {
+        let Some((row, text)) = self.view.renaming.clone() else {
             return;
         };
         let name = text.trim().to_owned();
         if name.is_empty() {
-            self.show_error("A track needs a name.");
+            self.show_error(match row {
+                RowKind::Track(_) => "A track needs a name.",
+                RowKind::SubTrack(_) => "A sub-track needs a name.",
+            });
             return;
         }
         self.view.renaming = None;
-        let unchanged = self
-            .session
-            .as_ref()
-            .and_then(|session| session.state().tracks.get(&track))
-            .is_none_or(|found| found.name == name);
-        if !unchanged {
-            self.apply_edit(EditCommand::TrackRename { track, name });
+        if self.row_name(row).is_none_or(|current| current == name) {
+            return;
         }
+        self.apply_edit(match row {
+            RowKind::Track(track) => EditCommand::TrackRename { track, name },
+            RowKind::SubTrack(sub_track) => EditCommand::SubTrackRename { sub_track, name },
+        });
     }
 
     pub(crate) fn change_tempo_text(&mut self, text: String) {
@@ -547,14 +560,12 @@ impl App {
             return;
         };
         let order = &session.state().track_order;
-        let Some(current) = order.iter().position(|id| *id == track) else {
+        let y = y + self.view.viewport.scroll_y_px;
+        let rows = self.arrange_rows();
+        let Some(target) = rows.reorder_target(order, track, y) else {
             return;
         };
-        let Some(row) = self.view.viewport.row_at(y, layout::TRACK_ROW_HEIGHT) else {
-            return;
-        };
-        let target = row.min(order.len() - 1);
-        if target == current {
+        if order.iter().position(|id| *id == track) == Some(target) {
             return;
         }
         self.drag_edit(

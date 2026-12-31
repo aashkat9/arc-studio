@@ -72,6 +72,9 @@ pub(super) fn remove_track(state: &mut ProjectState, id: TrackId) -> Result<(), 
     for placement_id in orphaned {
         state.placements.remove(&placement_id);
     }
+    for sub_track in &removed.sub_tracks {
+        state.sub_tracks.remove(sub_track);
+    }
     state
         .routing
         .sends

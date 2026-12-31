@@ -1,6 +1,7 @@
 //! The normalized project state: flat ID-keyed registries that reference each other only by
 //! typed ID.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -9,13 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AssetId, Chain, ChainId, ClipId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind,
-    MidiClip, ModelError, PartNumber, PlacementId, TempoMap, TickRange, TimeSignature,
+    MidiClip, ModelError, PartNumber, PlacementId, SubTrackId, TempoMap, TickRange, TimeSignature,
     TimeSignatureMap, TrackId,
 };
 
 /// Version written to `project.json`. `daw-core` opens only this version, so bump it whenever
 /// an older file would no longer be valid.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// The sample rate of a new project, in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -56,6 +57,8 @@ pub struct ProjectState {
     pub chains: OrdMap<ChainId, Chain>,
     /// The tracks by ID.
     pub tracks: OrdMap<TrackId, Track>,
+    /// The extra rows of every track.
+    pub sub_tracks: OrdMap<SubTrackId, SubTrack>,
     /// Display order of `tracks`.
     pub track_order: Vec<TrackId>,
     /// The output everything ends up in.
@@ -87,6 +90,7 @@ impl ProjectState {
             devices: OrdMap::new(),
             chains: OrdMap::new(),
             tracks: OrdMap::new(),
+            sub_tracks: OrdMap::new(),
             track_order: Vec::new(),
             master: MasterTrack::default(),
             routing: RoutingGraph::default(),
@@ -104,6 +108,38 @@ impl ProjectState {
             .checked_add(1)
             .expect("the 64-bit id space is never exhausted");
         id
+    }
+
+    /// The track that lists `sub_track`.
+    #[must_use]
+    pub fn track_of_sub_track(&self, sub_track: SubTrackId) -> Option<TrackId> {
+        self.tracks
+            .iter()
+            .find(|(_, track)| track.sub_tracks.contains(&sub_track))
+            .map(|(id, _)| *id)
+    }
+
+    /// The rows of `track` whose clips are heard, `None` being the main row. This is the only
+    /// place the mute and solo rule of rows lives. With no solo, the main row and every unmuted
+    /// sub-track play. With a solo, only soloed sub-tracks that are not muted play. The track's
+    /// own mute and solo are a separate matter.
+    #[must_use]
+    pub fn rows_playing(&self, track: TrackId) -> BTreeSet<Option<SubTrackId>> {
+        let Some(track) = self.tracks.get(&track) else {
+            return BTreeSet::new();
+        };
+        let rows = || {
+            track
+                .sub_tracks
+                .iter()
+                .filter_map(|id| Some((*id, self.sub_tracks.get(id)?)))
+        };
+        let soloing = rows().any(|(_, row)| row.solo);
+        let main = (!soloing).then_some(None);
+        let heard = rows()
+            .filter(|(_, row)| !row.mute && (row.solo || !soloing))
+            .map(|(id, _)| Some(id));
+        main.into_iter().chain(heard).collect()
     }
 
     /// The parts the instruments of `track` play, in the order of its chains, each once. A
@@ -278,6 +314,9 @@ pub struct Placement {
     pub clip: ClipId,
     /// The track it is on.
     pub track: TrackId,
+    /// The sub-track of that track it is on, or `None` for the main row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_track: Option<SubTrackId>,
     /// Where it starts and ends.
     pub range: TickRange,
     /// Where this placement starts inside its clip, in project-rate samples after the clip's
@@ -384,6 +423,21 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "MonitorMode::is_auto")]
     /// When its input is heard.
     pub monitor: MonitorMode,
+    /// Its extra rows of clips, top to bottom. They play through the track's devices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_tracks: Vec<SubTrackId>,
+}
+
+/// An extra row of clips under a track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubTrack {
+    /// The name shown to the user.
+    pub name: String,
+    /// Whether the row is silenced.
+    pub mute: bool,
+    /// Whether only soloed rows of the track are heard, this one among them.
+    pub solo: bool,
 }
 
 /// Which input channels of the sound card feed a track. Channels count from 0.
@@ -441,6 +495,7 @@ impl Track {
             output,
             input: None,
             monitor: MonitorMode::Auto,
+            sub_tracks: Vec::new(),
         }
     }
 }
@@ -624,6 +679,40 @@ mod tests {
         track.device_chain = vec![container];
         state.tracks.insert(track_id, track);
         assert_eq!(state.parts_played(track_id), [part("3"), part("1")]);
+    }
+
+    #[test]
+    fn mute_and_solo_say_which_rows_play() {
+        let [first, second] = [2, 3].map(SubTrackId::new);
+        let (main, a, b) = (None, Some(first), Some(second));
+        // (mute, solo) of the two sub-tracks, and the rows heard.
+        type Case = ([(bool, bool); 2], Vec<Option<SubTrackId>>);
+        let cases: [Case; 7] = [
+            ([(false, false), (false, false)], vec![main, a, b]),
+            ([(true, false), (false, false)], vec![main, b]),
+            ([(false, true), (false, false)], vec![a]),
+            ([(true, true), (false, false)], vec![]),
+            ([(false, true), (false, true)], vec![a, b]),
+            ([(true, true), (false, true)], vec![b]),
+            ([(true, false), (true, false)], vec![main]),
+        ];
+        for (rows, heard) in cases {
+            let mut state = ProjectState::new(DEFAULT_SAMPLE_RATE, DEFAULT_BPM).unwrap();
+            let track_id = TrackId::new(1);
+            let mut track = Track::new("Keys".to_owned(), OutputTarget::Master);
+            for (id, (mute, solo)) in [first, second].into_iter().zip(rows) {
+                let name = id.to_string();
+                state.sub_tracks.insert(id, SubTrack { name, mute, solo });
+                track.sub_tracks.push(id);
+            }
+            state.tracks.insert(track_id, track);
+            assert_eq!(
+                state.rows_playing(track_id),
+                heard.iter().copied().collect(),
+                "{rows:?}"
+            );
+            assert_eq!(state.track_of_sub_track(second), Some(track_id));
+        }
     }
 
     #[test]

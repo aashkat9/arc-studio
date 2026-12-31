@@ -7,13 +7,13 @@ use common::{
 use daw_audio::{
     EngineError, Graph, RenderedAudio, compile, compile_with, offline_config, render, render_all,
 };
-use daw_dsp::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext};
+use daw_dsp::{AudioBuffers, AudioProcessor, Event, ProcessConfig, ProcessContext};
 use daw_math::gain_to_db;
 use daw_model::{
-    DeviceId, GainParams, MidiNote, OutputTarget, ParametricEqParams, StockDevice, SynthParams,
-    Tick, TrackId,
+    DeviceId, GainParams, MidiNote, OutputTarget, ParametricEqParams, StockDevice, SubTrackId,
+    SynthParams, Tick, TrackId,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const TOLERANCE: f32 = 1e-5;
 
@@ -683,5 +683,102 @@ fn a_synth_that_does_not_play_adds_no_tail() {
         let audio = render_all(&mut graph_of(&project));
 
         assert_eq!(audio.frames(), 24_000);
+    }
+}
+
+/// (mute, solo) of each of two sub-tracks.
+type RowSettings = [(bool, bool); 2];
+
+/// Row settings, and which of the main row and the two sub-tracks are heard.
+const ROW_CASES: [(RowSettings, [bool; 3]); 6] = [
+    ([(false, false), (false, false)], [true, true, true]),
+    ([(true, false), (false, false)], [true, false, true]),
+    ([(false, true), (false, false)], [false, true, false]),
+    ([(true, true), (false, false)], [false, false, false]),
+    ([(false, true), (false, true)], [false, true, true]),
+    ([(true, false), (true, false)], [true, false, false]),
+];
+
+fn set_rows(project: &mut TestProject, rows: [SubTrackId; 2], settings: RowSettings) {
+    for (row, (mute, solo)) in rows.into_iter().zip(settings) {
+        (project.row(row).mute, project.row(row).solo) = (mute, solo);
+    }
+}
+
+#[test]
+fn mute_and_solo_say_which_audio_rows_are_heard() {
+    let mut project = TestProject::new();
+    let track = project.add_track(OutputTarget::Master);
+    let rows = [(); 2].map(|()| project.add_sub_track(track));
+    let levels = [0.125, 0.25, 0.5];
+    for (index, level) in levels.into_iter().enumerate() {
+        project.place_audio(track, constant_audio(level, 4_800), 0, 2_000);
+        if index > 0 {
+            project.move_last_to(rows[index - 1]);
+        }
+    }
+
+    for (settings, heard) in ROW_CASES {
+        set_rows(&mut project, rows, settings);
+        let mut graph =
+            compile(&project.state, &project.assets, offline_config(SAMPLE_RATE)).unwrap();
+        assert_eq!(graph.length_samples(), 4_800, "{settings:?}");
+        let out = render(&mut graph, 0, 4_800).left;
+        let expected: f32 = levels
+            .into_iter()
+            .zip(heard)
+            .filter_map(|(level, heard)| heard.then_some(level))
+            .sum();
+        for sample in out {
+            assert!((sample - expected).abs() < 1e-6, "{settings:?}: {sample}");
+        }
+    }
+}
+
+#[test]
+fn mute_and_solo_say_which_midi_rows_are_heard() {
+    let mut project = TestProject::new();
+    let track = project.add_track(OutputTarget::Master);
+    project.add_device(track, StockDevice::Synth(Default::default()));
+    let rows = [(); 2].map(|()| project.add_sub_track(track));
+    let keys = [60, 61, 62];
+    for (index, key) in keys.into_iter().enumerate() {
+        project.place_midi(track, &[note(0, 100, key)], &[], 0, 200);
+        if index > 0 {
+            project.move_last_to(rows[index - 1]);
+        }
+    }
+
+    for (settings, heard) in ROW_CASES {
+        set_rows(&mut project, rows, settings);
+        let log = MidiLog::default();
+        let mut graph = compile_with(
+            &project.state,
+            &project.assets,
+            offline_config(SAMPLE_RATE),
+            &|_| Box::new(MidiRecorder::new(&log)),
+        )
+        .unwrap();
+        assert_eq!(
+            graph.length_samples(),
+            200 * FRAMES_PER_TICK,
+            "{settings:?}"
+        );
+        render(&mut graph, 0, 200 * FRAMES_PER_TICK);
+        let expected: BTreeSet<u8> = keys
+            .into_iter()
+            .zip(heard)
+            .filter_map(|(key, heard)| heard.then_some(key))
+            .collect();
+        let started: BTreeSet<u8> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, event)| match event {
+                Event::NoteOn { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, expected, "{settings:?}");
     }
 }

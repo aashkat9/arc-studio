@@ -1,12 +1,13 @@
 //! What the pointer is on and where a drag puts things, on the arrangement canvas. Plain
 //! functions of the project and the viewport, so they are tested without a window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use daw_model::{PlacementId, ProjectState, Tick, TickRange, TimeSignatureMap, TrackId, TrackKind};
 use iced::Point;
 
-use crate::layout::{LOOP_STRIP_HEIGHT, RULER_HEIGHT, TRACK_ROW_HEIGHT};
+use crate::arrange_rows::{ArrangeRows, Lane};
+use crate::layout::LOOP_STRIP_HEIGHT;
 use crate::timeline_math::{Snap, Viewport, snap_tick};
 
 /// How close to a placement's left or right side a press grabs that edge.
@@ -29,28 +30,6 @@ pub struct Hit {
     pub id: PlacementId,
     pub start: Tick,
     pub edge: Option<Edge>,
-}
-
-/// The track whose row is under `y`, or `None` below the last track.
-#[must_use]
-pub fn track_under(state: &ProjectState, view: &Viewport, y: f32) -> Option<TrackId> {
-    let row = view.row_at(y - RULER_HEIGHT, TRACK_ROW_HEIGHT)?;
-    state.track_order.get(row).copied()
-}
-
-/// The row under `y`, kept inside the existing rows.
-#[must_use]
-pub fn row_for_y(state: &ProjectState, view: &Viewport, y: f32) -> Option<usize> {
-    let last = state.track_order.len().checked_sub(1)?;
-    let row = view.row_at(y - RULER_HEIGHT, TRACK_ROW_HEIGHT).unwrap_or(0);
-    Some(row.min(last))
-}
-
-/// Like [`track_under`], but a pointer outside the rows gets the nearest end.
-#[must_use]
-pub fn track_at_row(state: &ProjectState, view: &Viewport, y: f32) -> Option<TrackId> {
-    let row = row_for_y(state, view, y)?;
-    state.track_order.get(row).copied()
 }
 
 /// Why audio is refused on an instrument track.
@@ -76,11 +55,16 @@ pub fn drop_refusal(
 
 /// The placement under `position`. Of two that overlap, the one drawn last.
 #[must_use]
-pub fn placement_hit(state: &ProjectState, view: &Viewport, position: Point) -> Option<Hit> {
-    let track = track_under(state, view, position.y)?;
+pub fn placement_hit(
+    state: &ProjectState,
+    rows: &ArrangeRows,
+    view: &Viewport,
+    position: Point,
+) -> Option<Hit> {
+    let lane = rows.lane_at(ArrangeRows::content_y(view, position.y))?;
     let tick = view.x_to_tick(position.x);
     let (id, placement) = state.placements.iter().rfind(|(_, placement)| {
-        placement.track == track && placement.range.start <= tick && tick < placement.range.end
+        Lane::of(placement) == lane && placement.range.start <= tick && tick < placement.range.end
     })?;
     let left = view.tick_to_x(placement.range.start);
     let right = view.tick_to_x(placement.range.end);
@@ -105,86 +89,113 @@ pub fn placement_hit(state: &ProjectState, view: &Viewport, position: Point) -> 
 #[must_use]
 pub fn edge_or_placement_hit(
     state: &ProjectState,
+    rows: &ArrangeRows,
     view: &Viewport,
     position: Point,
 ) -> Option<Hit> {
-    placement_hit(state, view, position).or_else(|| {
+    placement_hit(state, rows, view, position).or_else(|| {
         let probes = [(EDGE_HALO_PX, Edge::Start), (-EDGE_HALO_PX, Edge::End)];
         probes.into_iter().find_map(|(dx, edge)| {
             let probe = Point::new(position.x + dx, position.y);
-            placement_hit(state, view, probe).filter(|hit| hit.edge == Some(edge))
+            placement_hit(state, rows, view, probe).filter(|hit| hit.edge == Some(edge))
         })
     })
 }
 
-/// The placements a selection box with corners `a` and `b` touches, on any track.
+/// The placements a selection box with corners `a` and `b` touches, on any row.
 #[must_use]
 pub fn placements_in_box(
     state: &ProjectState,
+    rows: &ArrangeRows,
     view: &Viewport,
     a: Point,
     b: Point,
 ) -> BTreeSet<PlacementId> {
-    let (top, bottom) = (a.y.min(b.y), a.y.max(b.y));
+    let top = ArrangeRows::content_y(view, a.y.min(b.y));
+    let bottom = ArrangeRows::content_y(view, a.y.max(b.y));
     let (from, to) = (view.x_to_tick(a.x.min(b.x)), view.x_to_tick(a.x.max(b.x)));
-    let in_rows = |track: TrackId| {
-        let row = state.track_order.iter().position(|id| *id == track);
-        row.is_some_and(|row| {
-            let row_top = RULER_HEIGHT + row as f32 * TRACK_ROW_HEIGHT - view.scroll_y_px;
-            row_top < bottom && top < row_top + TRACK_ROW_HEIGHT
-        })
+    let in_box = |lane| {
+        rows.slot(lane)
+            .is_some_and(|slot| slot.top < bottom && top < slot.top + slot.height)
     };
     state
         .placements
         .iter()
         .filter(|(_, placement)| {
-            placement.range.start <= to && from < placement.range.end && in_rows(placement.track)
+            placement.range.start <= to && from < placement.range.end && in_box(Lane::of(placement))
         })
         .map(|(id, _)| *id)
         .collect()
 }
 
-/// Where each of `selected` goes when `anchor`, one of them, is dragged to `start` in `row`.
-/// They keep their places relative to each other. They stay on their tracks when any of them
+/// Where each of `selected` goes when `anchor`, one of them, is dragged to `start` over the
+/// row `row`. They keep their places relative to each other, counting only rows that hold
+/// clips, from the rows in `origins`: where each was when the drag began. They go back to
+/// those rows when the anchor is over its own, and stay where they are when any of them
 /// could not go on the track it would reach.
 #[must_use]
 pub fn group_moves(
     state: &ProjectState,
+    rows: &ArrangeRows,
     selected: &BTreeSet<PlacementId>,
+    origins: &BTreeMap<PlacementId, Lane>,
     anchor: PlacementId,
     start: Tick,
     row: usize,
-) -> Vec<(PlacementId, Tick, TrackId)> {
-    let row_of = |track: TrackId| state.track_order.iter().position(|id| *id == track);
+) -> Vec<(PlacementId, Tick, Lane)> {
+    let lanes: Vec<(usize, Lane)> = rows
+        .rows()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| Some((index, row.lane?)))
+        .collect();
+    let number_of = |index: usize| {
+        let found = lanes.binary_search_by_key(&index, |(row, _)| *row);
+        found.ok().map(usize::cast_signed)
+    };
     let members: Vec<_> = selected
         .iter()
         .filter_map(|id| {
             let placement = state.placements.get(id)?;
-            Some((*id, placement, row_of(placement.track)?.cast_signed()))
+            let origin = origins.get(id).copied();
+            let origin = origin.unwrap_or_else(|| Lane::of(placement));
+            let number = number_of(rows.slot(origin)?.row)?;
+            Some((*id, placement, origin, number))
         })
         .collect();
-    let Some((_, held, held_row)) = members.iter().find(|(id, ..)| *id == anchor) else {
+    let Some((_, held, _, held_number)) = members.iter().find(|(id, ..)| *id == anchor) else {
         return Vec::new();
     };
-    let earliest = members.iter().map(|(_, p, _)| p.range.start.0).min();
+    let Some(target) = number_of(row) else {
+        return Vec::new();
+    };
+    let earliest = members.iter().map(|(_, p, ..)| p.range.start.0).min();
     let ticks = (start.0.cast_signed() - held.range.start.0.cast_signed())
         .max(-earliest.unwrap_or(0).cast_signed());
-    let highest = members.iter().map(|(.., row)| *row).min().unwrap_or(0);
-    let lowest = members.iter().map(|(.., row)| *row).max().unwrap_or(0);
-    let last_row = state.track_order.len().cast_signed() - 1;
-    let mut rows = (row.cast_signed() - held_row).clamp(-highest, last_row - lowest);
-    let track_at = |row: isize| state.track_order[row.cast_unsigned()];
-    if members
+    let highest = members.iter().map(|(.., n)| *n).min().unwrap_or(0);
+    let lowest = members.iter().map(|(.., n)| *n).max().unwrap_or(0);
+    let last = lanes.len().cast_signed() - 1;
+    let mut shift = (target - held_number).clamp(-highest, last - lowest);
+    let lane_at = |number: isize| lanes[number.cast_unsigned()].1;
+    let refused = members
         .iter()
-        .any(|(id, _, row)| drop_refusal(state, *id, track_at(row + rows)).is_some())
-    {
-        rows = 0;
+        .any(|(id, .., n)| drop_refusal(state, *id, lane_at(n + shift).track).is_some());
+    if refused {
+        shift = 0;
     }
     members
         .iter()
-        .map(|(id, placement, row)| {
+        .map(|(id, placement, origin, n)| {
             let start = placement.range.start.0.cast_signed() + ticks;
-            (*id, Tick(start.cast_unsigned()), track_at(row + rows))
+            // A strip of a folded track is not a row's own lane, so it is kept as it is.
+            let lane = if refused {
+                Lane::of(placement)
+            } else if shift == 0 {
+                *origin
+            } else {
+                lane_at(n + shift)
+            };
+            (*id, Tick(start.cast_unsigned()), lane)
         })
         .collect()
 }
@@ -193,23 +204,22 @@ pub fn group_moves(
 #[must_use]
 pub fn placements_crossed_by_cut(
     state: &ProjectState,
+    rows: &ArrangeRows,
     view: &Viewport,
     tick: Tick,
     y_a: f32,
     y_b: f32,
 ) -> Vec<PlacementId> {
-    let (Some(first), Some(last)) = (
-        row_for_y(state, view, y_a.min(y_b)),
-        row_for_y(state, view, y_a.max(y_b)),
-    ) else {
+    let row_of = |y: f32| rows.nearest_row(ArrangeRows::content_y(view, y));
+    let (Some(first), Some(last)) = (row_of(y_a.min(y_b)), row_of(y_a.max(y_b))) else {
         return Vec::new();
     };
-    let tracks = &state.track_order[first..=last];
     state
         .placements
         .iter()
         .filter(|(_, placement)| {
-            tracks.contains(&placement.track)
+            rows.slot(Lane::of(placement))
+                .is_some_and(|slot| (first..=last).contains(&slot.row))
                 && placement.range.start < tick
                 && tick < placement.range.end
         })
@@ -274,9 +284,12 @@ pub fn loop_range(a: Tick, b: Tick) -> Option<TickRange> {
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{ClipId, OutputTarget, Placement, Track};
+    use std::collections::HashSet;
+
+    use daw_model::{ClipId, OutputTarget, Placement, SubTrack, SubTrackId, Track};
 
     use super::*;
+    use crate::layout::{RULER_HEIGHT, TRACK_ROW_HEIGHT};
 
     /// Two tracks, each with one placement from tick 960 to 1920, at 0.1 pixels per tick.
     fn project() -> (ProjectState, Viewport, [PlacementId; 2]) {
@@ -299,6 +312,7 @@ mod tests {
                         start: Tick(960),
                         end: Tick(1920),
                     },
+                    sub_track: None,
                 },
             );
             id
@@ -310,6 +324,33 @@ mod tests {
         (state, view, ids)
     }
 
+    fn rows(state: &ProjectState) -> ArrangeRows {
+        ArrangeRows::new(state, &HashSet::new())
+    }
+
+    /// Gives the first track a sub-track holding a placement like its own, and returns both.
+    fn add_sub_track(state: &mut ProjectState, of: PlacementId) -> (SubTrackId, PlacementId) {
+        let sub_track = SubTrackId::new(state.allocate_id());
+        let sub = SubTrack {
+            name: "Fills".to_owned(),
+            mute: false,
+            solo: false,
+        };
+        state.sub_tracks.insert(sub_track, sub);
+        let track = state.track_order[0];
+        state
+            .tracks
+            .get_mut(&track)
+            .unwrap()
+            .sub_tracks
+            .push(sub_track);
+        let mut placement = state.placements[&of].clone();
+        placement.sub_track = Some(sub_track);
+        let id = PlacementId::new(state.allocate_id());
+        state.placements.insert(id, placement);
+        (sub_track, id)
+    }
+
     fn row(index: usize) -> f32 {
         RULER_HEIGHT + (index as f32 + 0.5) * TRACK_ROW_HEIGHT
     }
@@ -317,8 +358,10 @@ mod tests {
     #[test]
     fn a_press_finds_the_body_or_an_edge() {
         let (state, view, [first, _]) = project();
-        let edge_at =
-            |x| placement_hit(&state, &view, Point::new(x, row(0))).map(|hit| (hit.id, hit.edge));
+        let edge_at = |x| {
+            placement_hit(&state, &rows(&state), &view, Point::new(x, row(0)))
+                .map(|hit| (hit.id, hit.edge))
+        };
 
         assert_eq!(edge_at(144.0), Some((first, None)));
         assert_eq!(edge_at(98.0), Some((first, Some(Edge::Start))));
@@ -330,7 +373,7 @@ mod tests {
     fn an_edge_is_grabbed_from_just_outside_its_placement() {
         let (state, view, [first, _]) = project();
         let edge_at = |x| {
-            edge_or_placement_hit(&state, &view, Point::new(x, row(0)))
+            edge_or_placement_hit(&state, &rows(&state), &view, Point::new(x, row(0)))
                 .map(|hit| (hit.id, hit.edge))
         };
 
@@ -347,26 +390,15 @@ mod tests {
         view.px_per_tick = 0.009_375;
         let middle = view.tick_to_x(Tick(1440));
 
-        let hit = placement_hit(&state, &view, Point::new(middle, row(0))).unwrap();
+        let hit = placement_hit(&state, &rows(&state), &view, Point::new(middle, row(0))).unwrap();
 
         assert_eq!(hit.edge, None);
     }
 
     #[test]
-    fn below_the_last_track_nothing_is_under_but_the_last_row_is_nearest() {
-        let (state, view, _) = project();
-
-        assert_eq!(track_under(&state, &view, row(5)), None);
-        assert_eq!(
-            track_at_row(&state, &view, row(5)),
-            state.track_order.last().copied()
-        );
-    }
-
-    #[test]
     fn a_box_takes_what_it_touches_across_tracks_and_moves_it_together() {
         let (state, view, [first, second]) = project();
-        let boxed = |a, b| placements_in_box(&state, &view, a, b);
+        let boxed = |a, b| placements_in_box(&state, &rows(&state), &view, a, b);
 
         let both = boxed(Point::new(50.0, row(0)), Point::new(150.0, row(1)));
         assert_eq!(both, BTreeSet::from([first, second]));
@@ -374,7 +406,15 @@ mod tests {
         assert!(below.is_empty());
 
         // Dragged left past the start, the group stops with its earliest at zero.
-        let moves = group_moves(&state, &both, first, Tick(0), 0);
+        let moves = group_moves(
+            &state,
+            &rows(&state),
+            &both,
+            &BTreeMap::new(),
+            first,
+            Tick(0),
+            0,
+        );
         let starts: Vec<u64> = moves.iter().map(|(_, start, _)| start.0).collect();
         assert_eq!(starts, [0, 0]);
     }
@@ -382,13 +422,93 @@ mod tests {
     #[test]
     fn a_cut_splits_only_what_it_crosses() {
         let (state, view, [first, second]) = project();
-        let cut = |tick, a, b| placements_crossed_by_cut(&state, &view, Tick(tick), a, b);
+        let cut =
+            |tick, a, b| placements_crossed_by_cut(&state, &rows(&state), &view, Tick(tick), a, b);
 
         assert_eq!(cut(1_000, row(0), row(0)), [first]);
         assert_eq!(cut(1_000, row(1), row(0)), [first, second]);
         // On an edge there is nothing to split.
         assert!(cut(960, row(0), row(1)).is_empty());
         assert!(cut(1_920, row(0), row(1)).is_empty());
+    }
+
+    #[test]
+    fn a_sub_track_row_and_a_folded_strip_are_hit() {
+        let (mut state, view, [first, _]) = project();
+        let (_, under) = add_sub_track(&mut state, first);
+        let hit = |rows: &ArrangeRows, y| {
+            placement_hit(&state, rows, &view, Point::new(144.0, y)).map(|hit| hit.id)
+        };
+
+        let open = rows(&state);
+        assert_eq!(hit(&open, RULER_HEIGHT + 26.0), Some(first));
+        assert_eq!(hit(&open, RULER_HEIGHT + 66.0), Some(under));
+
+        let folded = ArrangeRows::new(&state, &HashSet::from([state.track_order[0]]));
+        assert_eq!(hit(&folded, RULER_HEIGHT + 12.0), Some(first));
+        assert_eq!(hit(&folded, RULER_HEIGHT + 35.0), Some(under));
+
+        // A box over the sub-track's row alone takes only its clip.
+        let boxed = placements_in_box(
+            &state,
+            &open,
+            &view,
+            Point::new(50.0, RULER_HEIGHT + 60.0),
+            Point::new(150.0, RULER_HEIGHT + 70.0),
+        );
+        assert_eq!(boxed, BTreeSet::from([under]));
+        // A cut through the folded row goes through both strips.
+        let y = RULER_HEIGHT + 5.0;
+        let cut = placements_crossed_by_cut(&state, &folded, &view, Tick(1_000), y, y);
+        assert_eq!(cut, [first, under]);
+    }
+
+    #[test]
+    fn a_group_moves_by_rows_and_stays_when_a_track_refuses_it() {
+        let (mut state, _, [first, second]) = project();
+        let (sub_track, under) = add_sub_track(&mut state, first);
+        let [a, b] = [state.track_order[0], state.track_order[1]];
+        let list = rows(&state);
+        let both = BTreeSet::from([first, under]);
+        let lanes = |moves: Vec<(PlacementId, Tick, Lane)>| {
+            moves
+                .into_iter()
+                .map(|(_, _, lane)| lane)
+                .collect::<Vec<_>>()
+        };
+        let sub = Lane {
+            track: a,
+            sub_track: Some(sub_track),
+        };
+
+        // Rows are A, A's sub-track, B. Down one: the pair lands on the sub-track and B.
+        let moved = group_moves(&state, &list, &both, &BTreeMap::new(), first, Tick(960), 1);
+        assert_eq!(lanes(moved), [sub, Lane::main(b)]);
+        // Over its own row it keeps the rows.
+        let kept = group_moves(&state, &list, &both, &BTreeMap::new(), first, Tick(0), 0);
+        assert_eq!(lanes(kept), [Lane::main(a), sub]);
+
+        // Audio cannot go on an instrument track, so both stay.
+        state.tracks.get_mut(&b).unwrap().kind = TrackKind::Instrument;
+        state.clips.insert(
+            ClipId::new(1),
+            daw_model::Clip::Audio(daw_model::AudioClip {
+                asset: daw_model::AssetId::new(1),
+                source_start: 0,
+                source_length: 1,
+                gain_db: 0.0,
+            }),
+        );
+        let refused = group_moves(&state, &list, &both, &BTreeMap::new(), first, Tick(960), 1);
+        assert_eq!(lanes(refused), [Lane::main(a), sub]);
+        // Later in a drag they stay where they are, not where the drag began.
+        let origins = BTreeMap::from([(first, Lane::main(a)), (under, sub)]);
+        for id in [first, under] {
+            state.placements.get_mut(&id).unwrap().sub_track = None;
+        }
+        let refused = group_moves(&state, &list, &both, &origins, first, Tick(960), 2);
+        assert_eq!(lanes(refused), [Lane::main(a); 2]);
+        let _ = second;
     }
 
     #[test]

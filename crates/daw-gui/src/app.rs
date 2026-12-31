@@ -8,16 +8,18 @@ use daw_model::brand::APP_NAME;
 use daw_model::{
     AssetId, AudioEvent, AudioOutputSettings, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
     EditCommand, EditorState, ExternalDeviceStatus, PartNumber, PlacementId, PluginCatalog,
-    RuntimeAction, Telemetry, Tick, TickRange, TrackId, TrackKind, bar_beat_sixteenth, bar_start,
+    ProjectState, RuntimeAction, SubTrackId, Telemetry, Tick, TickRange, TrackId, TrackKind,
+    bar_beat_sixteenth, bar_start,
 };
 use iced::keyboard::{
     self, Key, Modifiers,
     key::{Named, Physical},
 };
 use iced::widget::canvas::Cache;
-use iced::widget::{Space, column, container, row};
+use iced::widget::{Space, button, column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task, event, mouse, time, window};
 
+use crate::arrange_rows::{Lane, RowKind};
 use crate::arrivals;
 use crate::browser::{self, Browser, BrowserMessage};
 use crate::context_menu::{self, ContextMenu};
@@ -36,6 +38,7 @@ use crate::layout;
 use crate::library_drag::{self, DragMessage};
 use crate::menus;
 use crate::meter_ballistics::StereoMeter;
+use crate::sub_tracks::SubTrackMessage;
 use crate::timeline_math::{EXIT_SECONDS, Snap, SnapSetting, Viewport};
 use crate::toolbar::Tool;
 use crate::typing_keyboard::{TypingKeyboard, typing_key};
@@ -53,6 +56,8 @@ const TYPING_TICK: Duration = Duration::from_millis(5);
 const NO_ARMED_TRACK: &str = "No track is armed. Arm one with its R button to record.";
 /// How long a message card stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(2500);
+/// A message with a button stays long enough to reach it.
+const UNDO_TOAST_DURATION: Duration = Duration::from_secs(6);
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a clip takes to fade in when stamped.
@@ -101,6 +106,9 @@ impl ClipFade {
 pub(crate) struct Toast {
     pub(crate) message: String,
     expires: Instant,
+    icon: theme::Icon,
+    /// For a deletion: the project right after it, which the message's Undo button checks.
+    undo: Option<Box<ProjectState>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,15 +154,15 @@ pub enum Message {
     /// What a selection box on the timeline holds.
     SelectPlacements(BTreeSet<PlacementId>),
     /// One step of dragging several placements together.
-    MovePlacements(Vec<(PlacementId, Tick, TrackId)>),
+    MovePlacements(Vec<(PlacementId, Tick, Lane)>),
     /// A press on a track's empty space: clears the placement selection and selects the track.
-    SelectEmptyTrackSpace(TrackId),
+    SelectEmptyTrackSpace(Lane),
     /// A right-click on a placement: removes it, as one undo step.
     DeletePlacement(PlacementId),
     MovePlacement {
         placement: PlacementId,
         start: Tick,
-        track: TrackId,
+        lane: Lane,
     },
     SetSnap(Snap),
     /// The magnet: snapping on or off.
@@ -172,7 +180,7 @@ pub enum Message {
     },
     /// A click with the pencil on empty space in a track.
     PencilClick {
-        track: TrackId,
+        lane: Lane,
         tick: Tick,
     },
     Seek(Tick),
@@ -198,7 +206,7 @@ pub enum Message {
     /// Where the pointer is over the track headers, for the quick menu to open at.
     HeaderPointer(iced::Point),
     OpenQuickMenu,
-    RenameStart(TrackId),
+    RenameStart(RowKind),
     RenameChanged(String),
     RenameCommit,
     TempoChanged(String),
@@ -212,6 +220,7 @@ pub enum Message {
     ReorderStart(TrackId),
     ReorderMove(f32),
     ReorderEnd,
+    SubTracks(SubTrackMessage),
     WindowResized(iced::Size),
     Save,
     SaveAs,
@@ -290,6 +299,9 @@ fn opens_context_menu(message: &Message) -> bool {
         Message::Instrument(InstrumentMessage::OpenMenu(_))
         | Message::Dock(DockMessage::CardMenu { .. } | DockMessage::SlotMenu(_)) => true,
         Message::PianoRoll(PianoRollMessage::OpenNoteMenu { .. }) => true,
+        Message::SubTracks(SubTrackMessage::OpenTrackMenu(_) | SubTrackMessage::OpenMenu(_)) => {
+            true
+        }
         // The notes are those of another clip, which is switched to first.
         Message::PianoRoll(PianoRollMessage::On { then, .. }) => {
             matches!(**then, PianoRollMessage::OpenNoteMenu { .. })
@@ -302,6 +314,10 @@ fn opens_context_menu(message: &Message) -> bool {
 #[derive(Debug, Default)]
 pub struct ViewState {
     pub selected_track: Option<TrackId>,
+    /// The sub-track of the selected track whose row is selected.
+    pub selected_sub_track: Option<SubTrackId>,
+    /// Tracks showing their sub-tracks as thin strips.
+    pub folded_tracks: HashSet<TrackId>,
     pub selected_placement: Option<PlacementId>,
     /// The placements boxed together. While it has any, `selected_placement` is `None`.
     pub selected_placements: BTreeSet<PlacementId>,
@@ -317,7 +333,7 @@ pub struct ViewState {
     /// Assets waiting for a peaks build, and how many builds are running.
     pub peaks_queue: VecDeque<AssetId>,
     pub peaks_in_flight: usize,
-    pub renaming: Option<(TrackId, String)>,
+    pub renaming: Option<(RowKind, String)>,
     pub tempo_text: Option<String>,
     pub signature_text: Option<String>,
     /// Where the playhead was when the tempo or signature edit began. The change goes to that
@@ -424,8 +440,8 @@ pub struct App {
     pub(crate) kept_original: Option<PathBuf>,
     /// Placements that reached a track which cannot play all their parts, with that track.
     pub(crate) arrivals: Vec<(PlacementId, TrackId)>,
-    /// The track each placement of the open drag was on when the drag began.
-    pub(crate) drag_origins: BTreeMap<PlacementId, TrackId>,
+    /// The row each placement of the open drag was on when the drag began.
+    pub(crate) drag_origins: BTreeMap<PlacementId, Lane>,
     pub(crate) toasts: Vec<Toast>,
     /// Plugins that may have crashed an earlier session, not yet told about.
     plugin_suspects: Vec<daw_core::PluginSuspect>,
@@ -691,8 +707,31 @@ impl App {
             None => self.toasts.push(Toast {
                 message,
                 expires: now + TOAST_DURATION,
+                icon: theme::Icon::TriangleAlert,
+                undo: None,
             }),
         }
+    }
+
+    /// A message with an Undo button, for a deletion that asked nothing first.
+    pub(crate) fn offer_undo(&mut self, message: String, after: ProjectState) {
+        self.drop_undo_offer();
+        self.toasts.push(Toast {
+            message,
+            expires: Instant::now() + UNDO_TOAST_DURATION,
+            icon: theme::Icon::Trash,
+            undo: Some(Box::new(after)),
+        });
+    }
+
+    /// Removes the message with the Undo button: any later change would make it undo that.
+    pub(crate) fn drop_undo_offer(&mut self) {
+        self.toasts.retain(|toast| toast.undo.is_none());
+    }
+
+    pub(crate) fn take_undo_offer(&mut self) -> Option<Box<ProjectState>> {
+        let at = self.toasts.iter().position(|toast| toast.undo.is_some())?;
+        self.toasts.remove(at).undo
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -716,6 +755,7 @@ impl App {
         );
         let before = self.selected_device_place();
         let rows_before = self.arrangement_rows_height();
+        let list_before = self.arrange_rows().height();
         let dock_before = self.dock_height();
         let mut task = self.apply_message(message);
         self.note_kept_original();
@@ -724,6 +764,11 @@ impl App {
         }
         if self.arrangement_rows_height() < rows_before {
             task = Task::batch([task, self.reveal_selected_track()]);
+        }
+        // A shorter list can leave the canvas scrolled past its end, out of step with the
+        // headers.
+        if self.arrange_rows().height() < list_before {
+            task = Task::batch([task, self.scroll(0.0, 0.0)]);
         }
         let moved = self.selected_device_place() != before;
         if !shows && (holds_still || !moved) {
@@ -761,20 +806,22 @@ impl App {
     }
 
     fn reveal_selected_track(&mut self) -> Task<Message> {
-        let index = self.session.as_ref().and_then(|session| {
-            let selected = self.view.selected_track?;
-            let order = &session.state().track_order;
-            order.iter().position(|track| *track == selected)
-        });
-        let Some(index) = index else {
+        let Some(track) = self.view.selected_track else {
             return Task::none();
         };
-        let top = index as f32 * layout::TRACK_ROW_HEIGHT;
+        let rows = self.arrange_rows();
+        let lane = Lane {
+            track,
+            sub_track: self.view.selected_sub_track,
+        };
+        let Some(row) = rows.slot(lane).map(|slot| rows.rows()[slot.row]) else {
+            return Task::none();
+        };
         let offset = scroll_into_view(
             self.view.viewport.scroll_y_px,
             self.arrangement_rows_height(),
-            top,
-            top + layout::TRACK_ROW_HEIGHT,
+            row.top,
+            row.bottom(),
         );
         self.scroll(0.0, offset - self.view.viewport.scroll_y_px)
     }
@@ -908,20 +955,21 @@ impl App {
             Message::SelectPlacement(placement) => self.select_placement(placement),
             Message::SelectPlacements(placements) => self.select_placements(placements),
             Message::MovePlacements(moves) => {
-                for (placement, start, track) in moves {
-                    self.move_placement(placement, start, track);
+                for (placement, start, lane) in moves {
+                    self.move_placement(placement, start, lane);
                 }
             }
-            Message::SelectEmptyTrackSpace(track) => {
+            Message::SelectEmptyTrackSpace(lane) => {
                 self.select_placement(None);
-                self.select_track(track);
+                self.select_track(lane.track);
+                self.view.selected_sub_track = lane.sub_track;
             }
             Message::DeletePlacement(placement) => self.delete_placement(placement),
             Message::MovePlacement {
                 placement,
                 start,
-                track,
-            } => self.move_placement(placement, start, track),
+                lane,
+            } => self.move_placement(placement, start, lane),
             Message::SetSnap(step) => self.view.snap.step = step,
             Message::ToggleSnap => self.view.snap.on = !self.view.snap.on,
             Message::SetTool(tool) => self.view.tool = tool,
@@ -931,7 +979,7 @@ impl App {
                 end,
             } => self.resize_placement(placement, start, end),
             Message::SplitPlacements { placements, at } => self.split_placements(placements, at),
-            Message::PencilClick { track, tick } => self.pencil_click(track, tick),
+            Message::PencilClick { lane, tick } => self.pencil_click(lane, tick),
             Message::Seek(tick) => self.seek(tick),
             Message::SetLoopRange(range) => self.set_loop_range(range),
             Message::ClearLoop => self.clear_loop(),
@@ -953,7 +1001,7 @@ impl App {
             // `update` takes it before this.
             Message::HeaderPointer(_) => {}
             Message::OpenQuickMenu => self.view.quick_menu = Some(self.view.header_pointer),
-            Message::RenameStart(track) => self.start_rename(track),
+            Message::RenameStart(row) => self.start_rename(row),
             Message::RenameChanged(text) => self.change_rename(text),
             Message::RenameCommit => self.commit_rename(),
             Message::TempoChanged(text) => self.change_tempo_text(text),
@@ -973,6 +1021,7 @@ impl App {
             Message::ReorderStart(track) => self.start_reorder(track),
             Message::ReorderMove(y) => self.reorder_to(y),
             Message::ReorderEnd => self.end_reorder(),
+            Message::SubTracks(message) => self.sub_track_message(message),
             Message::WindowResized(size) => self.view.window_size = size,
             Message::Save => return self.save_message(),
             Message::SaveAs => return self.save_as_message(),
@@ -1556,11 +1605,18 @@ impl App {
 /// The message cards, oldest on top, newest nearest the corner.
 fn toast_layer(toasts: &[Toast]) -> Element<'_, Message> {
     let cards = column(toasts.iter().map(|toast| {
+        let undo = toast.undo.as_ref().map(|_| {
+            button(theme::body("Undo"))
+                .padding([2, 10])
+                .style(theme::flat_button(false))
+                .on_press(Message::SubTracks(SubTrackMessage::UndoDelete))
+        });
         container(
             row![
-                theme::icon(theme::Icon::TriangleAlert),
+                theme::icon(toast.icon),
                 theme::label(toast.message.as_str())
             ]
+            .extend(undo.map(Element::from))
             .spacing(8)
             .align_y(Alignment::Center),
         )
@@ -2031,6 +2087,40 @@ pub(crate) mod tests {
         assert!(!app.has_unsaved_changes());
         assert!(saved_state_matches(&app));
         assert_eq!(app.title(), format!("p – {APP_NAME}"));
+    }
+
+    #[test]
+    fn dragging_a_sub_track_clip_sideways_keeps_its_row() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let session = app.session.as_mut().unwrap();
+        let mut created = |command| session.apply(command).unwrap().created.unwrap();
+        let track = TrackId::new(created(EditCommand::TrackAdd {
+            name: "One".to_owned(),
+            output: daw_model::OutputTarget::Master,
+            kind: TrackKind::Audio,
+        }));
+        let row =
+            daw_model::SubTrackId::new(created(EditCommand::SubTrackAdd { track, name: None }));
+        let placement = PlacementId::new(created(EditCommand::PlacementAddEmpty {
+            track,
+            start: Tick(0),
+            end: Tick(960),
+            sub_track: Some(row),
+        }));
+
+        app.move_placement(
+            placement,
+            Tick(1_920),
+            Lane {
+                track,
+                sub_track: Some(row),
+            },
+        );
+
+        let moved = &app.session.as_ref().unwrap().state().placements[&placement];
+        assert_eq!(moved.range.start, Tick(1_920));
+        assert_eq!(moved.sub_track, Some(row));
     }
 
     #[test]
@@ -2664,7 +2754,7 @@ pub(crate) mod tests {
                 Message::MovePlacement {
                     placement,
                     start,
-                    track: b,
+                    lane: Lane::main(b),
                 },
             );
         }
@@ -2693,7 +2783,7 @@ pub(crate) mod tests {
             Message::MovePlacement {
                 placement,
                 start: Tick(1920),
-                track,
+                lane: Lane::main(track),
             },
         );
 
@@ -2715,7 +2805,7 @@ pub(crate) mod tests {
             Message::MovePlacement {
                 placement,
                 start: Tick(1920),
-                track,
+                lane: Lane::main(track),
             },
         );
 
@@ -2746,7 +2836,7 @@ pub(crate) mod tests {
         add_track(&mut app, "A");
         let track = first_track(&app);
 
-        send(&mut app, Message::RenameStart(track));
+        send(&mut app, Message::RenameStart(RowKind::Track(track)));
         send(&mut app, Message::RenameChanged("   ".to_owned()));
         send(&mut app, Message::RenameCommit);
         assert_eq!(track_names(&app), ["A"]);
@@ -2959,7 +3049,7 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
         let track = first_track(&app);
-        send(&mut app, Message::RenameStart(track));
+        send(&mut app, Message::RenameStart(RowKind::Track(track)));
         send(&mut app, Message::TempoChanged("1".to_owned()));
         send(&mut app, Message::SignatureChanged("1/4".to_owned()));
 
@@ -3472,7 +3562,7 @@ pub(crate) mod tests {
             Message::MovePlacement {
                 placement,
                 start: Tick(960),
-                track: a,
+                lane: Lane::main(a),
             },
         );
         send(&mut app, Message::EndGesture);
@@ -4006,7 +4096,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track: keys,
+                lane: Lane::main(keys),
                 tick: Tick(3_840),
             },
         );
@@ -4028,7 +4118,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track: keys,
+                lane: Lane::main(keys),
                 tick: Tick(15_360),
             },
         );
@@ -4067,7 +4157,7 @@ pub(crate) mod tests {
             Message::MovePlacement {
                 placement,
                 start: Tick(19_200),
-                track,
+                lane: Lane::main(track),
             },
         );
         send(&mut app, Message::EndGesture);
@@ -4144,7 +4234,7 @@ pub(crate) mod tests {
             Message::MovePlacement {
                 placement: id,
                 start: Tick(1_920),
-                track: keys,
+                lane: Lane::main(keys),
             },
         );
 
@@ -4598,6 +4688,7 @@ pub(crate) mod tests {
                 placement,
                 start,
                 track: Some(other),
+                sub_track: None,
             }),
         );
         assert_eq!(state(&app).placements[&placement].track, other);
@@ -4671,7 +4762,7 @@ pub(crate) mod tests {
         drop(import_tone(&mut app));
         add_track(&mut app, "Bus");
         let bus = state(&app).track_order[1];
-        send(&mut app, Message::SelectEmptyTrackSpace(bus));
+        send(&mut app, Message::SelectEmptyTrackSpace(Lane::main(bus)));
         assert_eq!(app.view.selected_track, Some(bus));
         assert_eq!(app.view.selected_placement, None);
     }
@@ -5527,7 +5618,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track,
+                lane: Lane::main(track),
                 tick: Tick(0),
             },
         );
@@ -5551,6 +5642,7 @@ pub(crate) mod tests {
                 track: keys,
                 start: Tick(0),
                 end: None,
+                sub_track: None,
             })
             .unwrap();
         app.view.selected_placement = Some(PlacementId::new(applied.created.unwrap()));
@@ -5570,7 +5662,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track,
+                lane: Lane::main(track),
                 tick: Tick(3_840),
             },
         );
@@ -5604,7 +5696,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track: own,
+                lane: Lane::main(own),
                 tick: Tick(3_840),
             },
         );
@@ -5616,7 +5708,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track: other,
+                lane: Lane::main(other),
                 tick: Tick(0),
             },
         );

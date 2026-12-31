@@ -133,12 +133,12 @@ From Phase 10 on, every phase that bumps `SCHEMA_VERSION` also adds a step that 
 
 * **Goal:** Show and edit clips that overlap on one track, all playing through the track's devices.
 * **Deliverables:**
-  * Add sub-tracks with a name, mute and solo to `daw-model`, and an optional sub-track on each placement. Bump `SCHEMA_VERSION` and add `EditCommand` variants. There is no limit on how many a track has.
-  * Leave muted rows out of the note schedule in `daw-audio`, and give each audio row a gain ramp that survives a swap, so muting it does not click.
-  * Replace the Arrange view's fixed row height with one list of rows, and add foldable sub-track rows. A row may hold no clips, for group headers and automation lanes.
-  * Add **Move overlapping clips to sub-tracks** and **Mute all sub-tracks** to the track menu.
-  * Show notes from overlapping clips on the same track as faint outlines in the piano roll.
-  * Add `daw-cli` subcommands for sub-tracks, and `--sub-track` for placing clips.
+  * ✅ Add sub-tracks with a name, mute and solo to `daw-model`, and an optional sub-track on each placement. Bump `SCHEMA_VERSION` and add `EditCommand` variants. There is no limit on how many a track has.
+  * ✅ Leave muted rows out of the note schedule in `daw-audio`, and give each audio row a gain ramp that survives a swap, so muting it does not click.
+  * ✅ Replace the Arrange view's fixed row height with one list of rows, and add foldable sub-track rows. A row may hold no clips, for group headers and automation lanes.
+  * ✅ Add **Move overlapping clips to sub-tracks** and **Mute all sub-tracks** to the track menu.
+  * ✅ Show notes from overlapping clips on the same track as faint outlines in the piano roll.
+  * ✅ Add `daw-cli` subcommands for sub-tracks, and `--sub-track` for placing clips.
 
 ---
 

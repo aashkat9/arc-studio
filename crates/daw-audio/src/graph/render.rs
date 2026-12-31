@@ -209,6 +209,7 @@ fn process_node(
     let (processed, downstream) = nodes.split_at_mut(index + 1);
     let node = &mut processed[index];
     if !node.audible {
+        node.snap_rows();
         return;
     }
 
@@ -219,8 +220,11 @@ fn process_node(
     let clips_play = block.input.playing && !monitors_input;
     if monitors_input {
         add_input(node, block);
-    } else if clips_play {
+    }
+    if clips_play {
         add_regions(node, scratch_left, scratch_right, block);
+    } else {
+        node.snap_rows();
     }
     run_chain(node, pool, meters, block, clips_play);
     send_outputs(node, downstream, index, block.frames, true);
@@ -280,8 +284,14 @@ fn add_regions(
         if start >= end {
             continue;
         }
+        // A copy, so that every clip of the row follows the same curve.
+        let mut row = node.rows[region.row].gain;
+        if row.value() == 0.0 && row.target() == 0.0 {
+            continue;
+        }
         let frames = (end - start) as usize;
         let into_block = (start - block.position) as usize;
+        row.advance(into_block as u32);
         let source_position = region.source_offset + (start - region.start);
 
         region.source.read_frames(
@@ -295,9 +305,13 @@ fn add_regions(
         for ((left, right), (scratch_l, scratch_r)) in
             targets.zip(scratch_left.iter().zip(scratch_right.iter()))
         {
-            *left += scratch_l * region.gain;
-            *right += scratch_r * region.gain;
+            let gain = region.gain * row.next_frame();
+            *left += scratch_l * gain;
+            *right += scratch_r * gain;
         }
+    }
+    for row in &mut node.rows {
+        row.gain.advance(block.frames as u32);
     }
 }
 

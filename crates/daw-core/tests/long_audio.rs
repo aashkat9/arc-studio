@@ -68,6 +68,7 @@ fn a_long_asset_renders_from_its_cache_file_exactly_like_ram() {
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     let state = session.state();

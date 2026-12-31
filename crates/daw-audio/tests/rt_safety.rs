@@ -122,6 +122,9 @@ fn the_live_callback_does_not_allocate_through_swaps_transport_and_resampling() 
         .collect();
     let points: Vec<_> = (0..2_000).map(|i| cc(i * 7, 64, (i % 128) as u8)).collect();
     project.place_midi(second, &notes, &points, 0, 14_000);
+    let row = project.add_sub_track(first);
+    project.place_audio(first, sine(frames), 0, 100_000);
+    project.move_last_to(row);
 
     // The sound card runs at 44.1 kHz, so the resampler is in the path.
     let (mut controller, mut engine) =
@@ -176,6 +179,19 @@ fn the_live_callback_does_not_allocate_through_swaps_transport_and_resampling() 
             80 => controller.set_loop(None),
             90 => controller.stop(),
             95 => controller.play(),
+            // Rows are muted, soloed and added while it plays.
+            35 => {
+                project.row(row).mute ^= true;
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
+            55 => {
+                project.row(row).solo ^= true;
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
+            85 => {
+                project.add_sub_track(first);
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
             // Previews start, replace each other and stop, playing and stopped.
             5 | 15 | 91 => controller.preview(&preview, -6.0).unwrap(),
             25 | 93 => controller.stop_preview(),

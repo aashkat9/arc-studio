@@ -70,8 +70,8 @@ impl MidiSchedule {
         self.parts.contains(&part)
     }
 
-    /// Collects `parts` of the MIDI clips placed on `track`. Also returns where the last clip
-    /// ends, in project samples, whichever parts it holds.
+    /// Collects `parts` of the MIDI clips placed on the rows of `track` that play. Also returns
+    /// where the last clip ends, in project samples, whichever parts and rows hold it.
     pub(crate) fn build(
         state: &ProjectState,
         track: TrackId,
@@ -87,6 +87,7 @@ impl MidiSchedule {
             .collect();
         placements.sort_by_key(|(_, placement, _)| placement.range.start);
 
+        let rows = state.rows_playing(track);
         let mut played = Vec::new();
         let mut controllers = BTreeMap::new();
         let mut last_end = 0;
@@ -104,6 +105,9 @@ impl MidiSchedule {
                 .map_or(0, |(_, pass)| pass.at + (pass.ticks.end - pass.ticks.start));
             let placement_end = to_sample(played_ticks);
             last_end = last_end.max(placement_end);
+            if !rows.contains(&placement.sub_track) {
+                continue;
+            }
 
             for part in parts.iter().map(|&part| clip.part(part)) {
                 // The hold pedals this part leaves down. Each part has its own, or a pedal

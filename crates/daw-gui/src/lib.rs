@@ -3,6 +3,7 @@
 
 pub mod app;
 mod arrange;
+pub mod arrange_rows;
 mod arrivals;
 mod browser;
 mod commands;
@@ -26,6 +27,7 @@ mod older_project;
 pub mod piano_roll_math;
 pub mod prefs;
 mod save;
+mod sub_tracks;
 pub mod theme;
 mod timeline;
 pub mod timeline_hit;

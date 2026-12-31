@@ -1,0 +1,4 @@
+# Link with wild, which must be on PATH. clang is needed because GCC below 16 cannot select it.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-Clink-arg=--ld-path=wild"]

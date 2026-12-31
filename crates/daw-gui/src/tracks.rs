@@ -1,4 +1,4 @@
-use daw_model::{EditCommand, ProjectState, Track, TrackId, TrackKind};
+use daw_model::{EditCommand, ProjectState, SubTrackId, Track, TrackId, TrackKind};
 use iced::widget::canvas::{self, Canvas, Geometry};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
@@ -8,9 +8,11 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 use crate::app::{App, Message};
+use crate::arrange_rows::RowKind;
 use crate::dock::external_card::clipped;
 use crate::inspector::gain_text;
 use crate::layout;
+use crate::sub_tracks::SubTrackMessage;
 use crate::theme::{self, Icon};
 use crate::track_style::{is_bus, track_color, track_icon};
 use crate::widgets::knob::knob;
@@ -24,6 +26,15 @@ const LINE_GAP: f32 = 4.0;
 /// Centres the two lines, with the line under the row left out.
 const LINES_TOP: f32 = (layout::TRACK_ROW_HEIGHT - 1.0 - 2.0 * LINE_HEIGHT - LINE_GAP) / 2.0;
 const _: () = assert!(LINES_TOP >= 0.0, "both lines fit their row");
+const ARROW_SIZE: f32 = 14.0;
+/// A sub-track's header: the color bar continues faintly, and a branch line ties the row to
+/// its track.
+const SUB_BAR_ALPHA: f32 = 0.45;
+const BRANCH_X: f32 = 24.0;
+const BRANCH_WIDTH: f32 = 8.0;
+const BRANCH_COLOR: Color = Color::from_rgb8(0x5A, 0x5D, 0x63);
+const SUB_NAME_X: f32 = 40.0;
+const SUB_NAME_SIZE: f32 = 11.5;
 
 /// The bar beside an instrument track: its color, notched like a piano keyboard.
 struct KeyBar(Color);
@@ -88,10 +99,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let rows: Vec<Element<'_, Message>> = match &app.session {
         Some(session) => {
             let state = session.state();
-            state
-                .track_order
+            app.arrange_rows()
+                .rows()
                 .iter()
-                .map(|id| header_row(app, state, *id))
+                .filter_map(|row| match row.kind {
+                    RowKind::Track(id) => Some(header_row(app, state, id)),
+                    RowKind::SubTrack(id) => {
+                        let track = row.lane?.track;
+                        Some(sub_header(app, state, track, id))
+                    }
+                })
                 .collect()
         }
         None => Vec::new(),
@@ -126,7 +143,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
 fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
     let track = &state.tracks[&id];
-    let selected = app.view.selected_track == Some(id);
+    // With one of its sub-tracks selected, only that row is lit.
+    let selected = app.view.selected_track == Some(id) && app.view.selected_sub_track.is_none();
     // Controls sit on a darker grey than the row, and a selected row is the lighter one.
     let (background, rest) = if selected {
         (theme::RAISED, theme::WINDOW)
@@ -171,7 +189,122 @@ fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
     ])
     .height(layout::TRACK_ROW_HEIGHT)
     .style(theme::zone(background));
-    mouse_area(body).on_press(Message::ReorderStart(id)).into()
+    mouse_area(body)
+        .on_press(Message::ReorderStart(id))
+        .on_right_press(Message::SubTracks(SubTrackMessage::OpenTrackMenu(id)))
+        .into()
+}
+
+/// One line: the branch from the track, the name, mute and solo.
+fn sub_header<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    track: TrackId,
+    id: SubTrackId,
+) -> Element<'a, Message> {
+    let sub_track = &state.sub_tracks[&id];
+    let (background, rest) = if app.view.selected_sub_track == Some(id) {
+        (theme::RAISED, theme::WINDOW)
+    } else {
+        (theme::PANEL, theme::RAISED)
+    };
+    let bar_width = match state.tracks[&track].kind {
+        TrackKind::Audio => 4.0,
+        TrackKind::Instrument => KEY_BAR_WIDTH,
+    };
+    let color = Color {
+        a: SUB_BAR_ALPHA,
+        ..track_color(state, track)
+    };
+    let select = Message::SubTracks(SubTrackMessage::Select(id));
+    let name_color = if sub_track.mute {
+        theme::TEXT_MUTED
+    } else {
+        theme::TEXT
+    };
+    let name: Element<'_, Message> = match &app.view.renaming {
+        Some((RowKind::SubTrack(renaming), text)) if *renaming == id => {
+            rename_field("Sub-track name", text)
+        }
+        _ => mouse_area(clipped(
+            theme::body(sub_track.name.as_str())
+                .size(SUB_NAME_SIZE)
+                .color(name_color),
+        ))
+        .on_press(select.clone())
+        .on_double_click(Message::RenameStart(RowKind::SubTrack(id)))
+        .into(),
+    };
+    let line = |width: f32, height: f32| {
+        container(Space::new())
+            .width(width)
+            .height(height)
+            .style(theme::zone(BRANCH_COLOR))
+    };
+    let branch = column![
+        line(1.0, layout::SUB_TRACK_ROW_HEIGHT / 2.0),
+        line(BRANCH_WIDTH, 1.0)
+    ]
+    .width(SUB_NAME_X - BRANCH_X)
+    .height(Length::Fill);
+    let mixer = |mute, solo| {
+        Message::Edit(EditCommand::SubTrackSetMixer {
+            sub_track: id,
+            mute,
+            solo,
+        })
+    };
+    let buttons = row![
+        mute_solo_button(
+            "M",
+            sub_track.mute,
+            theme::MUTE,
+            rest,
+            mixer(Some(!sub_track.mute), None),
+        ),
+        mute_solo_button(
+            "S",
+            sub_track.solo,
+            theme::CYCLE,
+            rest,
+            mixer(None, Some(!sub_track.solo)),
+        ),
+    ]
+    .spacing(layout::TOGGLE_GAP);
+    let bar = container(Space::new())
+        .width(bar_width)
+        .height(Length::Fill)
+        .style(theme::zone(color));
+    let content = row![
+        bar,
+        Space::new().width(BRANCH_X - bar_width),
+        branch,
+        container(name).width(Length::Fill).center_y(Length::Fill),
+        container(buttons)
+            .padding(iced::Padding {
+                right: 8.0,
+                ..iced::Padding::ZERO
+            })
+            .center_y(Length::Fill),
+    ];
+    let body = container(content)
+        .height(layout::SUB_TRACK_ROW_HEIGHT)
+        .width(Length::Fill)
+        .style(theme::zone(background));
+    mouse_area(body)
+        .on_press(select)
+        .on_right_press(Message::SubTracks(SubTrackMessage::OpenMenu(id)))
+        .into()
+}
+
+fn rename_field<'a>(placeholder: &'static str, text: &str) -> Element<'a, Message> {
+    text_input(placeholder, text)
+        .on_input(Message::RenameChanged)
+        .on_submit(Message::RenameCommit)
+        .size(theme::BODY_SIZE)
+        .padding([0, 2])
+        .width(Length::Fill)
+        .into()
 }
 
 fn mixer_edit(
@@ -199,16 +332,12 @@ fn name_row<'a>(
 ) -> Element<'a, Message> {
     let track = &state.tracks[&id];
     let name: Element<'_, Message> = match &app.view.renaming {
-        Some((renaming, text)) if *renaming == id => text_input("Track name", text)
-            .on_input(Message::RenameChanged)
-            .on_submit(Message::RenameCommit)
-            .size(theme::BODY_SIZE)
-            .padding([0, 2])
-            .width(Length::Fill)
-            .into(),
+        Some((RowKind::Track(renaming), text)) if *renaming == id => {
+            rename_field("Track name", text)
+        }
         _ => mouse_area(clipped(theme::body(track.name.as_str())))
             .on_press(Message::ReorderStart(id))
-            .on_double_click(Message::RenameStart(id))
+            .on_double_click(Message::RenameStart(RowKind::Track(id)))
             .into(),
     };
     let armed = app.is_armed(id);
@@ -230,7 +359,21 @@ fn name_row<'a>(
         )
         .into()
     });
-    row![theme::icon(track_icon(state, id)), name]
+    // Only a track with sub-tracks can be folded.
+    let arrow: Option<Element<'_, Message>> = (!track.sub_tracks.is_empty()).then(|| {
+        let icon = if app.view.folded_tracks.contains(&id) {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+        mouse_area(theme::icon(icon).size(ARROW_SIZE).color(theme::TEXT_MUTED))
+            .on_press(Message::SubTracks(SubTrackMessage::ToggleFold(id)))
+            .into()
+    });
+    row![]
+        .extend(arrow)
+        .push(theme::icon(track_icon(state, id)))
+        .push(name)
         .extend(arm)
         .push(mute_solo_button(
             "M",

@@ -936,6 +936,7 @@ fn resize_handle<'a>(app: &App, narrow: bool) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
+    use crate::arrange_rows::Lane;
     use daw_model::{
         ClipId, GainParams, MidiNote, NoteId, PPQN, PlacementId, StockDevice, Tick, TrackKind,
     };
@@ -981,7 +982,7 @@ mod tests {
         send(
             app,
             Message::PencilClick {
-                track,
+                lane: Lane::main(track),
                 tick: Tick(0),
             },
         );

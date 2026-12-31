@@ -1,5 +1,7 @@
 //! What the timeline paints: the grid, the placements and the overlay on top.
 
+use std::collections::BTreeSet;
+
 use daw_model::{Clip, PartNumber, frames_to_project_samples};
 
 use crate::track_style::{UNPLAYED_COLOR, part_colors};
@@ -12,21 +14,25 @@ impl Timeline<'_> {
         let Some(state) = self.state() else {
             return;
         };
-        let scroll_y = self.viewport().scroll_y_px;
-        let first_row = (scroll_y / TRACK_ROW_HEIGHT) as usize;
-        let visible = ((size.height - RULER_HEIGHT) / TRACK_ROW_HEIGHT).ceil() as usize + 1;
-        let visible_rows = state
-            .track_order
+        let view = self.viewport();
+        let rows = self.rows.rows();
+        let first = self.rows.nearest_row(view.scroll_y_px).unwrap_or(0);
+        let visible_rows = rows
             .iter()
-            .enumerate()
-            .skip(first_row)
-            .take(visible);
-        for (row, &track) in visible_rows.clone() {
-            let top = RULER_HEIGHT + row as f32 * TRACK_ROW_HEIGHT - scroll_y;
-            if self.app.view.selected_track == Some(track) {
+            .skip(first)
+            .take_while(|row| ArrangeRows::screen_y(view, row.top) < size.height);
+        // One row is lit: the selected sub-track's, or else the selected track's.
+        let selected = self
+            .app
+            .view
+            .selected_sub_track
+            .map(RowKind::SubTrack)
+            .or(self.app.view.selected_track.map(RowKind::Track));
+        for row in visible_rows.clone() {
+            if selected == Some(row.kind) {
                 frame.fill_rectangle(
-                    Point::new(0.0, top),
-                    Size::new(size.width, TRACK_ROW_HEIGHT - 1.0),
+                    Point::new(0.0, ArrangeRows::screen_y(view, row.top)),
+                    Size::new(size.width, row.height - 1.0),
                     theme::WINDOW,
                 );
             }
@@ -50,9 +56,9 @@ impl Timeline<'_> {
             );
             frame.stroke(&path, Stroke::default().with_width(1.0).with_color(color));
         }
-        for (row, &track) in visible_rows {
-            let top = RULER_HEIGHT + row as f32 * TRACK_ROW_HEIGHT - scroll_y;
-            let y = top + TRACK_ROW_HEIGHT - 0.5;
+        for row in visible_rows {
+            let top = ArrangeRows::screen_y(view, row.top);
+            let y = top + row.height - 0.5;
             let line = Path::line(Point::new(0.0, y), Point::new(size.width, y));
             frame.stroke(
                 &line,
@@ -60,6 +66,9 @@ impl Timeline<'_> {
                     .with_width(1.0)
                     .with_color(theme::SUBTLE_LINE),
             );
+            let RowKind::Track(track) = row.kind else {
+                continue;
+            };
             let sources = bus_source_names(state, track);
             let hint_top = top + 19.0;
             // Text is not cut at the canvas's edge, so a hint that does not fit would be painted
@@ -82,12 +91,6 @@ impl Timeline<'_> {
         let Some(state) = self.state() else {
             return;
         };
-        let rows: HashMap<TrackId, usize> = state
-            .track_order
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (*id, index))
-            .collect();
         let colors = track_colors(state);
         // Worked out once for each track, not once for each clip.
         let parts: HashMap<TrackId, PartColors> = state
@@ -95,7 +98,7 @@ impl Timeline<'_> {
             .iter()
             .map(|&id| (id, part_colors(state, id)))
             .collect();
-        let view = self.viewport();
+        let playing = rows_playing(state);
         let now = Instant::now();
         let fade_in_alpha = |id: &PlacementId| {
             self.app
@@ -105,43 +108,69 @@ impl Timeline<'_> {
                 .map_or(1.0, |fade| fade.progress(now))
         };
         for (id, placement) in &state.placements {
-            let Some(row) = rows.get(&placement.track) else {
+            let Some(shape) = self.shape(Lane::of(placement), placement.range) else {
                 continue;
             };
-            let alpha = fade_in_alpha(id);
-            let top = RULER_HEIGHT + *row as f32 * TRACK_ROW_HEIGHT - view.scroll_y_px + CLIP_TOP;
-            let x0 = view.tick_to_x(placement.range.start) + CLIP_INSET_X;
-            let x1 = (view.tick_to_x(placement.range.end) - CLIP_INSET_X).max(x0);
-            if x1 < 0.0 || x0 > size.width || top + CLIP_HEIGHT < RULER_HEIGHT || top > size.height
+            if shape.x1 < 0.0
+                || shape.x0 > size.width
+                || shape.top + shape.height < RULER_HEIGHT
+                || shape.top > size.height
             {
                 continue;
             }
             let selected = self.app.view.selected_placement == Some(*id)
                 || self.app.view.selected_placements.contains(id);
-            let color = colors[&placement.track];
-            let place = (x0, x1, top);
-            self.draw_clip(
-                frame,
-                state,
-                placement,
-                place,
-                size.width,
-                Look {
-                    color,
-                    parts: &parts[&placement.track],
-                    selected,
-                    alpha,
-                },
-            );
-            if let Some(title) = clip_title(state, placement) {
-                let is_empty = matches!(state.clips.get(&placement.clip), Some(Clip::Empty(_)));
-                let ink = if selected && !is_empty {
-                    TEXT_ON_COLOR
-                } else {
-                    theme::TEXT
-                };
-                draw_clip_label(frame, title, place, with_alpha(ink, alpha));
-            }
+            let look = Look {
+                color: colors[&placement.track],
+                parts: &parts[&placement.track],
+                selected,
+                alpha: fade_in_alpha(id) * silence(&playing, placement),
+            };
+            self.draw_named_clip(frame, state, placement, shape, size.width, look);
+        }
+    }
+
+    /// Where a clip of `range` on `lane` is drawn, or `None` for a lane that is gone.
+    fn shape(&self, lane: Lane, range: TickRange) -> Option<ClipShape> {
+        let slot = self.rows.slot(lane)?;
+        let (top, height) = if slot.strip {
+            (slot.top, slot.height)
+        } else {
+            (slot.top + CLIP_TOP, slot.height - CLIP_ROW_GAP)
+        };
+        let view = self.viewport();
+        let x0 = view.tick_to_x(range.start) + CLIP_INSET_X;
+        Some(ClipShape {
+            x0,
+            x1: (view.tick_to_x(range.end) - CLIP_INSET_X).max(x0),
+            top: ArrangeRows::screen_y(view, top),
+            height,
+            strip: slot.strip,
+        })
+    }
+
+    /// A clip with its name, unless it is a strip.
+    fn draw_named_clip(
+        &self,
+        frame: &mut canvas::Frame,
+        state: &ProjectState,
+        placement: &Placement,
+        shape: ClipShape,
+        canvas_width: f32,
+        look: Look<'_>,
+    ) {
+        self.draw_clip(frame, state, placement, shape, canvas_width, look);
+        if shape.strip {
+            return;
+        }
+        if let Some(title) = clip_title(state, placement) {
+            let is_empty = matches!(state.clips.get(&placement.clip), Some(Clip::Empty(_)));
+            let ink = if look.selected && !is_empty {
+                TEXT_ON_COLOR
+            } else {
+                theme::TEXT
+            };
+            draw_clip_label(frame, title, shape, with_alpha(ink, look.alpha));
         }
     }
 
@@ -151,10 +180,11 @@ impl Timeline<'_> {
         frame: &mut canvas::Frame,
         state: &ProjectState,
         placement: &Placement,
-        (x0, x1, top): (f32, f32, f32),
+        shape: ClipShape,
         canvas_width: f32,
         look: Look<'_>,
     ) {
+        let ClipShape { x0, x1, top, .. } = shape;
         let Look {
             color,
             parts,
@@ -163,9 +193,14 @@ impl Timeline<'_> {
         } = look;
         let body = Path::rounded_rectangle(
             Point::new(x0, top),
-            Size::new(x1 - x0, CLIP_HEIGHT),
-            CLIP_RADIUS.into(),
+            Size::new(x1 - x0, shape.height),
+            shape.radius().into(),
         );
+        if shape.strip {
+            let strength = if selected { 1.0 } else { STRIP_ALPHA };
+            frame.fill(&body, with_alpha(color, strength * alpha));
+            return;
+        }
         if matches!(state.clips.get(&placement.clip), Some(Clip::Empty(_))) {
             draw_empty_clip_body(frame, &body, selected, alpha);
             return;
@@ -184,7 +219,7 @@ impl Timeline<'_> {
         };
         frame.fill(&body, with_alpha(if solid { color } else { dim }, alpha));
         let wave = with_alpha(if solid { TEXT_ON_COLOR } else { color }, alpha);
-        self.draw_waveform(frame, state, placement, (x0, x1, top), canvas_width, wave);
+        self.draw_waveform(frame, state, placement, shape, canvas_width, wave);
         let note_color = |part| {
             if solid {
                 return wave;
@@ -192,11 +227,11 @@ impl Timeline<'_> {
             let color = parts.get(&part).copied().unwrap_or(UNPLAYED_COLOR);
             with_alpha(color, alpha)
         };
-        self.draw_notes(frame, state, placement, (x0, x1, top), note_color);
+        self.draw_notes(frame, state, placement, shape, note_color);
         if midi.is_some() && !selected {
             frame.fill_rectangle(
                 Point::new(x0 + 2.0, top),
-                Size::new((x1 - x0 - 4.0).max(0.0), MIDI_EDGE_HEIGHT),
+                Size::new((x1 - x0 - 4.0).max(0.0), shape.edge_height()),
                 with_alpha(color, alpha),
             );
         }
@@ -206,7 +241,7 @@ impl Timeline<'_> {
                     x: x0.max(0.0),
                     y: top,
                     width: (x1 - x0.max(0.0)).max(0.0),
-                    height: CLIP_NAME_HEIGHT,
+                    height: shape.name_height(),
                 },
                 |frame| frame.fill(&body, with_alpha(color, alpha)),
             );
@@ -227,7 +262,6 @@ impl Timeline<'_> {
         };
         let colors = track_colors(state);
         let now = Instant::now();
-        let view = self.viewport();
         for fade in &self.app.clip_fades {
             let ClipFadeKind::Out {
                 placement,
@@ -236,22 +270,10 @@ impl Timeline<'_> {
             else {
                 continue;
             };
-            let row = state
-                .track_order
-                .iter()
-                .position(|track| *track == placement.track);
-            let Some(row) = row else {
+            let Some(shape) = self.shape(Lane::of(placement), placement.range) else {
                 continue;
             };
-            let top = self.row_top(row) + CLIP_TOP;
-            let x0 = view.tick_to_x(placement.range.start) + CLIP_INSET_X;
-            let x1 = (view.tick_to_x(placement.range.end) - CLIP_INSET_X).max(x0);
-            let area = Rectangle {
-                x: x0,
-                y: top,
-                width: x1 - x0,
-                height: CLIP_HEIGHT,
-            };
+            let area = shape.bounds();
             let parts = part_colors(state, placement.track);
             let look = Look {
                 color: colors[&placement.track],
@@ -260,15 +282,15 @@ impl Timeline<'_> {
                 alpha: 1.0,
             };
             shrunk(frame, area, exit_scale(fade.seconds(now)), |frame| {
-                self.draw_clip(frame, state, placement, (x0, x1, top), size.width, look);
-                if let Some(title) = clip_title(state, placement) {
+                self.draw_clip(frame, state, placement, shape, size.width, look);
+                if let Some(title) = clip_title(state, placement).filter(|_| !shape.strip) {
                     let ink = if *selected {
                         TEXT_ON_COLOR
                     } else {
                         theme::TEXT
                     };
                     // Not `draw_clip_label`: a clip inside a clip would lose the scale.
-                    frame.fill_text(clip_label_text(title, x0, top, ink));
+                    frame.fill_text(clip_label_text(title, shape, ink));
                 }
             });
         }
@@ -287,15 +309,11 @@ impl Timeline<'_> {
         let Some(placement) = state.placements.get(&id) else {
             return;
         };
-        let Some(row) = state.track_order.iter().position(|t| *t == placement.track) else {
+        let Some(shape) = self.shape(Lane::of(placement), placement.range) else {
             return;
         };
-        let view = self.viewport();
-        let top = self.row_top(row) + CLIP_TOP;
-        let x0 = view.tick_to_x(placement.range.start) + CLIP_INSET_X;
-        let x1 = (view.tick_to_x(placement.range.end) - CLIP_INSET_X).max(x0);
-        draw_grip(frame, Edge::Start, x0, x1, top, theme::TEXT);
-        draw_grip(frame, Edge::End, x0, x1, top, theme::TEXT);
+        draw_grip(frame, Edge::Start, shape.bounds(), theme::TEXT);
+        draw_grip(frame, Edge::End, shape.bounds(), theme::TEXT);
     }
 
     /// The notes of a MIDI clip, under its name.
@@ -304,17 +322,18 @@ impl Timeline<'_> {
         frame: &mut canvas::Frame,
         state: &ProjectState,
         placement: &Placement,
-        (x0, x1, top): (f32, f32, f32),
+        shape: ClipShape,
         color: impl Fn(PartNumber) -> Color,
     ) {
+        let ClipShape { x0, x1, top, .. } = shape;
         let Some(clip) = state.clips.get(&placement.clip).and_then(Clip::as_midi) else {
             return;
         };
         let area = Rectangle {
             x: x0,
-            y: top + CLIP_NAME_HEIGHT,
+            y: top + shape.name_height(),
             width: x1 - x0,
-            height: CLIP_CONTENT_HEIGHT,
+            height: shape.content_height(),
         };
         let offset = Tick(placement.source_offset_ticks);
         let visible = Tick(placement.range.length());
@@ -328,17 +347,22 @@ impl Timeline<'_> {
             let x = view.tick_to_x(Tick(placement.range.start.0 + pass.at));
             frame.fill_rectangle(
                 Point::new(x, area.y),
-                Size::new(LOOP_LINE_WIDTH, top + CLIP_HEIGHT - area.y),
+                Size::new(LOOP_LINE_WIDTH, top + shape.height - area.y),
                 line,
             );
         }
     }
 
-    /// Over a row that cannot take the dragged clip: the lane in red, the clip under the
-    /// pointer, and why.
-    /// The top of the row at `index`, which may be the empty one after the last track.
-    fn row_top(&self, index: usize) -> f32 {
-        RULER_HEIGHT + index as f32 * TRACK_ROW_HEIGHT - self.viewport().scroll_y_px
+    /// The top and height on the canvas of the row that holds `lane`. Without a lane, those of
+    /// the empty row after the last track.
+    fn row_box(&self, lane: Option<Lane>) -> (f32, f32) {
+        let row = lane
+            .and_then(|lane| self.rows.slot(lane))
+            .map(|slot| self.rows.rows()[slot.row]);
+        let (top, height) = row.map_or((self.rows.height(), TRACK_ROW_HEIGHT), |row| {
+            (row.top, row.height)
+        });
+        (ArrangeRows::screen_y(self.viewport(), top), height)
     }
 
     /// What a drag out of the library would do here: the area that makes a new track, and
@@ -352,16 +376,13 @@ impl Timeline<'_> {
             return;
         }
         let drop = self.app.timeline_drop();
-        let rows = state.track_order.len();
-        let row_of = |track: TrackId| state.track_order.iter().position(|id| *id == track);
-
         let lit = matches!(
             drop,
-            Some(TimelineDrop::KitTrack | TimelineDrop::AudioClip { track: None, .. })
+            Some(TimelineDrop::KitTrack | TimelineDrop::AudioClip { lane: None, .. })
         );
         let ink = if lit { theme::TEXT } else { theme::TEXT_MUTED };
-        let top = self.row_top(rows);
-        let area = lane_of(size, top);
+        let (top, height) = self.row_box(None);
+        let area = lane_of(size, top, height);
         frame.fill(
             &area,
             with_alpha(theme::RAISED, if lit { 1.0 } else { 0.5 }),
@@ -382,19 +403,15 @@ impl Timeline<'_> {
         });
 
         match drop {
-            Some(TimelineDrop::AudioClip { track, start }) => {
-                let row = track.and_then(row_of).unwrap_or(rows);
-                let color = track.map_or(theme::TEXT_MUTED, |track| track_color(state, track));
-                self.draw_dropped_clip(frame, size, state, start, self.row_top(row), color);
+            Some(TimelineDrop::AudioClip { lane, start }) => {
+                let color = lane.map_or(theme::TEXT_MUTED, |lane| track_color(state, lane.track));
+                self.draw_dropped_clip(frame, size, state, start, self.row_box(lane), color);
             }
             Some(TimelineDrop::Refused { track }) => {
-                let Some(row) = row_of(track) else {
-                    return;
-                };
-                let top = self.row_top(row);
+                let (top, height) = self.row_box(Some(Lane::main(track)));
                 let x = drag.timeline_pointer().map_or(0.0, |at| at.x);
-                draw_refused_lane(frame, size, top);
-                draw_reason(frame, size, top, x, AUDIO_ON_INSTRUMENT);
+                draw_refused_lane(frame, size, top, height);
+                draw_reason(frame, size, top + height, x, AUDIO_ON_INSTRUMENT);
             }
             Some(TimelineDrop::KitTrack) | None => {}
         }
@@ -407,7 +424,7 @@ impl Timeline<'_> {
         size: Size,
         state: &ProjectState,
         start: Tick,
-        top: f32,
+        (top, height): (f32, f32),
         color: Color,
     ) {
         let seconds = self.app.browser.drag.dragged_seconds().unwrap_or(0.0);
@@ -424,7 +441,7 @@ impl Timeline<'_> {
         let width = (view.tick_to_x(extent.end) - x).max(CLIP_INSET_X);
         let ghost = Path::rounded_rectangle(
             Point::new(x, top + CLIP_TOP),
-            Size::new(width, CLIP_HEIGHT),
+            Size::new(width, height - CLIP_ROW_GAP),
             CLIP_RADIUS.into(),
         );
         frame.fill(&ghost, with_alpha(color, GHOST_ALPHA));
@@ -436,22 +453,27 @@ impl Timeline<'_> {
     }
 
     fn draw_refused_drop(&self, frame: &mut canvas::Frame, size: Size, input: &OverlayInput) {
-        let Some(Drag::Placement { id, grab_offset }) = input.drag else {
+        let Some(Drag::Placement {
+            id,
+            grab_offset,
+            origin,
+            ..
+        }) = input.drag
+        else {
             return;
         };
         let (Some(state), Some(pointer)) = (self.state(), input.hover) else {
             return;
         };
         let view = self.viewport();
-        let Some(row) = row_for_y(state, view, pointer.y) else {
+        let Some(lane) = self.drop_lane(pointer.y, origin) else {
             return;
         };
-        let track = state.track_order[row];
-        let Some(reason) = drop_refusal(state, id, track) else {
+        let Some(reason) = drop_refusal(state, id, lane.track) else {
             return;
         };
-        let top = self.row_top(row);
-        draw_refused_lane(frame, size, top);
+        let (top, height) = self.row_box(Some(lane));
+        draw_refused_lane(frame, size, top, height);
 
         let placement = &state.placements[&id];
         let width = view.tick_to_x(placement.range.end) - view.tick_to_x(placement.range.start);
@@ -459,12 +481,79 @@ impl Timeline<'_> {
         let x = view.tick_to_x(start);
         let ghost = Path::rounded_rectangle(
             Point::new(x, top + CLIP_TOP),
-            Size::new(width, CLIP_HEIGHT),
+            Size::new(width, height - CLIP_ROW_GAP),
             CLIP_RADIUS.into(),
         );
         let color = track_color(state, placement.track);
         frame.fill(&ghost, with_alpha(color, GHOST_ALPHA));
-        draw_reason(frame, size, top, x, reason);
+        draw_reason(frame, size, top + height, x, reason);
+    }
+
+    /// While a clip is over another row than the one it came from: that row tinted, the clip
+    /// outlined, and a faint copy where it was.
+    fn draw_drag_marks(&self, frame: &mut canvas::Frame, size: Size, input: &OverlayInput) {
+        let Some(Drag::Placement {
+            id,
+            origin,
+            origin_start,
+            ..
+        }) = input.drag
+        else {
+            return;
+        };
+        let Some(state) = self.state() else {
+            return;
+        };
+        let Some(placement) = state.placements.get(&id) else {
+            return;
+        };
+        let lane = Lane::of(placement);
+        if lane == origin {
+            return;
+        }
+        let color = track_color(state, placement.track);
+        let parts = part_colors(state, placement.track);
+        let (top, height) = self.row_box(Some(lane));
+        frame.fill_rectangle(
+            Point::new(0.0, top),
+            Size::new(size.width, height - 1.0),
+            with_alpha(color, TARGET_TINT_ALPHA),
+        );
+        let mut left = placement.clone();
+        left.track = origin.track;
+        left.sub_track = origin.sub_track;
+        left.range = TickRange {
+            start: origin_start,
+            end: Tick(origin_start.0 + placement.range.length()),
+        };
+        if let Some(shape) = self.shape(origin, left.range) {
+            let look = Look {
+                color: track_color(state, origin.track),
+                parts: &part_colors(state, origin.track),
+                selected: false,
+                alpha: LEFT_BEHIND_ALPHA,
+            };
+            self.draw_named_clip(frame, state, &left, shape, size.width, look);
+        }
+        // Again on top of the tint.
+        if let Some(shape) = self.shape(lane, placement.range) {
+            let look = Look {
+                color,
+                parts: &parts,
+                selected: self.app.view.selected_placement == Some(id),
+                alpha: silence(&rows_playing(state), placement),
+            };
+            self.draw_named_clip(frame, state, placement, shape, size.width, look);
+            let bounds = shape.bounds();
+            let outline =
+                Path::rounded_rectangle(bounds.position(), bounds.size(), shape.radius().into());
+            frame.stroke(
+                &outline,
+                Stroke::default()
+                    .with_width(SELECTED_OUTLINE)
+                    .with_color(theme::TEXT),
+            );
+        }
     }
 
     fn draw_waveform(
@@ -472,10 +561,11 @@ impl Timeline<'_> {
         frame: &mut canvas::Frame,
         state: &ProjectState,
         placement: &Placement,
-        (x0, x1, top): (f32, f32, f32),
+        shape: ClipShape,
         canvas_width: f32,
         color: Color,
     ) {
+        let ClipShape { x0, x1, top, .. } = shape;
         let Some(clip) = state.clips.get(&placement.clip).and_then(Clip::as_audio) else {
             return;
         };
@@ -494,8 +584,8 @@ impl Timeline<'_> {
             .collect();
         let trim_end = clip.source_start + clip.source_length;
 
-        let half_height = CLIP_CONTENT_HEIGHT / 2.0;
-        let center_y = top + CLIP_NAME_HEIGHT + half_height;
+        let half_height = shape.content_height() / 2.0;
+        let center_y = top + shape.name_height() + half_height;
         // Bars are anchored to the clip's left edge so they do not shimmer while scrolling.
         let first_bar = ((x0.max(0.0) - x0) / WAVE_BAR_STEP).floor() as i32;
         let last_bar = ((x1.min(canvas_width) - x0) / WAVE_BAR_STEP).ceil() as i32;
@@ -553,6 +643,7 @@ impl Timeline<'_> {
         };
         let view = self.viewport();
         // Under the ruler, which covers the top of a line that has scrolled up.
+        self.draw_drag_marks(frame, size, input);
         self.draw_edge_lines(frame, state, input);
         draw_selection_box(frame, input.drag);
         self.draw_cut(frame, input);
@@ -652,7 +743,7 @@ impl Timeline<'_> {
                 let Some(hover) = input.hover.filter(|_| self.app.view.tool == Tool::Cut) else {
                     return;
                 };
-                if hover.y < RULER_HEIGHT || self.track_under(hover.y).is_none() {
+                if hover.y < RULER_HEIGHT || self.row_under(hover.y).is_none() {
                     return;
                 }
                 (
@@ -662,14 +753,15 @@ impl Timeline<'_> {
                 )
             }
         };
-        let (Some(first), Some(last)) =
-            (self.row_for_y(y_a.min(y_b)), self.row_for_y(y_a.max(y_b)))
-        else {
+        let (Some(first), Some(last)) = (
+            self.nearest_row(y_a.min(y_b)),
+            self.nearest_row(y_a.max(y_b)),
+        ) else {
             return;
         };
         let view = self.viewport();
-        let top = RULER_HEIGHT + first as f32 * TRACK_ROW_HEIGHT - view.scroll_y_px;
-        let bottom = RULER_HEIGHT + (last + 1) as f32 * TRACK_ROW_HEIGHT - view.scroll_y_px;
+        let top = ArrangeRows::screen_y(view, self.rows.rows()[first].top);
+        let bottom = ArrangeRows::screen_y(view, self.rows.rows()[last].bottom());
         let x = view.tick_to_x(tick);
         frame.fill_rectangle(
             Point::new(x - CUT_LINE_WIDTH / 2.0, top),
@@ -684,7 +776,7 @@ impl Timeline<'_> {
                 continue;
             };
             let outline =
-                Path::rounded_rectangle(bounds.position(), bounds.size(), CLIP_RADIUS.into());
+                Path::rounded_rectangle(bounds.position(), bounds.size(), SHORT_CLIP_RADIUS.into());
             frame.stroke(
                 &outline,
                 Stroke::default().with_width(1.5).with_color(theme::TEXT),
@@ -695,20 +787,7 @@ impl Timeline<'_> {
     /// Where a placement is drawn, without the scroll clipping.
     fn placement_bounds(&self, state: &ProjectState, id: PlacementId) -> Option<Rectangle> {
         let placement = state.placements.get(&id)?;
-        let row = state
-            .track_order
-            .iter()
-            .position(|track| *track == placement.track)?;
-        let view = self.viewport();
-        let top = RULER_HEIGHT + row as f32 * TRACK_ROW_HEIGHT - view.scroll_y_px + CLIP_TOP;
-        let x0 = view.tick_to_x(placement.range.start) + CLIP_INSET_X;
-        let x1 = (view.tick_to_x(placement.range.end) - CLIP_INSET_X).max(x0);
-        Some(Rectangle {
-            x: x0,
-            y: top,
-            width: x1 - x0,
-            height: CLIP_HEIGHT,
-        })
+        Some(self.shape(Lane::of(placement), placement.range)?.bounds())
     }
 
     /// While an edge is dragged: a dashed outline of how far the placement can grow, the
@@ -759,8 +838,8 @@ impl Timeline<'_> {
         let ghost_x1 = (view.tick_to_x(extent.end) - CLIP_INSET_X).max(ghost_x0);
         let ghost = Path::rounded_rectangle(
             Point::new(ghost_x0, bounds.y),
-            Size::new(ghost_x1 - ghost_x0, CLIP_HEIGHT),
-            CLIP_RADIUS.into(),
+            Size::new(ghost_x1 - ghost_x0, bounds.height),
+            CLIP_RADIUS.min(bounds.height / 4.0).into(),
         );
         frame.stroke(
             &ghost,
@@ -781,14 +860,7 @@ impl Timeline<'_> {
         };
         let at_limit = !matches!(clip, Clip::Midi(_)) && edge_tick.0.abs_diff(limit_tick.0) <= 1;
         let color = if at_limit { theme::CYCLE } else { theme::TEXT };
-        draw_grip(
-            frame,
-            edge,
-            bounds.x,
-            bounds.x + bounds.width,
-            bounds.y,
-            color,
-        );
+        draw_grip(frame, edge, bounds, color);
 
         // The tag sits inside the clip, on the inner side of the moving edge: the ruler above
         // holds the bar numbers, and the dragged edge should stay in plain view.
@@ -798,7 +870,7 @@ impl Timeline<'_> {
             Edge::End => edge_x - TAG_GAP - TAG_WIDTH,
         };
         let tag_x = unclamped_x.clamp(0.0, (frame.width() - TAG_WIDTH).max(0.0));
-        let tag_y = bounds.y + (CLIP_HEIGHT - TAG_HEIGHT) / 2.0;
+        let tag_y = bounds.y + (bounds.height - TAG_HEIGHT) / 2.0;
         let tag = Path::rounded_rectangle(
             Point::new(tag_x, tag_y),
             Size::new(TAG_WIDTH, TAG_HEIGHT),
@@ -818,17 +890,17 @@ impl Timeline<'_> {
 
 /// `color` with its opacity scaled by `alpha`, for a clip that is fading.
 /// A row of the timeline as a rounded box.
-fn lane_of(size: Size, top: f32) -> Path {
+fn lane_of(size: Size, top: f32, height: f32) -> Path {
     Path::rounded_rectangle(
         Point::new(0.5, top + 0.5),
-        Size::new(size.width - 1.0, TRACK_ROW_HEIGHT - 2.0),
+        Size::new(size.width - 1.0, height - 2.0),
         CLIP_RADIUS.into(),
     )
 }
 
 /// Marks the row at `top` as one that will not take the drop.
-fn draw_refused_lane(frame: &mut canvas::Frame, size: Size, top: f32) {
-    let lane = lane_of(size, top);
+fn draw_refused_lane(frame: &mut canvas::Frame, size: Size, top: f32, height: f32) {
+    let lane = lane_of(size, top, height);
     frame.fill(&lane, with_alpha(theme::RECORD, 0.16));
     frame.stroke(
         &lane,
@@ -837,10 +909,10 @@ fn draw_refused_lane(frame: &mut canvas::Frame, size: Size, top: f32) {
 }
 
 /// The box under a refused row that says why, at `x` where the drop would have gone.
-fn draw_reason(frame: &mut canvas::Frame, size: Size, top: f32, x: f32, reason: &str) {
+fn draw_reason(frame: &mut canvas::Frame, size: Size, bottom: f32, x: f32, reason: &str) {
     let position = Point::new(
         x.clamp(0.0, (size.width - REFUSAL_SIZE.width).max(0.0)),
-        top + TRACK_ROW_HEIGHT + 4.0,
+        bottom + 4.0,
     );
     let message_box = Path::rounded_rectangle(position, REFUSAL_SIZE, CLIP_RADIUS.into());
     frame.fill(&message_box, theme::RAISED);
@@ -892,6 +964,82 @@ fn draw_empty_clip_body(frame: &mut canvas::Frame, body: &Path, selected: bool, 
     );
 }
 
+/// Where one clip is drawn, on the canvas.
+#[derive(Clone, Copy)]
+struct ClipShape {
+    x0: f32,
+    x1: f32,
+    top: f32,
+    height: f32,
+    /// A strip of a folded track: no name and nothing in it.
+    strip: bool,
+}
+
+impl ClipShape {
+    fn is_short(self) -> bool {
+        self.height < SHORT_CLIP
+    }
+
+    fn name_height(self) -> f32 {
+        if self.is_short() {
+            SHORT_CLIP_NAME_HEIGHT
+        } else {
+            CLIP_NAME_HEIGHT
+        }
+    }
+
+    fn content_height(self) -> f32 {
+        self.height - self.name_height() - CLIP_BOTTOM_MARGIN
+    }
+
+    fn radius(self) -> f32 {
+        if self.strip {
+            STRIP_RADIUS
+        } else if self.is_short() {
+            SHORT_CLIP_RADIUS
+        } else {
+            CLIP_RADIUS
+        }
+    }
+
+    fn edge_height(self) -> f32 {
+        if self.is_short() {
+            SHORT_MIDI_EDGE_HEIGHT
+        } else {
+            MIDI_EDGE_HEIGHT
+        }
+    }
+
+    fn bounds(self) -> Rectangle {
+        Rectangle {
+            x: self.x0,
+            y: self.top,
+            width: self.x1 - self.x0,
+            height: self.height,
+        }
+    }
+}
+
+/// The rows that play, for each track that has sub-tracks.
+type PlayingRows = HashMap<TrackId, BTreeSet<Option<SubTrackId>>>;
+
+fn rows_playing(state: &ProjectState) -> PlayingRows {
+    state
+        .tracks
+        .iter()
+        .filter(|(_, track)| !track.sub_tracks.is_empty())
+        .map(|(id, _)| (*id, state.rows_playing(*id)))
+        .collect()
+}
+
+/// How faint `placement` is drawn because its row does not play.
+fn silence(playing: &PlayingRows, placement: &Placement) -> f32 {
+    let silent = playing
+        .get(&placement.track)
+        .is_some_and(|rows| !rows.contains(&placement.sub_track));
+    if silent { SILENT_ALPHA } else { 1.0 }
+}
+
 /// How one clip is drawn.
 #[derive(Clone, Copy)]
 struct Look<'a> {
@@ -913,32 +1061,33 @@ fn clip_title(state: &ProjectState, placement: &Placement) -> Option<String> {
     })
 }
 
-fn clip_label_text(content: String, x0: f32, top: f32, color: Color) -> Text {
+fn clip_label_text(content: String, shape: ClipShape, color: Color) -> Text {
+    let (down, size) = if shape.is_short() {
+        (1.0, SHORT_CLIP_NAME_SIZE)
+    } else {
+        (4.0, theme::SMALL_SIZE)
+    };
     Text {
         content,
-        position: Point::new(x0.max(0.0) + 6.0, top + 4.0),
+        position: Point::new(shape.x0.max(0.0) + 6.0, shape.top + down),
         color,
-        size: theme::SMALL_SIZE.into(),
+        size: size.into(),
         font: theme::BODY_FONT,
         ..Text::default()
     }
 }
 
 /// The clip's name at its top left, cut off at the clip's edge.
-fn draw_clip_label(
-    frame: &mut canvas::Frame,
-    title: String,
-    (x0, x1, top): (f32, f32, f32),
-    color: Color,
-) {
+fn draw_clip_label(frame: &mut canvas::Frame, title: String, shape: ClipShape, color: Color) {
+    let left = shape.x0.max(0.0);
     let clip_bounds = Rectangle {
-        x: x0.max(0.0),
-        y: top,
-        width: (x1 - x0.max(0.0)).max(0.0),
-        height: CLIP_HEIGHT,
+        x: left,
+        y: shape.top,
+        width: (shape.x1 - left).max(0.0),
+        height: shape.height,
     };
     frame.with_clip(clip_bounds, |frame| {
-        frame.fill_text(clip_label_text(title, x0, top, color));
+        frame.fill_text(clip_label_text(title, shape, color));
     });
 }
 
@@ -957,15 +1106,16 @@ fn draw_selection_box(frame: &mut canvas::Frame, drag: Option<Drag>) {
     );
 }
 
-fn draw_grip(frame: &mut canvas::Frame, edge: Edge, x0: f32, x1: f32, top: f32, color: Color) {
-    let width = GRIP_WIDTH.min((x1 - x0) / 3.0);
+fn draw_grip(frame: &mut canvas::Frame, edge: Edge, clip: Rectangle, color: Color) {
+    let width = GRIP_WIDTH.min(clip.width / 3.0);
     let x = match edge {
-        Edge::Start => x0,
-        Edge::End => x1 - width,
+        Edge::Start => clip.x,
+        Edge::End => clip.x + clip.width - width,
     };
+    let inset = GRIP_INSET_Y.min(clip.height / 4.0);
     let grip = Path::rounded_rectangle(
-        Point::new(x, top + GRIP_INSET_Y),
-        Size::new(width, CLIP_HEIGHT - 2.0 * GRIP_INSET_Y),
+        Point::new(x, clip.y + inset),
+        Size::new(width, clip.height - 2.0 * inset),
         Radius::new(width / 2.0),
     );
     frame.fill(&grip, Color { a: 0.85, ..color });

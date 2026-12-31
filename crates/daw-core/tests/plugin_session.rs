@@ -350,6 +350,7 @@ fn an_export_leaves_plugins_out_and_says_so(plugins: &'static TestPlugins) {
             track,
             start: daw_model::Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     session.save().unwrap();
@@ -396,6 +397,7 @@ fn a_plugin_generator_is_silent(plugins: &'static TestPlugins) {
             track,
             start: daw_model::Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     session.save().unwrap();

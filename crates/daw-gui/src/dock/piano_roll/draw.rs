@@ -29,6 +29,10 @@ const OUTSIDE_NOTE_ALPHA: f32 = 0.4;
 const REPEAT_NOTE_ALPHA: f32 = 0.6;
 /// The notes of the instruments not being written for.
 const FAINT_NOTE_ALPHA: f32 = 0.42;
+/// The notes of a clip that plays at the same time as the edited one.
+const OUTLINE_ALPHA: f32 = 0.65;
+/// The ruler bar of such a clip.
+const OUTLINED_BAR_ALPHA: f32 = 0.55;
 const LOOP_LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.6);
 const LOOP_LINE_WIDTH: f32 = 1.0;
 const CLIP_BAR_HEIGHT: f32 = 3.0;
@@ -127,6 +131,21 @@ fn first_kit<'a>(state: &'a ProjectState, device: &DeviceId) -> Option<&'a DrumK
             DeviceKind::Stock(_) | DeviceKind::External(_) => return None,
         }
     }
+}
+
+/// Where a note's block is, or `None` when it is off the grid.
+fn note_area(axes: &RollAxes, note: &MidiNote) -> Option<Rectangle> {
+    let (left, right, top, bottom) = axes.note_bounds(note);
+    let off_screen = right < KEYS_WIDTH
+        || left > axes.size.width
+        || bottom < RULER_HEIGHT
+        || top > axes.size.height - LANE_HEIGHT;
+    (!off_screen).then(|| Rectangle {
+        x: left,
+        y: top,
+        width: (right - left - 1.0).max(1.0),
+        height: bottom - top - 1.0,
+    })
 }
 
 /// The colour of the instrument that plays `part`; grey for a part nothing plays.
@@ -232,9 +251,11 @@ impl PianoRoll<'_> {
         ));
     }
 
-    /// The edited clip and the others on its track, the edited one last so it paints over.
+    /// The edited clip and the others on its track: the outlined ones first, so they are
+    /// under everything, and the edited one last so it paints over.
     fn clips_on_track(&self) -> Vec<ShownClip<'_>> {
         let mut clips = self.neighbours();
+        clips.sort_by_key(|clip| !self.is_outlined(clip));
         clips.push(self.shown.clone());
         clips
     }
@@ -265,7 +286,11 @@ impl PianoRoll<'_> {
 
     /// A thin white line wherever a clip starts again.
     fn draw_loop_lines(&self, frame: &mut canvas::Frame, axes: &RollAxes) {
+        // An outlined clip's lines would look like repeats of the edited one.
         for clip in self.clips_on_track() {
+            if self.is_outlined(&clip) {
+                continue;
+            }
             for (origin, ticks) in clip.passes().skip(1) {
                 let x = axes.project_tick_to_x(origin + ticks.start.cast_signed());
                 if x > axes.size.width {
@@ -291,6 +316,11 @@ impl PianoRoll<'_> {
             let to = column(axes, clip.range.end.0) - 1.0;
             let fill = if clip.placement == self.shown.placement {
                 theme::TEXT
+            } else if self.is_outlined(&clip) {
+                Color {
+                    a: OUTLINED_BAR_ALPHA,
+                    ..color
+                }
             } else {
                 color
             };
@@ -349,11 +379,14 @@ impl PianoRoll<'_> {
             return;
         };
         let rows = instruments::rows(session.state(), self.shown.track);
-        // The other instruments' notes go under the ones being edited.
+        // Outlines and the other instruments' notes go under the ones being edited.
         for clip in self.clips_on_track() {
             self.draw_faint_notes(frame, axes, &clip, &rows);
         }
         for clip in self.clips_on_track() {
+            if self.is_outlined(&clip) {
+                continue;
+            }
             let edited = clip.placement == self.shown.placement;
             let selected = self.selected_in(&clip);
             // The edited clip, when it plays only once, also shows the notes it leaves out.
@@ -404,14 +437,16 @@ impl PianoRoll<'_> {
                 }
                 // In All only the selected notes are outlined and show their velocity.
                 let picked = notes.filter(|(id, ..)| selected.contains(id));
-                self.draw_outlines(frame, &axes, picked.clone().map(|(_, note, _)| note));
+                let outlines = picked.clone().map(|(_, note, _)| (note, theme::TEXT));
+                self.draw_outlines(frame, &axes, outlines);
                 let stems = picked.map(|(_, note, color)| (note, color));
                 self.draw_stems(frame, &axes, stems);
             }
         }
     }
 
-    /// The notes of `clip` that are not edited: see-through, with no names or stems.
+    /// The notes of `clip` that are not edited, with no names or stems: see-through, or only
+    /// outlined when the clip plays at the same time as the edited one.
     fn draw_faint_notes(
         &self,
         frame: &mut canvas::Frame,
@@ -421,6 +456,12 @@ impl PianoRoll<'_> {
     ) {
         let edited = clip.placement == self.shown.placement;
         let shows_unplayed = edited && !clip.looped();
+        let outlined = self.is_outlined(clip);
+        let base_alpha = if outlined {
+            OUTLINE_ALPHA
+        } else {
+            FAINT_NOTE_ALPHA
+        };
         for (index, (origin, played)) in clip.passes().enumerate() {
             let axes = RollAxes { origin, ..*axes };
             if axes.tick_to_x(played.start) > axes.size.width {
@@ -432,7 +473,7 @@ impl PianoRoll<'_> {
                 } else {
                     number == clip.part
                 };
-                if solid {
+                if solid && !outlined {
                     continue;
                 }
                 let color = part_color(rows, Some(number));
@@ -456,34 +497,39 @@ impl PianoRoll<'_> {
                         drawn.length = Tick(end.min(played.end) - start);
                     }
                     let fill = Color {
-                        a: alpha * FAINT_NOTE_ALPHA,
+                        a: alpha * base_alpha,
                         ..color
                     };
                     Some((drawn, fill))
                 });
-                self.draw_note_blocks(frame, &axes, notes, false);
+                if outlined {
+                    self.draw_outlines(frame, &axes, notes);
+                } else {
+                    self.draw_note_blocks(frame, &axes, notes, false);
+                }
             }
         }
     }
 
+    /// A 1 px line inside each note's edge.
     fn draw_outlines(
         &self,
         frame: &mut canvas::Frame,
         axes: &RollAxes,
-        notes: impl Iterator<Item = MidiNote>,
+        notes: impl Iterator<Item = (MidiNote, Color)>,
     ) {
-        frame.with_clip(grid_area(axes.size), |frame| {
-            for note in notes {
-                let (left, right, top, bottom) = axes.note_bounds(&note);
+        let size = axes.size;
+        frame.with_clip(grid_area(size), |frame| {
+            for (note, color) in notes {
+                let Some(area) = note_area(axes, &note) else {
+                    continue;
+                };
                 let body = Path::rounded_rectangle(
-                    Point::new(left, top),
-                    Size::new((right - left - 1.0).max(1.0), bottom - top - 1.0),
+                    Point::new(area.x + 0.5, area.y + 0.5),
+                    Size::new((area.width - 1.0).max(0.0), area.height - 1.0),
                     2.0.into(),
                 );
-                frame.stroke(
-                    &body,
-                    Stroke::default().with_width(1.0).with_color(theme::TEXT),
-                );
+                frame.stroke(&body, Stroke::default().with_width(1.0).with_color(color));
             }
         });
     }
@@ -502,7 +548,7 @@ impl PianoRoll<'_> {
             let scale = exit_scale(fade.seconds(now));
             let color = part_color(&rows, Some(*part));
             for shown in self.clips_on_track() {
-                if shown.clip_id != *clip {
+                if shown.clip_id != *clip || self.is_outlined(&shown) {
                     continue;
                 }
                 let unplayed_too = shown.placement == self.shown.placement && !shown.looped();
@@ -558,25 +604,15 @@ impl PianoRoll<'_> {
         let size = axes.size;
         frame.with_clip(grid_area(size), |frame| {
             for (note, fill) in notes {
-                let (left, right, top, bottom) = axes.note_bounds(&note);
-                let off_screen = right < KEYS_WIDTH
-                    || left > size.width
-                    || bottom < RULER_HEIGHT
-                    || top > size.height - LANE_HEIGHT;
-                if off_screen {
+                let Some(area) = note_area(axes, &note) else {
                     continue;
-                }
-                let width = (right - left - 1.0).max(1.0);
-                let body = Path::rounded_rectangle(
-                    Point::new(left, top),
-                    Size::new(width, bottom - top - 1.0),
-                    2.0.into(),
-                );
+                };
+                let body = Path::rounded_rectangle(area.position(), area.size(), 2.0.into());
                 frame.fill(&body, fill);
-                if named && width >= NAMED_NOTE_WIDTH && axes.row_height >= NAMED_ROW_HEIGHT {
+                if named && area.width >= NAMED_NOTE_WIDTH && axes.row_height >= NAMED_ROW_HEIGHT {
                     frame.fill_text(small_text(
                         key_name(note.pitch),
-                        Point::new(left.max(KEYS_WIDTH) + 4.0, top + 1.0),
+                        Point::new(area.x.max(KEYS_WIDTH) + 4.0, area.y + 1.0),
                         theme::TEXT_ON_COLOR,
                     ));
                 }

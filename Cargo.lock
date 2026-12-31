@@ -873,7 +873,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "daw-audio"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "assert_no_alloc",
  "audio_thread_priority",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "daw-clap-test-plugin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "daw-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "assert_no_alloc",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "daw-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "daw-audio",
  "daw-clap-test-plugin",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "daw-dsp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "daw-math",
  "daw-model",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "daw-gui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "daw-core",
  "daw-math",
@@ -981,11 +981,11 @@ dependencies = [
 
 [[package]]
 name = "daw-math"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "daw-model"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "daw-math",
  "imbl",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "daw-plugin-host"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "assert_no_alloc",
  "clack-extensions",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "daw-test-plugins"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "daw-clap-test-plugin",
  "daw-model",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "daw-vst3"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "assert_no_alloc",
  "daw-vst3-test-plugin",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "daw-vst3-test-plugin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "libloading",
  "serde_json",

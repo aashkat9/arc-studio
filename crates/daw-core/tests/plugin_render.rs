@@ -69,6 +69,7 @@ impl Setup {
                 track,
                 start: Tick(0),
                 end: None,
+                sub_track: None,
             })
             .unwrap();
         track
@@ -263,6 +264,7 @@ fn a_synth_note_is_heard_and_its_release_is_not_cut(plugins: &'static TestPlugin
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
 
@@ -461,6 +463,7 @@ fn a_render_gives_overlapping_notes_to_a_plugin_that_tells_them_apart() {
                 track,
                 start,
                 end: None,
+                sub_track: None,
             });
         }
 

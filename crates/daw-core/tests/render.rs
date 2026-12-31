@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use common::project_path;
 use daw_core::{
     ActionResult, CoreError, ProcessKind, RenderOptions, Session, render_mixdown,
-    render_mixdown_cancellable,
+    render_mixdown_cancellable, spread_overlaps,
 };
 use daw_model::{
     ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, GainParam, GainParams,
@@ -99,6 +99,7 @@ fn mix_project(dir: &TempDir) -> Session {
                 track,
                 start: Tick(start),
                 end: None,
+                sub_track: None,
             })
             .unwrap();
     }
@@ -222,6 +223,7 @@ fn synth_project(dir: &TempDir) -> Session {
             track: keys,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     let synth = session.state().tracks[&keys].device_chain[0];
@@ -312,6 +314,7 @@ fn tone_on_new_track(session: &mut Session) -> (TrackId, daw_model::PlacementId)
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         },
     ));
     (track, placement)
@@ -373,6 +376,58 @@ fn a_cut_of_a_resampled_file_joins_to_the_sample_at_any_position() {
         assert_eq!(whole, cut, "a cut at tick {at} changed the audio");
         assert!(session.undo().unwrap());
     }
+}
+
+#[test]
+fn spreading_overlapping_clips_leaves_the_audio_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let mut session = Session::create(
+        &project_path(&dir, "demo.arc"),
+        48_000,
+        120.0,
+        ProcessKind::Cli,
+    )
+    .unwrap();
+    let (track, first) = tone_on_new_track(&mut session);
+    let clip = session.state().placements[&first].clip;
+    for start in [120, 240] {
+        session
+            .apply(EditCommand::PlacementAdd {
+                clip,
+                track,
+                start: Tick(start),
+                end: None,
+                sub_track: None,
+            })
+            .unwrap();
+    }
+    let before = render_to_samples(&session, &dir, "before.wav");
+    let spread = spread_overlaps(session.state(), track);
+    assert_eq!(spread.new_rows.len(), 2);
+
+    let rows: Vec<_> = spread
+        .new_rows
+        .iter()
+        .map(|_| {
+            let command = EditCommand::SubTrackAdd { track, name: None };
+            daw_model::SubTrackId::new(created(&mut session, command))
+        })
+        .collect();
+    for (placement, row) in spread.moves {
+        let daw_core::SpreadRow::New(index) = row else {
+            panic!("the track had no sub-track");
+        };
+        session
+            .apply(EditCommand::PlacementMove {
+                placement,
+                start: session.state().placements[&placement].range.start,
+                track: Some(track),
+                sub_track: Some(rows[index]),
+            })
+            .unwrap();
+    }
+
+    assert_eq!(render_to_samples(&session, &dir, "after.wav"), before);
 }
 
 #[test]
@@ -502,6 +557,7 @@ fn an_empty_placement_renders_silence() {
             track: silent_track,
             start: Tick(0),
             end: Tick(3_840),
+            sub_track: None,
         })
         .unwrap();
     let with_empty = render_to_samples(&session, &dir, "with_empty.wav");

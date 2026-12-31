@@ -247,6 +247,7 @@ mod tests {
                 track,
                 start: Tick(0),
                 end: None,
+                sub_track: None,
             })
             .unwrap();
         let before = session.state().clone();

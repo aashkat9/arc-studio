@@ -948,8 +948,17 @@ fn placement_view(state: &ProjectState, id: PlacementId) -> Element<'_, Message>
                 placement: id,
                 start,
                 track: Some(track),
+                sub_track: placement.sub_track.filter(|_| track == placement.track),
             })
         }),
+        // Only a clip on a sub-track says which row it is on.
+        match placement
+            .sub_track
+            .and_then(|sub_track| state.sub_tracks.get(&sub_track))
+        {
+            Some(sub_track) => property_row("Row", long_value(&sub_track.name)),
+            None => Space::new().into(),
+        },
         property_row(
             "Start",
             value(bar_beat_sixteenth(signatures, placement.range.start).to_string())

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- Projects from 0.2.2 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 14).arc`.
+- Sub-tracks: a track can have extra rows of clips under it, each with its own mute and solo, all playing through the track's devices. Add, rename, move and delete them from the header's right-click menu, drag clips between rows, and fold the rows away.
+- **Move Overlapping Clips to Sub-Tracks** in the track menu gives overlapping clips rows of their own, and the track sounds the same afterwards. **Mute All Sub-Tracks** leaves only the main row.
+- In the piano roll, a clip that plays at the same time as the one you are editing shows its notes as outlines.
+- Changed: a plain click in the piano roll no longer switches to a clip that overlaps the edited one. Ctrl+click on one of its outlined notes does.
+- `arc sub-track` does the same from the command line, and `--sub-track` on the `arc place` commands puts a clip on a row.
+- Building from source on Linux now needs the [wild](https://github.com/wild-linker/wild) linker.
+
 ## 0.2.2
 
 - The piano roll has a list of the track's instruments beside the keys. Switch with a click, a number key or Ctrl+click on a faint note, mute or solo an instrument, or edit them all together with **All**. The list narrows to colours and numbers.

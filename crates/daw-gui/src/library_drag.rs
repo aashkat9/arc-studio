@@ -11,10 +11,11 @@ use iced::widget::{Space, container, text};
 use iced::{Element, Padding, Point, Task};
 
 use crate::app::{App, Message};
+use crate::arrange_rows::{ArrangeRows, Lane};
 use crate::browser::{BrowserMessage, Cursor};
 use crate::layout::RULER_HEIGHT;
 use crate::theme;
-use crate::timeline_hit::{dragged_tick, track_under};
+use crate::timeline_hit::dragged_tick;
 use crate::timeline_math::effective_snap;
 
 /// How far the pointer moves with the button held before a press becomes a drag.
@@ -42,7 +43,7 @@ pub enum DropTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineDrop {
     /// A sound becomes a clip on `track`, or on a new audio track for `None`.
-    AudioClip { track: Option<TrackId>, start: Tick },
+    AudioClip { lane: Option<Lane>, start: Tick },
     /// A sound over an instrument track, which plays only MIDI.
     Refused { track: TrackId },
     /// A kit becomes a new Drum Kit track.
@@ -282,11 +283,19 @@ impl App {
             return None;
         }
         let state = self.session.as_ref()?.state();
-        let track = track_under(state, &self.view.viewport, at.y);
+        let rows = self.arrange_rows();
+        let under = rows
+            .row_at(ArrangeRows::content_y(&self.view.viewport, at.y))
+            .map(|index| rows.rows()[index]);
         if matches!(row, Cursor::Folder(_) | Cursor::UserFolder(_)) {
-            return track.is_none().then_some(TimelineDrop::KitTrack);
+            return under.is_none().then_some(TimelineDrop::KitTrack);
         }
-        let instrument = track.filter(|id| {
+        // A row that holds no clips takes nothing.
+        let lane = match under {
+            Some(row) => Some(row.lane?),
+            None => None,
+        };
+        let instrument = lane.map(|lane| lane.track).filter(|id| {
             state
                 .tracks
                 .get(id)
@@ -297,7 +306,7 @@ impl App {
         }
         let snap = effective_snap(self.view.snap.effective(), self.browser.drag.alt);
         let start = dragged_tick(&state.time_signatures, &self.view.viewport, at.x, 0, snap);
-        Some(TimelineDrop::AudioClip { track, start })
+        Some(TimelineDrop::AudioClip { lane, start })
     }
 
     /// Drops a dragged row, or else clicks the row if the pointer is still on it.
@@ -350,8 +359,8 @@ impl App {
                     self.fill_pad(device, note, path);
                 } else if let Some((device, note)) = layers {
                     self.add_layer(device, note, path);
-                } else if let Some(TimelineDrop::AudioClip { track, start }) = on_timeline {
-                    self.import_audio_to(path, track, start);
+                } else if let Some(TimelineDrop::AudioClip { lane, start }) = on_timeline {
+                    self.import_audio_to(path, lane, start);
                 }
             }
             row @ (Cursor::Folder(_) | Cursor::UserFolder(_)) => {
@@ -441,6 +450,7 @@ pub fn layer(app: &App) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod tests {
+    use daw_model::EditCommand;
     use std::fs;
 
     use daw_model::{ProjectState, TrackId};
@@ -725,6 +735,29 @@ mod tests {
         drop_on_timeline(&mut app, &folder, at);
         assert_eq!(placements(&app), [(track, exact)]);
         assert_ne!(exact, Tick(0));
+    }
+
+    #[test]
+    fn a_sound_dropped_on_a_sub_track_row_goes_to_that_row() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, folder) = app_with_library(&dir);
+        let track = app
+            .add_track_of(TrackKind::Audio, "Audio".to_owned())
+            .unwrap();
+        app.apply_edit(EditCommand::SubTrackAdd { track, name: None })
+            .unwrap();
+        let row = state(&app).tracks[&track].sub_tracks[0];
+        // Below the track's row, in the middle of the 28 px one under it.
+        let at = Point::new(0.0, RULER_HEIGHT + TRACK_ROW_HEIGHT + 14.0);
+
+        drop_on_timeline(&mut app, &folder, at);
+
+        let placed: Vec<_> = state(&app)
+            .placements
+            .values()
+            .map(|p| p.sub_track)
+            .collect();
+        assert_eq!(placed, [Some(row)]);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod drum;
 mod midi;
 mod placement;
 mod recording;
+mod sub_track;
 mod track;
 
 pub(crate) use device::track_of;
@@ -64,6 +65,10 @@ use placement::duplicate_placement;
 use placement::move_placement;
 use placement::resize_placement;
 use placement::split_placements;
+use sub_track::add_sub_track;
+use sub_track::move_sub_track;
+use sub_track::remove_sub_track;
+use sub_track::sub_track_mut;
 use track::add_send;
 use track::move_track;
 use track::remove_send;
@@ -147,6 +152,24 @@ pub(crate) fn execute(
         }
         EditCommand::TrackSetInput { track, input } => track_mut(state, track)?.input = input,
         EditCommand::TrackSetMonitor { track, mode } => track_mut(state, track)?.monitor = mode,
+        EditCommand::SubTrackAdd { track, name } => return add_sub_track(state, track, name),
+        EditCommand::SubTrackRemove { sub_track } => remove_sub_track(state, sub_track)?,
+        EditCommand::SubTrackMove { sub_track, index } => {
+            move_sub_track(state, sub_track, index)?;
+        }
+        EditCommand::SubTrackRename { sub_track, name } => {
+            let name = non_empty(name)?;
+            sub_track_mut(state, sub_track)?.name = name;
+        }
+        EditCommand::SubTrackSetMixer {
+            sub_track,
+            mute,
+            solo,
+        } => {
+            let row = sub_track_mut(state, sub_track)?;
+            row.mute = mute.unwrap_or(row.mute);
+            row.solo = solo.unwrap_or(row.solo);
+        }
         EditCommand::MasterSetMixer { gain_db, mute } => {
             if let Some(value) = gain_db {
                 state.master.gain_db = clamp("gain_db", value, GAIN_DB_RANGE)?;
@@ -323,12 +346,14 @@ pub(crate) fn execute(
             track,
             start,
             end,
-        } => return add_placement(state, clip, track, start, end),
+            sub_track,
+        } => return add_placement(state, clip, (track, sub_track), start, end),
         EditCommand::PlacementMove {
             placement,
             start,
             track,
-        } => move_placement(state, placement, start, track)?,
+            sub_track,
+        } => move_placement(state, placement, start, track, sub_track)?,
         EditCommand::PlacementRemove { placement } => {
             state
                 .placements
@@ -347,10 +372,14 @@ pub(crate) fn execute(
             placement,
             track,
             start,
-        } => return duplicate_placement(state, placement, track, start),
-        EditCommand::PlacementAddEmpty { track, start, end } => {
-            return add_empty_placement(state, track, start, end);
-        }
+            sub_track,
+        } => return duplicate_placement(state, placement, (track, sub_track), start),
+        EditCommand::PlacementAddEmpty {
+            track,
+            start,
+            end,
+            sub_track,
+        } => return add_empty_placement(state, (track, sub_track), start, end),
 
         EditCommand::DeviceInsert {
             target,

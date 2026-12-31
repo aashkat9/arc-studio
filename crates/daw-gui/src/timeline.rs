@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use daw_model::{
-    Placement, PlacementId, ProjectState, Tick, TickRange, TrackId, bar_beat_sixteenth, loop_passes,
+    Placement, PlacementId, ProjectState, SubTrackId, Tick, TickRange, TrackId, bar_beat_sixteenth,
+    loop_passes,
 };
 use iced::advanced::mouse::{Click, click::Kind};
 use iced::border::Radius;
@@ -15,14 +16,14 @@ use iced::widget::mouse_area;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse};
 
 use crate::app::{App, ClipFadeKind, Message};
+use crate::arrange_rows::{ArrangeRows, Lane, RowKind};
 use crate::layout::{LOOP_STRIP_HEIGHT, RULER_HEIGHT, TRACK_ROW_HEIGHT};
 use crate::library_drag::{DragMessage, TimelineDrop};
 use crate::theme;
 use crate::timeline_hit::{
     AUDIO_ON_INSTRUMENT, Edge, Hit, PLAYHEAD_HANDLE, dragged_tick, drop_refusal,
     edge_or_placement_hit, grab_offset, group_moves, loop_range, on_playhead_handle, placement_hit,
-    placements_crossed_by_cut, placements_in_box, resized_range, row_for_y, track_at_row,
-    track_under,
+    placements_crossed_by_cut, placements_in_box, resized_range,
 };
 use crate::timeline_math::{
     LineKind, Snap, Viewport, bucket_extent, effective_snap, exit_scale, full_extent, grid_lines,
@@ -35,11 +36,23 @@ use crate::wheel::{self, Wheel};
 
 /// How far the pointer must travel on the ruler before a double-click becomes a loop drag.
 const LOOP_DRAG_THRESHOLD_PX: f32 = 4.0;
-/// A clip is 3 px below the top of its row and 1 px inside its bar lines, so rows keep a gap.
+/// A clip is 3 px below the top of its row and 7 px shorter than it, and 1 px inside its bar
+/// lines, so rows keep a gap.
 const CLIP_TOP: f32 = 3.0;
-const CLIP_HEIGHT: f32 = TRACK_ROW_HEIGHT - 7.0;
+const CLIP_ROW_GAP: f32 = 7.0;
 const CLIP_INSET_X: f32 = 1.0;
+/// A clip shorter than this is on a sub-track: smaller name, radius and edge.
+const SHORT_CLIP: f32 = 30.0;
 const CLIP_RADIUS: f32 = 6.0;
+const SHORT_CLIP_RADIUS: f32 = 4.0;
+const STRIP_RADIUS: f32 = 2.0;
+/// A folded row's strips are drawn lighter than the track's color.
+const STRIP_ALPHA: f32 = 0.6;
+/// Clips on a row that does not play.
+const SILENT_ALPHA: f32 = 0.4;
+/// The row a dragged clip is over, and the copy it leaves behind.
+const TARGET_TINT_ALPHA: f32 = 0.14;
+const LEFT_BEHIND_ALPHA: f32 = 0.35;
 const LOOP_LINE_WIDTH: f32 = 1.0;
 const GRIP_WIDTH: f32 = 2.0;
 /// The edge line stops short of the clip's rounded corners.
@@ -53,12 +66,14 @@ const WAVE_BAR_STEP: f32 = 3.5;
 
 /// The waveform or the notes fill a clip below its name, down to a small margin.
 const CLIP_NAME_HEIGHT: f32 = 18.0;
+const SHORT_CLIP_NAME_HEIGHT: f32 = 12.0;
+const SHORT_CLIP_NAME_SIZE: f32 = 10.0;
 const CLIP_BOTTOM_MARGIN: f32 = 4.0;
-const CLIP_CONTENT_HEIGHT: f32 = CLIP_HEIGHT - CLIP_NAME_HEIGHT - CLIP_BOTTOM_MARGIN;
 const UNSELECTED_ALPHA: f32 = 0.24;
 /// Around a selected clip whose body stays dark.
 const SELECTED_OUTLINE: f32 = 1.5;
 const MIDI_EDGE_HEIGHT: f32 = 3.0;
+const SHORT_MIDI_EDGE_HEIGHT: f32 = 2.0;
 /// The dragged clip over a row that cannot take it.
 const GHOST_ALPHA: f32 = 0.4;
 /// The box saying why a row cannot take the dragged clip.
@@ -99,7 +114,9 @@ pub(crate) fn shrunk(
 const TEXT_ON_COLOR: Color = theme::TEXT_ON_COLOR;
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let canvas = Canvas::new(Timeline { app })
+    // Built here, so that a pointer move does not rebuild it.
+    let rows = app.arrange_rows();
+    let canvas = Canvas::new(Timeline { app, rows })
         .width(Length::Fill)
         .height(Length::Fill);
     // Always wrapped, so that a drag does not change the shape of the view. It only listens
@@ -115,6 +132,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
 struct Timeline<'a> {
     app: &'a App,
+    rows: ArrangeRows,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,7 +143,13 @@ enum Drag {
     /// `grab_offset` is how many ticks the pointer was after the playhead when it took hold.
     Playhead { grab_offset: i64, last: Tick },
     /// `grab_offset` is how many ticks after the placement's start the pointer took hold.
-    Placement { id: PlacementId, grab_offset: i64 },
+    /// `origin` and `origin_start` are where it was then.
+    Placement {
+        id: PlacementId,
+        grab_offset: i64,
+        origin: Lane,
+        origin_start: Tick,
+    },
     /// A press on one of the boxed placements: they all follow the pointer.
     Group {
         id: PlacementId,
@@ -166,12 +190,25 @@ impl Timeline<'_> {
         &self.app.view.viewport
     }
 
-    fn track_under(&self, y: f32) -> Option<TrackId> {
-        track_under(self.state()?, self.viewport(), y)
+    /// The row under the canvas's `y`, or `None` below the last one.
+    fn row_under(&self, y: f32) -> Option<usize> {
+        self.rows.row_at(ArrangeRows::content_y(self.viewport(), y))
+    }
+
+    /// Like [`Timeline::row_under`], but a pointer outside the rows gets the nearest end.
+    fn nearest_row(&self, y: f32) -> Option<usize> {
+        self.rows
+            .nearest_row(ArrangeRows::content_y(self.viewport(), y))
+    }
+
+    /// Where the clip dragged from `origin` goes with the pointer at `y`.
+    fn drop_lane(&self, y: f32, origin: Lane) -> Option<Lane> {
+        let y = ArrangeRows::content_y(self.viewport(), y);
+        self.rows.drop_lane(y, Some(origin))
     }
 
     fn placement_hit(&self, position: Point) -> Option<Hit> {
-        placement_hit(self.state()?, self.viewport(), position)
+        placement_hit(self.state()?, &self.rows, self.viewport(), position)
     }
 
     /// What the pointer would take hold of. The Pencil draws right up against a clip, so it
@@ -180,7 +217,7 @@ impl Timeline<'_> {
         if self.app.view.tool == Tool::Pencil {
             return self.placement_hit(position);
         }
-        edge_or_placement_hit(self.state()?, self.viewport(), position)
+        edge_or_placement_hit(self.state()?, &self.rows, self.viewport(), position)
     }
 
     /// The placement that shows its edge lines: the one being resized, or else the one under
@@ -196,13 +233,9 @@ impl Timeline<'_> {
         }
     }
 
-    fn row_for_y(&self, y: f32) -> Option<usize> {
-        row_for_y(self.state()?, self.viewport(), y)
-    }
-
     fn placements_crossed_by_cut(&self, tick: Tick, y_a: f32, y_b: f32) -> Vec<PlacementId> {
         self.state().map_or_else(Vec::new, |state| {
-            placements_crossed_by_cut(state, self.viewport(), tick, y_a, y_b)
+            placements_crossed_by_cut(state, &self.rows, self.viewport(), tick, y_a, y_b)
         })
     }
 
@@ -300,22 +333,29 @@ impl Timeline<'_> {
             });
             return Some(Action::capture());
         }
+        let origin = Lane::of(self.state()?.placements.get(&hit.id)?);
         state.drag = Some(Drag::Placement {
             id: hit.id,
             grab_offset,
+            origin,
+            origin_start: hit.start,
         });
         Some(Action::publish(Message::SelectPlacement(Some(hit.id))).and_capture())
     }
 
     fn empty_space_pressed(&self, position: Point, snap: Snap) -> Option<Action<Message>> {
-        let Some(track) = self.track_under(position.y) else {
+        // A folded track's empty space is its main row's.
+        let lane = self
+            .row_under(position.y)
+            .and_then(|row| self.rows.rows()[row].lane);
+        let Some(lane) = lane else {
             return Some(Action::publish(Message::SelectPlacement(None)).and_capture());
         };
         if self.app.view.tool == Tool::Pencil {
             let tick = self.snapped(position.x, snap);
-            return Some(Action::publish(Message::PencilClick { track, tick }).and_capture());
+            return Some(Action::publish(Message::PencilClick { lane, tick }).and_capture());
         }
-        Some(Action::publish(Message::SelectEmptyTrackSpace(track)).and_capture())
+        Some(Action::publish(Message::SelectEmptyTrackSpace(lane)).and_capture())
     }
 
     fn drag_moved_message(
@@ -387,13 +427,14 @@ impl Timeline<'_> {
                 moved,
             } => {
                 let start = self.dragged_tick(position.x, grab_offset, snap);
-                let row = self.row_for_y(position.y)?;
+                let row = self.nearest_row(position.y)?;
                 let project = self.state()?;
                 let selected = &self.app.view.selected_placements;
-                let moves = group_moves(project, selected, id, start, row);
-                let changes = moves.iter().any(|(id, start, track)| {
+                let origins = &self.app.drag_origins;
+                let moves = group_moves(project, &self.rows, selected, origins, id, start, row);
+                let changes = moves.iter().any(|(id, start, lane)| {
                     let held = project.placements.get(id);
-                    held.is_some_and(|p| p.range.start != *start || p.track != *track)
+                    held.is_some_and(|p| p.range.start != *start || Lane::of(p) != *lane)
                 });
                 if !changes {
                     return Some(Action::capture());
@@ -409,20 +450,26 @@ impl Timeline<'_> {
             }
             Drag::Box { from, .. } => {
                 state.drag = Some(Drag::Box { from, to: position });
-                let boxed = placements_in_box(self.state()?, self.viewport(), from, position);
+                let boxed =
+                    placements_in_box(self.state()?, &self.rows, self.viewport(), from, position);
                 Some(Action::publish(Message::SelectPlacements(boxed)).and_capture())
             }
-            Drag::Placement { id, grab_offset } => {
+            Drag::Placement {
+                id,
+                grab_offset,
+                origin,
+                ..
+            } => {
                 let start = self.dragged_tick(position.x, grab_offset, snap);
-                let track = track_at_row(self.state()?, self.viewport(), position.y)?;
-                if drop_refusal(self.state()?, id, track).is_some() {
+                let lane = self.drop_lane(position.y, origin)?;
+                if drop_refusal(self.state()?, id, lane.track).is_some() {
                     return Some(Action::request_redraw().and_capture());
                 }
                 Some(
                     Action::publish(Message::MovePlacement {
                         placement: id,
                         start,
-                        track,
+                        lane,
                     })
                     .and_capture(),
                 )
@@ -559,11 +606,11 @@ impl canvas::Program<Message> for Timeline<'_> {
         if matches!(self.app.timeline_drop(), Some(TimelineDrop::Refused { .. })) {
             return mouse::Interaction::NotAllowed;
         }
-        if let Some(Drag::Placement { id, .. }) = state.drag
+        if let Some(Drag::Placement { id, origin, .. }) = state.drag
             && let Some(position) = cursor.position_in(bounds)
             && let Some(project) = self.state()
-            && let Some(track) = track_at_row(project, self.viewport(), position.y)
-            && drop_refusal(project, id, track).is_some()
+            && let Some(lane) = self.drop_lane(position.y, origin)
+            && drop_refusal(project, id, lane.track).is_some()
         {
             return mouse::Interaction::NotAllowed;
         }

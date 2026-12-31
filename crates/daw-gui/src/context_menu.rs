@@ -1,7 +1,7 @@
 //! The menu opened at the pointer on an instrument row, a "No instrument" row, the piano
 //! roll's notes or a device's card. It sits over a catcher that closes it.
 
-use daw_model::{ChainId, DeviceId, PartNumber};
+use daw_model::{ChainId, DeviceId, PartNumber, SubTrackId, TrackId};
 use iced::widget::{Space, container, mouse_area, stack};
 use iced::{Element, Length, Padding, Point};
 
@@ -25,6 +25,10 @@ pub enum MenuSubject {
     Chain(ChainId),
     /// The + at the end of an open chain.
     AddTo(ChainId),
+    /// A track's header.
+    Track(TrackId),
+    /// A sub-track's header.
+    SubTrack(SubTrackId),
 }
 
 /// The open menu.

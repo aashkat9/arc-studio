@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 
-use daw_model::{ClipId, EditCommand, PartNumber, PlacementId, Tick, TrackId, TrackKind};
+use daw_model::{ClipId, EditCommand, PartNumber, PlacementId, Tick, TrackKind};
 use iced::Task;
 
 use crate::app::{App, Message};
+use crate::arrange_rows::Lane;
 use crate::dialogs::Dialog;
 use crate::file_dialog::{FileDialog, Purpose};
 
@@ -47,11 +48,11 @@ impl App {
             return;
         }
         let start = self.playhead();
-        self.import_audio_to(path, target, start);
+        self.import_audio_to(path, target.map(Lane::main), start);
     }
 
     /// Imports onto `target`, or onto a new audio track, as one undo step.
-    pub(crate) fn import_audio_to(&mut self, path: PathBuf, target: Option<TrackId>, start: Tick) {
+    pub(crate) fn import_audio_to(&mut self, path: PathBuf, target: Option<Lane>, start: Tick) {
         self.begin_gesture("Import audio".to_owned());
         if self.gesture.is_none() {
             return;
@@ -69,23 +70,24 @@ impl App {
     fn import_and_place(
         &mut self,
         path: PathBuf,
-        target: Option<TrackId>,
+        target: Option<Lane>,
         start: Tick,
     ) -> Option<PlacementId> {
         let clip = ClipId::new(self.apply_edit(EditCommand::ClipImport { path })?.created?);
-        let track = match target {
-            Some(track) => track,
-            None => self.add_default_track(TrackKind::Audio)?,
+        let lane = match target {
+            Some(lane) => lane,
+            None => Lane::main(self.add_default_track(TrackKind::Audio)?),
         };
-        self.place_at(clip, track, start)
+        self.place_at(clip, lane, start)
     }
 
-    fn place_at(&mut self, clip: ClipId, track: TrackId, start: Tick) -> Option<PlacementId> {
+    fn place_at(&mut self, clip: ClipId, lane: Lane, start: Tick) -> Option<PlacementId> {
         let applied = self.apply_edit(EditCommand::PlacementAdd {
             clip,
-            track,
+            track: lane.track,
             start,
             end: None,
+            sub_track: lane.sub_track,
         })?;
         applied.created.map(PlacementId::new)
     }
@@ -138,6 +140,6 @@ impl App {
             Some(track) => track,
             None => self.add_default_track(TrackKind::Instrument)?,
         };
-        self.place_at(clip, track, self.playhead())
+        self.place_at(clip, Lane::main(track), self.playhead())
     }
 }

@@ -72,6 +72,15 @@ impl App {
         {
             self.view.selected_placement = None;
         }
+        // Delete must not remove what is not highlighted, and a folded track shows no
+        // sub-track row.
+        if self.view.selected_sub_track.is_some_and(|sub_track| {
+            let track = state.track_of_sub_track(sub_track);
+            track != self.view.selected_track
+                || track.is_none_or(|track| self.view.folded_tracks.contains(&track))
+        }) {
+            self.view.selected_sub_track = None;
+        }
         self.view
             .selected_placements
             .retain(|placement| state.placements.contains_key(placement));
@@ -126,7 +135,7 @@ impl App {
     }
 
     /// Deletes the selected notes, or else the selected device, or else the selected placement,
-    /// or else the selected track.
+    /// or else the selected sub-track, or else the selected track.
     pub(crate) fn delete_selection(&mut self) {
         if self.delete_selected_notes() {
             return;
@@ -159,6 +168,11 @@ impl App {
         }
         if let Some(placement) = self.view.selected_placement {
             self.apply_edit(EditCommand::PlacementRemove { placement });
+            return;
+        }
+        // Before the track: only the sub-track's row is highlighted.
+        if let Some(sub_track) = self.view.selected_sub_track {
+            self.delete_sub_track(sub_track);
             return;
         }
         if let Some(track) = self.view.selected_track {
@@ -226,6 +240,7 @@ impl App {
             track,
             start,
             end: None,
+            sub_track: None,
         });
         if let Some(created) = applied.and_then(|applied| applied.created) {
             let created = daw_model::PlacementId::new(created);

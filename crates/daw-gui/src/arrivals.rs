@@ -249,6 +249,7 @@ pub(crate) fn layer(app: &App) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod tests {
+    use crate::arrange_rows::Lane;
     use daw_model::{ClipId, OutputTarget, PPQN, Tick, TrackKind};
     use tempfile::TempDir;
 
@@ -286,7 +287,7 @@ mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track: from,
+                lane: Lane::main(from),
                 tick: Tick(0),
             },
         );
@@ -316,7 +317,7 @@ mod tests {
             Message::MovePlacement {
                 placement,
                 start: Tick(0),
-                track,
+                lane: Lane::main(track),
             },
         );
         send(app, Message::EndGesture);
@@ -358,7 +359,7 @@ mod tests {
                 Message::MovePlacement {
                     placement,
                     start: Tick(0),
-                    track,
+                    lane: Lane::main(track),
                 },
             );
         }
@@ -376,6 +377,7 @@ mod tests {
                 placement,
                 start: Tick(0),
                 track: Some(plain),
+                sub_track: None,
             }),
         );
         assert!(app.arrival_text().is_some());
@@ -402,6 +404,7 @@ mod tests {
                 track: from,
                 start: Tick(8 * PPQN),
                 end: None,
+                sub_track: None,
             },
         );
         drag_to(&mut app, placement, plain);

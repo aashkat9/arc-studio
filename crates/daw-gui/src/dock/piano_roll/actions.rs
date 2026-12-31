@@ -781,6 +781,7 @@ fn set_command(clip: ClipId, id: NoteId, note: &MidiNote) -> EditCommand {
 
 #[cfg(test)]
 mod tests {
+    use crate::arrange_rows::Lane;
     use daw_model::{ClipId, EditCommand, MidiNote, PartNumber, PlacementId, Tick, TrackKind};
     use tempfile::TempDir;
 
@@ -818,7 +819,7 @@ mod tests {
         send(
             &mut app,
             Message::PencilClick {
-                track,
+                lane: Lane::main(track),
                 tick: Tick(0),
             },
         );
@@ -1079,6 +1080,7 @@ mod tests {
                 track,
                 start: Tick(8 * BAR),
                 end: None,
+                sub_track: None,
             }),
         );
         let lengths = |app: &App| {
@@ -1287,7 +1289,13 @@ mod tests {
         let part = Some(two);
         edit(&mut app, EditCommand::ChainSetPart { chain, part });
         let tick = Tick(0);
-        send(&mut app, Message::PencilClick { track, tick });
+        send(
+            &mut app,
+            Message::PencilClick {
+                lane: Lane::main(track),
+                tick,
+            },
+        );
         let clip = shown_clip(&app).unwrap().clip_id;
         let other = MidiNote {
             start: Tick(0),

@@ -279,7 +279,13 @@ impl AudioEngine {
 
     fn apply_transport(&mut self, command: TransportCommand) {
         match command {
-            TransportCommand::Play => self.playback.playing = true,
+            TransportCommand::Play => {
+                // A stopped graph may not have run since a row was muted.
+                if !self.playback.playing {
+                    self.playback.graph.snap_rows();
+                }
+                self.playback.playing = true;
+            }
             TransportCommand::Pause => {
                 self.end_recording();
                 self.playback.playing = false;

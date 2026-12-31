@@ -3,19 +3,22 @@
 source "$APP_SRC/packaging/brand.sh"
 
 pkgname=$APP_ID
-pkgver=0.2.2
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Digital audio workstation for Linux and Windows"
 arch=('x86_64')
 url="https://github.com/aashkat9/arc-studio"
 license=('GPL-3.0-only')
 depends=('alsa-lib' 'dbus' 'gcc-libs' 'glibc' 'libpipewire' 'libxkbcommon' 'vulkan-icd-loader' 'wayland')
-makedepends=('cargo' 'clang')
+makedepends=('cargo' 'clang' 'wild')
 options=('!lto' '!debug')
 
 build() {
   cd "$APP_SRC"
   export CARGO_TARGET_DIR="$srcdir/target"
+  # makepkg sets RUSTFLAGS, which replaces the flags in .cargo/config.toml.
+  RUSTFLAGS+=" -Clink-arg=--ld-path=wild"
+  export RUSTFLAGS
   cargo build --release --locked -p daw-gui -p daw-cli
 }
 
