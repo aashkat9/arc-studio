@@ -20,6 +20,11 @@ use super::{Listed, project_path, test_plugin, write_catalog};
 /// The level of the synth's note at velocity 127, on each side of a centred track.
 pub const NOTE: f32 = 0.25;
 
+/// Callbacks a note is held for. A note struck on an idle engine resets it, and it then plays
+/// silence until the plugins' tails are used up. How fast that goes depends on the machine, so
+/// this outlasts the engine's 3 s limit for it, about 71 callbacks.
+const HELD_BLOCKS: usize = 80;
+
 struct Bundles {
     clap: PathBuf,
     vst3: PathBuf,
@@ -179,7 +184,7 @@ impl Setup {
             .unwrap();
         let mut out = vec![0.0_f32; 4096];
         let mut peak = 0.0_f32;
-        for _ in 0..4 {
+        for _ in 0..HELD_BLOCKS {
             // Shown when a level is wrong: a plugin that failed says so here.
             let events = self.session.poll_audio().unwrap();
             if !events.is_empty() {
