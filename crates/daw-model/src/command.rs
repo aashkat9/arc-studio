@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AudioOutputSettings, AuditionNote, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
-    MonitorMode, NoteId, OutputTarget, ParamId, PartNumber, PlacementId, Tick, TickRange, TrackId,
-    TrackInput, TrackKind,
+    MonitorMode, NoteId, OutputTarget, ParamId, PartNumber, PlacementId, SubTrackId, Tick,
+    TickRange, TrackId, TrackInput, TrackKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +100,45 @@ pub enum EditCommand {
         track: TrackId,
         /// The monitor mode.
         mode: MonitorMode,
+    },
+    /// Adds a sub-track at the bottom of a track's rows.
+    SubTrackAdd {
+        /// The track.
+        track: TrackId,
+        #[serde(default)]
+        /// Its name. When left out, "Sub-track N" with the lowest N that no row of the
+        /// track has.
+        name: Option<String>,
+    },
+    /// Removes a sub-track with its placements. The clips stay in the project.
+    SubTrackRemove {
+        /// The sub-track.
+        sub_track: SubTrackId,
+    },
+    /// Reorders a sub-track within its track.
+    SubTrackMove {
+        /// The sub-track.
+        sub_track: SubTrackId,
+        /// Its new position among the track's sub-tracks, from 0.
+        index: usize,
+    },
+    /// Renames a sub-track.
+    SubTrackRename {
+        /// The sub-track.
+        sub_track: SubTrackId,
+        /// Its new name.
+        name: String,
+    },
+    /// Changes a sub-track's mute or solo. Values left out stay as they are.
+    SubTrackSetMixer {
+        /// The sub-track.
+        sub_track: SubTrackId,
+        #[serde(default)]
+        /// Whether the row is silenced.
+        mute: Option<bool>,
+        #[serde(default)]
+        /// Whether only soloed rows of the track are heard, this one among them.
+        solo: Option<bool>,
     },
     /// Changes the master fader or mute. Values left out stay as they are.
     MasterSetMixer {
@@ -359,8 +398,13 @@ pub enum EditCommand {
         #[serde(default)]
         /// Where it ends; the clip's own length when left out.
         end: Option<Tick>,
+        #[serde(default)]
+        /// A sub-track of the track; the main row when left out.
+        sub_track: Option<SubTrackId>,
     },
-    /// Keeps the placement's length. `track` defaults to the current track.
+    /// Keeps the placement's length. `track` defaults to the current track. With neither
+    /// `track` nor `sub_track` the row stays. Otherwise the row is `sub_track`, which must be
+    /// on the track, or the main row without one.
     PlacementMove {
         /// The placement to move.
         placement: PlacementId,
@@ -369,6 +413,9 @@ pub enum EditCommand {
         #[serde(default)]
         /// A new track, or `None` to stay.
         track: Option<TrackId>,
+        #[serde(default)]
+        /// A sub-track of the track it ends up on.
+        sub_track: Option<SubTrackId>,
     },
     /// Removes a placement.
     PlacementRemove {
@@ -403,6 +450,9 @@ pub enum EditCommand {
         track: TrackId,
         /// Where the copy starts.
         start: Tick,
+        #[serde(default)]
+        /// A sub-track of that track; the main row when left out.
+        sub_track: Option<SubTrackId>,
     },
     /// Creates an empty placeholder clip and places it.
     PlacementAddEmpty {
@@ -412,6 +462,9 @@ pub enum EditCommand {
         start: Tick,
         /// Where it ends.
         end: Tick,
+        #[serde(default)]
+        /// A sub-track of the track; the main row when left out.
+        sub_track: Option<SubTrackId>,
     },
 
     /// `index` defaults to the end of the chain.

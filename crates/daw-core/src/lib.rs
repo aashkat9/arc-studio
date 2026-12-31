@@ -10,6 +10,7 @@ mod error;
 mod integrity;
 mod library;
 mod media;
+mod overlaps;
 mod plugins;
 mod project;
 mod session;
@@ -33,6 +34,7 @@ pub use library::{
 };
 pub use media::midi_file::export_midi;
 pub use media::peaks::{PeakBucket, PeakLevel, Peaks, waveform_peaks, waveform_peaks_cached};
+pub use overlaps::{OverlapSpread, SpreadRow, apply_overlap_spread, spread_overlaps};
 pub use plugins::live::PluginSuspect;
 pub use plugins::states::MAX_STATE_BYTES;
 pub use plugins::{

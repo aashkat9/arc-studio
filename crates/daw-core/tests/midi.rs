@@ -97,6 +97,7 @@ fn place(session: &mut Session, clip: ClipId, track: TrackId, start: u64) -> Pla
             track,
             start: Tick(start),
             end: None,
+            sub_track: None,
         },
     ))
 }
@@ -249,6 +250,7 @@ fn missing_things_and_wrong_clip_kinds_are_reported() {
             track,
             start: Tick(0),
             end: Tick(960),
+            sub_track: None,
         },
     ));
     let empty_clip = session.state().placements[&empty].clip;
@@ -492,6 +494,7 @@ fn a_live_note_add_to_a_wrong_clip_changes_nothing_not_even_the_id_counter() {
             track,
             start: Tick(0),
             end: Tick(960),
+            sub_track: None,
         },
     );
     let placeholder = session.state().placements[&PlacementId::new(placeholder)].clip;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use daw_dsp::Ramp;
 use daw_math::{chain_pan_gains, db_to_gain, pan_gains};
-use daw_model::{ChainId, DeviceId, MonitorMode, TrackId, TrackInput};
+use daw_model::{ChainId, DeviceId, MonitorMode, SubTrackId, TrackId, TrackInput};
 
 use super::delay::DelayLine;
 use super::midi::MidiSchedule;
@@ -48,6 +48,9 @@ pub(crate) struct Node {
     /// The track this node is on, however deep in containers, or `None` on the master.
     pub(crate) track: Option<TrackId>,
     pub(crate) regions: Vec<ClipRegion>,
+    /// The mute of each row of the track, the main row first and the sub-tracks by ID. Only
+    /// the first piece of a track, which has the regions, holds any.
+    pub(crate) rows: Vec<RowGain>,
     /// What the track's MIDI clips play in the parts this node gets, in project time. Nodes
     /// that get the same parts share it.
     pub(crate) midi: Arc<MidiSchedule>,
@@ -79,6 +82,7 @@ impl Node {
             key,
             track: None,
             regions: Vec::new(),
+            rows: Vec::new(),
             midi: Arc::default(),
             chain,
             outputs: Vec::new(),
@@ -96,6 +100,13 @@ impl Node {
         }
     }
 
+    /// Ends every row's glide. A row nothing is heard through must not fade later instead.
+    pub(crate) fn snap_rows(&mut self) {
+        for row in &mut self.rows {
+            row.gain.snap();
+        }
+    }
+
     /// Whether the live input plays through this node instead of its clips.
     pub(crate) fn monitors_input(&self, playing: bool, recording: bool) -> bool {
         if self.input.is_none() {
@@ -107,6 +118,12 @@ impl Node {
             MonitorMode::Auto => self.armed && (!playing || recording),
         }
     }
+}
+
+/// Whether one row is heard: 1 or 0, or on its way between them.
+pub(crate) struct RowGain {
+    pub(crate) row: Option<SubTrackId>,
+    pub(crate) gain: Ramp,
 }
 
 /// A device in a node's chain.
@@ -135,4 +152,6 @@ pub(crate) struct ClipRegion {
     pub(crate) source: Arc<dyn AudioSource>,
     pub(crate) source_offset: u64,
     pub(crate) gain: f32,
+    /// Which of the node's `rows` it is on.
+    pub(crate) row: usize,
 }

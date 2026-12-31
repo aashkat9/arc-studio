@@ -20,10 +20,10 @@ use daw_audio::{
 use daw_dsp::{AudioBuffers, AudioProcessor, Event, ProcessConfig, ProcessContext};
 use daw_math::gain_to_db;
 use daw_model::{
-    AuditionNote, ClipId, DeviceCategory, DeviceId, DeviceKind, EqParam, ExternalDevice, GainParam,
-    GainParams, MidiController, MidiNote, MonitorMode, NoteId, NoteSupport, OutputTarget, ParamId,
-    ParametricEqParams, PluginFormat, PluginStateRef, StockDevice, SynthParams, Tick, TickRange,
-    TrackId, TrackInput, tick_to_sample,
+    AuditionNote, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EqParam,
+    ExternalDevice, GainParam, GainParams, MidiController, MidiNote, MonitorMode, NoteId,
+    NoteSupport, OutputTarget, ParamId, ParametricEqParams, PluginFormat, PluginStateRef,
+    StockDevice, SubTrackId, SynthParams, Tick, TickRange, TrackId, TrackInput, tick_to_sample,
 };
 
 const BLOCK: usize = 128;
@@ -1534,4 +1534,212 @@ fn playback_waits_while_a_long_tail_drains() {
     let rest = fill_left(&mut engine, 200);
     assert!(rest.iter().all(|sample| *sample == 0.0));
     assert!(controller.transport().position_samples > 48_000);
+}
+
+/// The frames a row takes to fade in or out, 20 ms.
+const ROW_FADE: usize = 960;
+
+/// One track with 0.25 on its main row and 0.5 on a sub-track, playing.
+struct RowRig {
+    project: TestProject,
+    track: TrackId,
+    row: SubTrackId,
+    controller: EngineController,
+    engine: AudioEngine,
+}
+
+impl RowRig {
+    fn new() -> Self {
+        let mut project = TestProject::new();
+        let track = project.add_track(OutputTarget::Master);
+        let row = project.add_sub_track(track);
+        project.place_audio(track, constant_audio(0.25, 48_000), 0, 2_000);
+        project.place_audio(track, constant_audio(0.5, 48_000), 0, 2_000);
+        project.move_last_to(row);
+        let (controller, engine) = start_synced(&project, QueueSizes::default());
+        Self {
+            project,
+            track,
+            row,
+            controller,
+            engine,
+        }
+    }
+
+    fn mute(&mut self, mute: bool) {
+        self.project.row(self.row).mute = mute;
+        self.sync();
+    }
+
+    fn sync(&mut self) {
+        self.controller
+            .sync(&self.project.state, &self.project.assets)
+            .unwrap();
+    }
+
+    fn fill(&mut self, blocks: usize) -> Vec<f32> {
+        let out = fill_left(&mut self.engine, blocks);
+        self.controller
+            .maintain(&self.project.state, &self.project.assets)
+            .unwrap();
+        out
+    }
+}
+
+/// Fails on a step between samples that a fade of 0.5 over 20 ms cannot make.
+fn assert_no_click(samples: &[f32]) {
+    for (frame, pair) in samples.windows(2).enumerate() {
+        let step = (pair[1] - pair[0]).abs();
+        assert!(step < 0.6 / ROW_FADE as f32, "a step of {step} at {frame}");
+    }
+}
+
+#[test]
+fn a_row_fades_out_and_in_without_touching_the_others() {
+    let mut rig = RowRig::new();
+    rig.controller.play();
+    let mut out = rig.fill(4);
+    assert_all_close(&out, &[0.75; 4 * BLOCK], 1e-6);
+
+    rig.mute(true);
+    let muted = rig.fill(10);
+    assert_all_close(&muted[ROW_FADE..], &[0.25; 10 * BLOCK - ROW_FADE], 1e-6);
+    out.extend(muted);
+
+    rig.mute(false);
+    let back = rig.fill(10);
+    assert_all_close(&back[ROW_FADE..], &[0.75; 10 * BLOCK - ROW_FADE], 1e-6);
+    out.extend(back);
+    assert_no_click(&out);
+}
+
+#[test]
+fn a_second_swap_continues_a_row_fade() {
+    let mut rig = RowRig::new();
+    rig.controller.play();
+    let mut out = rig.fill(4);
+    rig.mute(true);
+    out.extend(rig.fill(2));
+    rig.project.add_track(OutputTarget::Master);
+    rig.sync();
+    out.extend(rig.fill(10));
+
+    assert_no_click(&out);
+    assert!(out.windows(2).all(|pair| pair[1] <= pair[0] + 1e-6));
+    assert!((out[out.len() - 1] - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn removing_a_container_continues_a_row_fade() {
+    let mut rig = RowRig::new();
+    let target = DeviceTarget::Track(rig.track);
+    rig.project.add_device(rig.track, gain_device());
+    let (container, _) = rig.project.wrap(target, 0..1);
+    rig.sync();
+    rig.controller.play();
+    let mut out = rig.fill(4);
+    rig.mute(true);
+    out.extend(rig.fill(2));
+    rig.project.unwrap(target, container);
+    rig.sync();
+    out.extend(rig.fill(10));
+
+    assert_no_click(&out);
+    // The Gain device left on the track takes 3 dB off with its centred pan.
+    let rest = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!((out[out.len() - 1] - rest).abs() < 1e-6);
+}
+
+#[test]
+fn clips_of_one_row_follow_the_same_fade() {
+    let mut rig = RowRig::new();
+    // Starts at frame 1500, inside the twelfth block.
+    rig.project
+        .place_audio(rig.track, constant_audio(0.25, 48_000), 60, 2_000);
+    rig.project.move_last_to(rig.row);
+    rig.sync();
+    rig.controller.play();
+    rig.fill(10);
+    rig.mute(true);
+    let out = rig.fill(10);
+
+    let expected: Vec<f32> = (0..10 * BLOCK)
+        .map(|frame| {
+            let gain = 1.0 - ((frame + 1) as f32 / ROW_FADE as f32).min(1.0);
+            let row = if 10 * BLOCK + frame < 1_500 {
+                0.5
+            } else {
+                0.75
+            };
+            0.25 + row * gain
+        })
+        .collect();
+    assert_all_close(&out, &expected, 1e-4);
+}
+
+#[test]
+fn a_row_muted_while_paused_is_silent_from_the_first_sample() {
+    let mut rig = RowRig::new();
+    rig.controller.play();
+    rig.fill(2);
+    rig.controller.pause();
+    rig.fill(2);
+    rig.mute(true);
+    rig.controller.play();
+
+    assert_all_close(&rig.fill(2), &[0.25; 2 * BLOCK], 1e-6);
+}
+
+#[test]
+fn muting_a_midi_row_releases_it_and_unmuting_starts_its_notes_but_no_drum_hit() {
+    let mut project = TestProject::new();
+    let keys = project.add_track(OutputTarget::Master);
+    project.add_device(keys, StockDevice::Synth(Default::default()));
+    let drums = project.add_track(OutputTarget::Master);
+    project.add_drum_kit(drums, &[36], 100);
+    let rows = [keys, drums].map(|track| project.add_sub_track(track));
+    project.place_midi(keys, &[note(0, 4_000, 60)], &[cc(0, 64, 127)], 0, 4_000);
+    project.move_last_to(rows[0]);
+    project.place_midi(drums, &[note(0, 4_000, 36)], &[], 0, 4_000);
+    project.move_last_to(rows[1]);
+
+    let (mut controller, mut engine) = start(&project, QueueSizes::default());
+    let synth_log = MidiLog::default();
+    let drum_log = MidiLog::default();
+    let (synth, drum) = (Arc::clone(&synth_log), Arc::clone(&drum_log));
+    controller.set_processor_factory(move |device| match device {
+        StockDevice::DrumKit(_) => Box::new(MidiRecorder::new(&drum)),
+        _ => Box::new(MidiRecorder::new(&synth)),
+    });
+    controller.sync(&project.state, &project.assets).unwrap();
+    controller.play();
+    fill_left(&mut engine, 2);
+    let mut run = |project: &TestProject| {
+        controller.sync(&project.state, &project.assets).unwrap();
+        let before = synth_log.lock().unwrap().len();
+        fill_left(&mut engine, 2);
+        let events = synth_log.lock().unwrap()[before..].to_vec();
+        events
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect::<Vec<_>>()
+    };
+
+    for row in rows {
+        project.row(row).mute = true;
+    }
+    let muted = run(&project);
+    assert!(muted.contains(&off(60)), "{muted:?}");
+    assert!(muted.contains(&control(64, 0)), "{muted:?}");
+
+    let hits = drum_log.lock().unwrap().len();
+    for row in rows {
+        project.row(row).mute = false;
+    }
+    let unmuted = run(&project);
+    assert!(unmuted.contains(&on(60)), "{unmuted:?}");
+    let new_hits = drum_log.lock().unwrap()[hits..]
+        .iter()
+        .any(|(_, event)| matches!(event, Event::NoteOn { .. }));
+    assert!(!new_hits, "a drum hit started again");
 }

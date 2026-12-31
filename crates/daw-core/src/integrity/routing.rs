@@ -34,6 +34,9 @@ pub(super) fn check_tracks(state: &ProjectState, scope: &Scope) -> Result<(), Co
             ));
         }
     }
+    if scope.sub_tracks {
+        check_sub_tracks(state)?;
+    }
     scope.tracks.visit(&state.tracks, |id, track| {
         if let OutputTarget::Bus(bus) = track.output
             && !state.tracks.contains_key(&bus)
@@ -50,6 +53,28 @@ pub(super) fn check_tracks(state: &ProjectState, scope: &Scope) -> Result<(), Co
         }
         Ok(())
     })
+}
+
+/// Every sub-track is listed exactly once, by one track, and every listed one exists.
+fn check_sub_tracks(state: &ProjectState) -> Result<(), CoreError> {
+    let mut listed = BTreeSet::new();
+    for (track, found) in &state.tracks {
+        for row in &found.sub_tracks {
+            if !state.sub_tracks.contains_key(row) {
+                return Err(broken(format!(
+                    "track {track} lists missing sub-track {row}"
+                )));
+            }
+            if !listed.insert(*row) {
+                return Err(broken(format!("sub-track {row} is listed twice")));
+            }
+        }
+    }
+    // Everything listed exists and is listed once, so the counts agree when nothing is left.
+    if listed.len() != state.sub_tracks.len() {
+        return Err(broken("a sub-track is on no track".to_owned()));
+    }
+    Ok(())
 }
 
 pub(super) fn check_routing(state: &ProjectState, scope: &Scope) -> Result<(), CoreError> {

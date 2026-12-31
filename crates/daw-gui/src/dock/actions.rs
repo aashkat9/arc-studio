@@ -449,6 +449,7 @@ impl App {
             self.view.dock_tab = DockTab::Devices;
         }
         self.view.selected_track = Some(track);
+        self.view.selected_sub_track = None;
         self.view.selected_placements.clear();
         self.view.dock_target = Some(DeviceTarget::Track(track));
         self.view.selected_device = None;

@@ -6,7 +6,8 @@ use super::scope::Scope;
 use super::scope::Selection;
 use daw_model::{
     Asset, DeviceInstance, GainParams, MidiController, MidiNote, MidiPart, NoteId,
-    ParametricEqParams, PartNumber, Placement, SendEdge, SidechainEdge, Tick, TickRange, Track,
+    ParametricEqParams, PartNumber, Placement, SendEdge, SidechainEdge, SubTrack, SubTrackId, Tick,
+    TickRange, Track,
 };
 
 use super::*;
@@ -165,6 +166,26 @@ fn base_project() -> ProjectState {
     // The fourth track holds the MIDI placements.
     state.tracks.get_mut(&tracks[3]).unwrap().kind = TrackKind::Instrument;
     state.tracks.get_mut(&tracks[3]).unwrap().output = OutputTarget::Bus(tracks[4]);
+    // Two sub-tracks on the first track, one on the second.
+    let rows: Vec<SubTrackId> = [0, 0, 1]
+        .into_iter()
+        .map(|track: usize| {
+            let id = SubTrackId::new(state.allocate_id());
+            let row = SubTrack {
+                name: id.to_string(),
+                mute: false,
+                solo: false,
+            };
+            state.sub_tracks.insert(id, row);
+            state
+                .tracks
+                .get_mut(&tracks[track])
+                .unwrap()
+                .sub_tracks
+                .push(id);
+            id
+        })
+        .collect();
     for index in 0..8_u64 {
         let id = PlacementId::new(state.allocate_id());
         state.placements.insert(
@@ -172,6 +193,12 @@ fn base_project() -> ProjectState {
             Placement {
                 clip: clips[index as usize % 4],
                 track: tracks[index as usize % 4],
+                // The last two of the first two tracks are on a sub-track.
+                sub_track: match index {
+                    4 => Some(rows[0]),
+                    5 => Some(rows[2]),
+                    _ => None,
+                },
                 range: TickRange {
                     start: Tick(index * 1_000),
                     end: Tick(index * 1_000 + 500),
@@ -271,7 +298,8 @@ impl Rng {
 /// One random change to the project: some keep it valid, some break one rule.
 #[expect(clippy::too_many_lines, reason = "a flat menu of mutations")]
 fn mutate(state: &mut ProjectState, rng: &mut Rng) {
-    match rng.below(43) {
+    match rng.below(47) {
+        43..=46 => mutate_rows(state, rng),
         41 | 42 => run_container_command(state, rng),
         37..=40 => mutate_containers(state, rng),
         36 => {
@@ -480,6 +508,7 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
                         },
                         source_offset_samples: 0,
                         source_offset_ticks: 0,
+                        sub_track: None,
                     },
                 );
             }
@@ -581,6 +610,34 @@ fn mutate_containers(state: &mut ProjectState, rng: &mut Rng) {
                     1 => container.chains.push(id),
                     _ => container.chains.reverse(),
                 }
+            }
+        }
+    }
+}
+
+/// Moves, drops and invents rows, on tracks and on placements.
+fn mutate_rows(state: &mut ProjectState, rng: &mut Rng) {
+    let (Some(row), Some(track)) = (rng.key(&state.sub_tracks), rng.key(&state.tracks)) else {
+        return;
+    };
+    match rng.below(5) {
+        0 => {
+            state.sub_tracks.remove(&row);
+        }
+        1 => state.tracks.get_mut(&track).unwrap().sub_tracks.clear(),
+        2 => state.tracks.get_mut(&track).unwrap().sub_tracks.push(row),
+        3 => {
+            if let Some(id) = rng.key(&state.placements) {
+                state.placements.get_mut(&id).unwrap().sub_track = Some(row);
+            }
+        }
+        _ => {
+            let command = EditCommand::SubTrackAdd { track, name: None };
+            let mut edited = state.clone();
+            if check(state).is_ok()
+                && crate::edit::execute(&mut edited, command, None, None).is_ok()
+            {
+                *state = edited;
             }
         }
     }
@@ -1002,6 +1059,52 @@ fn assert_each_accepted(changes: &[Damage]) {
         let result = check(&state);
         assert!(result.is_ok(), "case {index}: {result:?}");
     }
+}
+
+#[test]
+fn damaged_sub_tracks_are_refused() {
+    assert_each_refused(&[
+        // Listed twice.
+        |state| {
+            let track = state.track_order[0];
+            let row = state.tracks[&track].sub_tracks[0];
+            state.tracks.get_mut(&track).unwrap().sub_tracks.push(row);
+        },
+        // On no track.
+        |state| {
+            let track = state.track_order[1];
+            state.tracks.get_mut(&track).unwrap().sub_tracks.clear();
+            let ids: Vec<PlacementId> = state.placements.keys().copied().collect();
+            for id in ids {
+                state.placements.get_mut(&id).unwrap().sub_track = None;
+            }
+        },
+        // Listed but missing.
+        |state| {
+            let track = state.track_order[2];
+            let row = SubTrackId::new(9_999);
+            state.tracks.get_mut(&track).unwrap().sub_tracks.push(row);
+        },
+        // A placement on a row its track does not have.
+        |state| {
+            let row = *state.sub_tracks.keys().next().unwrap();
+            let third = state.track_order[2];
+            let placement = first_placement(state);
+            (placement.track, placement.sub_track) = (third, Some(row));
+        },
+        // An ID that `next_id` has not passed.
+        |state| {
+            let row = SubTrack {
+                name: "late".to_owned(),
+                mute: false,
+                solo: false,
+            };
+            let id = SubTrackId::new(state.next_id);
+            state.sub_tracks.insert(id, row);
+            let track = state.track_order[2];
+            state.tracks.get_mut(&track).unwrap().sub_tracks.push(id);
+        },
+    ]);
 }
 
 #[test]

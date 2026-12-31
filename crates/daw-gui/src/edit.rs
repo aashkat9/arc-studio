@@ -15,6 +15,7 @@ impl App {
     /// Applies one command. Returns what it created, or `None` when it failed (the reason is
     /// in the status line).
     pub(crate) fn apply_edit(&mut self, command: EditCommand) -> Option<Applied> {
+        self.drop_undo_offer();
         let session = self.session.as_mut()?;
         match session.apply(command) {
             Ok(applied) => Some(applied),
@@ -29,6 +30,7 @@ impl App {
     /// the gesture ends. Returns what it created, or `None` when it failed (the reason is in
     /// the status line).
     pub(crate) fn apply_live_edit(&mut self, command: EditCommand) -> Option<Applied> {
+        self.drop_undo_offer();
         let session = self.session.as_mut()?;
         match session.apply_live(command) {
             Ok(applied) => Some(applied),
@@ -89,10 +91,14 @@ impl App {
             self.add_status(error.to_string());
         }
         let moved = std::mem::take(&mut self.drag_origins);
-        self.note_arrivals(moved);
+        let tracks = moved
+            .into_iter()
+            .map(|(placement, lane)| (placement, lane.track));
+        self.note_arrivals(tracks);
     }
 
     pub(crate) fn undo(&mut self) {
+        self.drop_undo_offer();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -102,6 +108,7 @@ impl App {
     }
 
     pub(crate) fn redo(&mut self) {
+        self.drop_undo_offer();
         let Some(session) = self.session.as_mut() else {
             return;
         };

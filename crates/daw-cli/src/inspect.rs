@@ -38,6 +38,16 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
             track.output,
         )?;
         print_chain(out, state, "    ", &track.device_chain)?;
+        for sub_id in &track.sub_tracks {
+            let sub_track = &state.sub_tracks[sub_id];
+            let flags = match (sub_track.mute, sub_track.solo) {
+                (false, false) => "",
+                (true, false) => "  muted",
+                (false, true) => "  solo",
+                (true, true) => "  muted, solo",
+            };
+            writeln!(out, "    sub-track {sub_id} {:?}{flags}", sub_track.name)?;
+        }
     }
     writeln!(
         out,
@@ -88,9 +98,10 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
     for (id, placement) in &state.placements {
         writeln!(
             out,
-            "  {id} clip {} on track {}  ticks {}..{}{}{}",
+            "  {id} clip {} on track {}{}  ticks {}..{}{}{}",
             placement.clip,
             placement.track,
+            row_note(placement),
             placement.range.start,
             placement.range.end,
             offset_note(placement),
@@ -186,6 +197,13 @@ fn silent_note(state: &ProjectState, placement: &Placement) -> String {
         .iter()
         .map(|part| format!(", no instrument for part {part}"))
         .collect()
+}
+
+/// The sub-track a placement is on; nothing for the main row.
+fn row_note(placement: &Placement) -> String {
+    placement
+        .sub_track
+        .map_or_else(String::new, |id| format!(", sub-track {id}"))
 }
 
 fn offset_note(placement: &Placement) -> String {

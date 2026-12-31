@@ -69,3 +69,7 @@ define_id!(
     /// Identifies a track in `ProjectState::tracks`.
     TrackId
 );
+define_id!(
+    /// Identifies an extra row of clips in `ProjectState::sub_tracks`.
+    SubTrackId
+);

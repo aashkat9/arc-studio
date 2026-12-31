@@ -76,6 +76,7 @@ jobs:
       # cpal's ALSA and PipeWire backends, its realtime-priority D-Bus call, and the clang that
       # bindgen needs for the PipeWire bindings. Xvfb is the display for the plugin window tests.
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang xvfb
+      - run: bash packaging/install-wild.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Includes the crate-layer check in crates/daw-cli/tests/workspace_layers.rs.
@@ -103,6 +104,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang xvfb
+      - run: bash packaging/install-wild.sh
       # The floor covers the non-UI code. The GUI is left out, as are the two files that only run
       # against a sound card: device/backend and the CLI's play.rs. Raise the floor as coverage rises.
       - run: >
@@ -209,6 +211,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang
+      - run: bash packaging/install-wild.sh
       - run: cargo build --release --locked -p daw-gui -p daw-cli
       - name: Build the tarball
         shell: bash
@@ -255,7 +258,7 @@ jobs:
           source packaging/brand.sh
           printf '%s\n' "APP_NAME=$APP_NAME" "PROJECT_EXTENSION=$PROJECT_EXTENSION" \
             "CLI_NAME=$CLI_NAME" "APP_ID=$APP_ID" "GUI_BIN=$GUI_BIN" >> "$GITHUB_ENV"
-      - run: pacman -Syu --noconfirm --needed rust clang alsa-lib dbus libpipewire libxkbcommon vulkan-icd-loader wayland
+      - run: pacman -Syu --noconfirm --needed rust clang alsa-lib dbus libpipewire libxkbcommon vulkan-icd-loader wayland wild
       - name: Build the package
         shell: bash
         run: |

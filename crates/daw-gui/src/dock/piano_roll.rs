@@ -387,11 +387,24 @@ impl App {
 
 /// The clip's track and note count on the left of the dock bar, and the snap after them.
 pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, Message> {
-    let name = app
-        .session
-        .as_ref()
-        .and_then(|session| session.state().tracks.get(&shown.track))
+    let state = app.session.as_ref().map(|session| session.state());
+    let name = state
+        .and_then(|state| state.tracks.get(&shown.track))
         .map_or_else(String::new, |track| track.name.clone());
+    // Nothing for a clip on the main row.
+    let sub_track = state
+        .and_then(|state| {
+            let placement = state.placements.get(&shown.placement)?;
+            state.sub_tracks.get(&placement.sub_track?)
+        })
+        .map(|sub_track| {
+            [
+                Space::new().width(8).into(),
+                theme::label(sub_track.name.clone())
+                    .color(theme::TEXT_MUTED)
+                    .into(),
+            ]
+        });
     let count = count_text(app, shown);
     let [magnet, snap] = snap_controls(
         app.view.piano_roll.snap,
@@ -399,19 +412,23 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
         Message::PianoRoll(PianoRollMessage::ToggleSnap),
         |snap| Message::PianoRoll(PianoRollMessage::SetSnap(snap)),
     );
-    row![
-        theme::icon(Icon::Piano),
-        theme::body(name).font(theme::SEMIBOLD_FONT),
-        Space::new().width(8),
-        theme::label(count).color(theme::TEXT_MUTED),
-        Space::new().width(Length::Fill),
+    let mut bar = vec![
+        theme::icon(Icon::Piano).into(),
+        theme::body(name).font(theme::SEMIBOLD_FONT).into(),
+    ];
+    bar.extend(sub_track.into_iter().flatten());
+    bar.extend([
+        Space::new().width(8).into(),
+        theme::label(count).color(theme::TEXT_MUTED).into(),
+        Space::new().width(Length::Fill).into(),
         magnet,
         snap,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .width(Length::Fill)
-    .into()
+    ]);
+    row(bar)
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
 }
 
 /// How many notes the roll edits, with whose they are when the track has several instruments.
@@ -554,8 +571,17 @@ impl PianoRoll<'_> {
         clips
     }
 
+    /// Whether a clip shows as outlines: it plays at the same time as the edited one. Clips
+    /// that only touch do not count, and which rows they are on does not matter.
+    fn is_outlined(&self, clip: &ShownClip) -> bool {
+        let edited = self.shown.range;
+        clip.placement != self.shown.placement
+            && clip.range.start < edited.end
+            && edited.start < clip.range.end
+    }
+
     /// The placement a press at a project tick is for: the edited one where it covers the
-    /// tick, else another on the track, else the edited one again.
+    /// tick, else another on the track, else the edited one again. Outlines never react.
     fn clip_under(&self, tick: u64) -> ShownClip<'_> {
         if self.shown.covers(tick) {
             return self.shown.clone();
@@ -563,7 +589,7 @@ impl PianoRoll<'_> {
         let neighbour = self
             .neighbours()
             .into_iter()
-            .rfind(|clip| clip.covers(tick));
+            .rfind(|clip| !self.is_outlined(clip) && clip.covers(tick));
         neighbour.unwrap_or_else(|| self.shown.clone())
     }
 
@@ -809,9 +835,9 @@ impl PianoRoll<'_> {
         )
     }
 
-    /// A Ctrl+click that found no solid note: the instrument of the faint note under it, if
-    /// there is one. Grey notes, which nothing plays, do not react.
-    fn faint_note_clicked(
+    /// A Ctrl+click that found no solid note: what the faint note under it asks for, or else
+    /// the outlined one.
+    fn other_note_clicked(
         &self,
         state: &RollCanvasState,
         size: iced::Size,
@@ -820,11 +846,25 @@ impl PianoRoll<'_> {
         let (placement, origin) = state.target?;
         let target = self.dragged_clip(placement)?;
         let axes = self.axes(size, origin);
-        if target.all
-            || axes.zone_at(position) != Zone::Grid
-            || outside_loop(&target, self.tick_at(size, position.x))
+        if axes.zone_at(position) != Zone::Grid
             || note_hit(target.contents(), &axes, position).is_some()
         {
+            return None;
+        }
+        self.faint_note_clicked(&target, &axes, position)
+            .or_else(|| self.outlined_note_clicked(size, position))
+    }
+
+    /// Writes for the instrument of the faint note under the pointer. Grey notes, which
+    /// nothing plays, do not react.
+    fn faint_note_clicked(
+        &self,
+        target: &ShownClip,
+        axes: &RollAxes,
+        position: Point,
+    ) -> Option<Action<Message>> {
+        let tick = self.tick_at(axes.size, position.x);
+        if target.all || outside_loop(target, tick) {
             return None;
         }
         let played = self
@@ -835,8 +875,35 @@ impl PianoRoll<'_> {
             .parts_played(target.track);
         let others = played.into_iter().filter(|part| *part != target.part);
         let faint = merged(target.clip, others);
-        let part = target.part_of(note_hit(&faint, &axes, position)?.note)?;
-        self.publish_on(&target, PianoRollMessage::ShowInstrument(part))
+        let part = target.part_of(note_hit(&faint, axes, position)?.note)?;
+        self.publish_on(target, PianoRollMessage::ShowInstrument(part))
+    }
+
+    /// Edits the clip of the outlined note under the pointer, the one drawn last first.
+    fn outlined_note_clicked(&self, size: iced::Size, position: Point) -> Option<Action<Message>> {
+        let tick = self.tick_at(size, position.x);
+        let played = self
+            .app
+            .session
+            .as_ref()?
+            .state()
+            .parts_played(self.shown.track);
+        self.neighbours()
+            .iter()
+            .rev()
+            .filter(|clip| self.is_outlined(clip) && clip.covers(tick))
+            .find_map(|clip| {
+                let axes = self.axes(size, clip.origin_at(tick));
+                let every = merged(clip.clip, clip.clip.parts.keys().copied());
+                let part = clip.part_of(note_hit(&every, &axes, position)?.note)?;
+                // All, and a grey note, keep the instrument and change the clip only.
+                let then = if clip.all || !played.contains(&part) {
+                    PianoRollMessage::Select(BTreeSet::new())
+                } else {
+                    PianoRollMessage::ShowInstrument(part)
+                };
+                self.publish_on(clip, then)
+            })
     }
 
     fn dragged(
@@ -996,7 +1063,7 @@ impl canvas::Program<Message> for PianoRoll<'_> {
                     Drag::Box { from, to } => {
                         let clicked = from.distance(to) < DRAG_THRESHOLD_PX;
                         clicked
-                            .then(|| self.faint_note_clicked(state, bounds.size(), from))
+                            .then(|| self.other_note_clicked(state, bounds.size(), from))
                             .flatten()
                             .or_else(|| Some(Action::request_redraw().and_capture()))
                     }
@@ -1084,6 +1151,7 @@ impl canvas::Program<Message> for PianoRoll<'_> {
 /// The canvas's input, driven as iced drives it.
 #[cfg(test)]
 mod tests {
+    use crate::arrange_rows::Lane;
     use crate::layout;
     use daw_model::{EditCommand, PPQN, PartNumber, TrackKind};
     use iced::Size;
@@ -1128,7 +1196,7 @@ mod tests {
         let state = app.session.as_ref().unwrap().state();
         let track = *state.track_order.last().unwrap();
         drop(app.update(Message::PencilClick {
-            track,
+            lane: Lane::main(track),
             tick: Tick(start),
         }));
         app
@@ -1246,7 +1314,7 @@ mod tests {
         add_chain(&mut app, container, "Sub", Some(second), None);
         let track = app.view.selected_track.unwrap();
         drop(app.update(Message::PencilClick {
-            track,
+            lane: Lane::main(track),
             tick: Tick(0),
         }));
         let clip = shown_clip(&app).unwrap().clip_id;
@@ -1291,7 +1359,7 @@ mod tests {
         add_chain(&mut app, container, "Sub", Some(second), None);
         let track = app.view.selected_track.unwrap();
         drop(app.update(Message::PencilClick {
-            track,
+            lane: Lane::main(track),
             tick: Tick(0),
         }));
         for (part, pitch) in [
@@ -1363,7 +1431,7 @@ mod tests {
         let (mut app, track, second) = two_instruments(&dir);
         let first_clip = shown_clip(&app).unwrap().placement;
         drop(app.update(Message::PencilClick {
-            track,
+            lane: Lane::main(track),
             tick: Tick(4 * PPQN),
         }));
         add_note(&mut app, second, 57);
@@ -1536,7 +1604,7 @@ mod tests {
         // With nothing selected the pencil makes a new clip rather than a copy.
         drop(app.update(Message::SelectPlacement(None)));
         drop(app.update(Message::PencilClick {
-            track,
+            lane: Lane::main(track),
             tick: Tick(2 * BAR),
         }));
         let second = shown_clip(&app).unwrap().placement;
@@ -1552,6 +1620,246 @@ mod tests {
         click_grid(&mut app, mouse::Button::Left, PPQN, 64);
         assert_eq!(app.view.selected_placement, Some(first));
         assert_eq!(note_starts(&app), [PPQN]);
+    }
+
+    /// A one-bar clip on the main row, edited, and one on a sub-track that starts `start`
+    /// ticks later with a note of the first instrument.
+    fn two_rows(dir: &TempDir, start: u64) -> (App, PlacementId, PlacementId) {
+        let mut app = app_with_clip(dir, 0);
+        let second = add_clip_on_a_sub_track(&mut app, start);
+        let first = shown_clip(&app).unwrap().placement;
+        (app, first, second)
+    }
+
+    /// Adds the sub-track "Counter" with such a clip, and keeps the edited clip as it was.
+    fn add_clip_on_a_sub_track(app: &mut App, start: u64) -> PlacementId {
+        let shown = shown_clip(app).unwrap();
+        let (first, track) = (shown.placement, shown.track);
+        drop(app.update(Message::Edit(EditCommand::SubTrackAdd {
+            track,
+            name: Some("Counter".to_owned()),
+        })));
+        let state = app.session.as_ref().unwrap().state();
+        let sub_track = state.tracks[&track].sub_tracks[0];
+        // With nothing selected the pencil makes a new clip rather than a copy.
+        drop(app.update(Message::SelectPlacement(None)));
+        drop(app.update(Message::PencilClick {
+            lane: Lane {
+                track,
+                sub_track: Some(sub_track),
+            },
+            tick: Tick(start),
+        }));
+        let second = app.view.selected_placement.unwrap();
+        add_note(app, PartNumber::FIRST, 57);
+        drop(app.update(Message::SelectPlacement(Some(first))));
+        second
+    }
+
+    /// The point of a note on `pitch` that sounds at project tick `tick`.
+    fn at_project_tick(app: &App, tick: u64, pitch: u8) -> Point {
+        let axes = axes(app);
+        Point::new(
+            axes.project_tick_to_x(tick.cast_signed()),
+            axes.pitch_to_y(pitch) + 2.0,
+        )
+    }
+
+    fn outlined(app: &App, placement: PlacementId) -> bool {
+        let roll = PianoRoll {
+            app,
+            shown: shown_clip(app).unwrap(),
+        };
+        roll.is_outlined(&roll.dragged_clip(placement).unwrap())
+    }
+
+    fn notes_in(app: &App, placement: PlacementId) -> usize {
+        let state = app.session.as_ref().unwrap().state();
+        let clip = state.placements[&placement].clip;
+        let clip = state.clips[&clip].as_midi().unwrap();
+        clip.part(PartNumber::FIRST).notes.len()
+    }
+
+    fn ctrl() -> RollCanvasState {
+        RollCanvasState {
+            modifiers: keyboard::Modifiers::CTRL,
+            ..RollCanvasState::default()
+        }
+    }
+
+    #[test]
+    fn only_a_clip_that_shares_time_is_outlined() {
+        for (start, expected) in [(0, true), (BAR / 2, true), (BAR, false), (2 * BAR, false)] {
+            let dir = TempDir::new().unwrap();
+            let (app, first, second) = two_rows(&dir, start);
+            assert_eq!(outlined(&app, second), expected, "starting at {start}");
+            assert!(!outlined(&app, first));
+        }
+    }
+
+    #[test]
+    fn two_clips_on_one_row_that_overlap_are_outlined_too() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_rows(&dir, BAR / 2);
+        drop(app.update(Message::Edit(EditCommand::PlacementMove {
+            placement: second,
+            start: Tick(BAR / 2),
+            track: Some(shown_clip(&app).unwrap().track),
+            sub_track: None,
+        })));
+        assert!(outlined(&app, second));
+    }
+
+    #[test]
+    fn presses_where_only_an_outline_is_edit_the_edited_clip() {
+        let dir = TempDir::new().unwrap();
+        // The outlined clip reaches a half bar past the edited one.
+        let (mut app, first, second) = two_rows(&dir, BAR / 2);
+        let past_the_end = BAR + PPQN / 2;
+        // The velocity sweep and the erase find nothing of the edited clip there.
+        let mut state = RollCanvasState::default();
+        let x = at_project_tick(&app, BAR / 2, 57).x;
+        let low = BOUNDS.height - 4.0;
+        drag_between(
+            &mut app,
+            &mut state,
+            Point::new(x - 30.0, low),
+            Point::new(x + 30.0, low),
+        );
+        click_grid(&mut app, mouse::Button::Right, BAR / 2, 57);
+
+        assert_eq!(app.view.selected_placement, Some(first));
+        assert_eq!(notes_in(&app, second), 1);
+        let velocity = |app: &App| {
+            let state = app.session.as_ref().unwrap().state();
+            let clip = state.clips[&state.placements[&second].clip].as_midi();
+            let notes = &clip.unwrap().part(PartNumber::FIRST).notes;
+            notes.values().next().unwrap().velocity
+        };
+        assert_eq!(velocity(&app), DEFAULT_VELOCITY);
+
+        // A click draws in the edited clip, which grows.
+        click_grid(&mut app, mouse::Button::Left, past_the_end, 60);
+        assert_eq!(app.view.selected_placement, Some(first));
+        assert_eq!(notes_in(&app, first), 1);
+        assert_eq!(notes_in(&app, second), 1);
+    }
+
+    #[test]
+    fn a_ctrl_click_on_an_outline_edits_that_clip() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _, second) = two_rows(&dir, BAR / 2);
+        let at = at_project_tick(&app, BAR / 2 + PPQN / 2, 57);
+        click(&mut app, &mut ctrl(), at);
+        assert_eq!(app.view.selected_placement, Some(second));
+    }
+
+    #[test]
+    fn in_all_and_on_a_grey_note_a_ctrl_click_on_an_outline_switches_the_clip_only() {
+        let grey: PartNumber = "7".parse().unwrap();
+        for all in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let (mut app, track, _) = two_instruments(&dir);
+            let first = shown_clip(&app).unwrap().placement;
+            let second = add_clip_on_a_sub_track(&mut app, BAR / 2);
+            drop(app.update(Message::SelectPlacement(Some(second))));
+            add_note(&mut app, grey, 58);
+            drop(app.update(Message::SelectPlacement(Some(first))));
+            if all {
+                choose(&mut app, InstrumentMessage::ShowAll);
+            }
+            let pitch = if all { 57 } else { 58 };
+            let at = at_project_tick(&app, BAR / 2 + PPQN / 2, pitch);
+            click(&mut app, &mut ctrl(), at);
+
+            assert_eq!(app.view.selected_placement, Some(second), "all: {all}");
+            assert_eq!(app.instrument_pick(track).all, all);
+            assert_eq!(app.instrument_pick(track).part, PartNumber::FIRST);
+        }
+    }
+
+    #[test]
+    fn a_solid_note_wins_over_an_outline_and_a_ctrl_drag_boxes_the_edited_clip_only() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, first, _) = two_rows(&dir, 0);
+        add_note(&mut app, PartNumber::FIRST, 57);
+        let at = at_project_tick(&app, PPQN / 2, 57);
+        click(&mut app, &mut ctrl(), at);
+        assert_eq!(app.view.selected_placement, Some(first));
+
+        let (from, to) = (
+            at_project_tick(&app, PPQN / 2, 60),
+            at_project_tick(&app, PPQN / 2, 55),
+        );
+        drag_between(&mut app, &mut ctrl(), from, to);
+        assert_eq!(app.view.selected_placement, Some(first));
+        assert_eq!(app.view.piano_roll.selected.len(), 1);
+    }
+
+    #[test]
+    fn a_faint_note_wins_over_an_outline() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, track, second_part) = two_instruments(&dir);
+        let first = shown_clip(&app).unwrap().placement;
+        drop(app.update(Message::Edit(EditCommand::PlacementDuplicate {
+            placement: first,
+            track,
+            start: Tick(0),
+            sub_track: None,
+        })));
+        drop(app.update(Message::SelectPlacement(Some(first))));
+
+        let at = on_note(&app, 60);
+        click(&mut app, &mut ctrl(), at);
+
+        assert_eq!(app.view.selected_placement, Some(first));
+        assert_eq!(app.instrument_pick(track).part, second_part);
+    }
+
+    #[test]
+    fn a_ctrl_click_reaches_an_outline_on_a_repeat_and_beside_a_looped_clip() {
+        let dir = TempDir::new().unwrap();
+        // The edited clip covers one bar, the other loops over four.
+        let (mut app, first, second) = two_rows(&dir, 0);
+        drop(app.update(Message::Edit(EditCommand::PlacementResize {
+            placement: second,
+            start: Tick(0),
+            end: Tick(4 * BAR),
+        })));
+        // Two bars for the edited clip, so the second repeat is over it.
+        drop(app.update(Message::Edit(EditCommand::PlacementResize {
+            placement: first,
+            start: Tick(0),
+            end: Tick(2 * BAR),
+        })));
+        let at = at_project_tick(&app, BAR + PPQN / 2, 57);
+        click(&mut app, &mut ctrl(), at);
+        assert_eq!(app.view.selected_placement, Some(second), "on a repeat");
+
+        // Now the looped clip is edited, and the other is an outline over its first repeat.
+        drop(app.update(Message::Edit(EditCommand::PlacementResize {
+            placement: first,
+            start: Tick(0),
+            end: Tick(BAR),
+        })));
+        add_note_to(&mut app, first, 62);
+        let at = at_project_tick(&app, PPQN / 2, 62);
+        click(&mut app, &mut ctrl(), at);
+        assert_eq!(app.view.selected_placement, Some(first), "beside a loop");
+    }
+
+    fn add_note_to(app: &mut App, placement: PlacementId, pitch: u8) {
+        let state = app.session.as_ref().unwrap().state();
+        let clip = state.placements[&placement].clip;
+        drop(app.update(Message::Edit(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
+            clip,
+            start: Tick(0),
+            length: Tick(PPQN),
+            pitch,
+            velocity: 100,
+            channel: 0,
+        })));
     }
 
     #[test]

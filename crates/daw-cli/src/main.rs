@@ -14,8 +14,8 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use daw_core::{
-    OpenReport, ProcessKind, RenderOptions, Session, export_midi, read_project,
-    render_mixdown_cancellable,
+    OpenReport, ProcessKind, RenderOptions, Session, apply_overlap_spread, export_midi,
+    read_project, render_mixdown_cancellable, spread_overlaps,
 };
 use daw_model::brand::{APP_NAME, CLI_NAME, PROJECT_EXTENSION};
 use daw_model::{ClipId, EditCommand, TrackId};
@@ -23,6 +23,7 @@ use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use commands::{
     Cli, Command, DeviceCommands, EditCommands, KitCommands, PROJECT_ENV, StateCommands,
+    SubTrackCommands,
 };
 
 // Panics on any heap allocation inside `assert_no_alloc`, so `play` in a debug build
@@ -121,6 +122,9 @@ fn main() -> Result<()> {
             device,
             folder,
         }))) => device::load_kit(&project, device, &folder),
+        Command::Edit(EditCommands::SubTrack(SubTrackCommands::Spread { track })) => {
+            spread_to_sub_tracks(&project, track)
+        }
         Command::Edit(edit) => run_edit(&project, edit.into_edit_command()?),
     }
 }
@@ -201,6 +205,29 @@ fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
     parts::warn_about_new(&silent_before, session.state());
     if let Some(id) = applied.created {
         println!("{id}");
+    }
+    Ok(())
+}
+
+/// Moves a track's overlapping clips onto sub-tracks, all or nothing: it saves at the end.
+fn spread_to_sub_tracks(project: &Path, track: TrackId) -> Result<()> {
+    let mut session = open_session(project)?;
+    let state = session.state();
+    if !state.tracks.contains_key(&track) {
+        bail!("there is no track {track}");
+    }
+    let spread = spread_overlaps(state, track);
+    if spread.moves.is_empty() {
+        eprintln!("no clips overlap on track {track}");
+        return Ok(());
+    }
+
+    session.begin_transaction("Move overlapping clips to sub-tracks")?;
+    let added = apply_overlap_spread(&mut session, track, &spread)?;
+    session.commit_transaction()?;
+    save(&mut session)?;
+    for sub_track in added {
+        println!("{sub_track}");
     }
     Ok(())
 }

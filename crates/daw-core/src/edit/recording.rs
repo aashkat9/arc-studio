@@ -60,11 +60,11 @@ pub(crate) fn add_recording(
     );
     let end = whole_clip_end(state, clip_id, start)?;
     clear_range(state, take.track, TickRange { start, end })?;
-    add_placement(state, clip_id, take.track, start, Some(end))?;
+    add_placement(state, clip_id, (take.track, None), start, Some(end))?;
     Ok(true)
 }
 
-/// Removes what a track plays inside `range`: placements that cross an edge are cut there,
+/// Removes what a track's main row, where takes go, plays inside `range`: placements that cross an edge are cut there,
 /// and the pieces inside go.
 fn clear_range(
     state: &mut ProjectState,
@@ -77,6 +77,7 @@ fn clear_range(
             .iter()
             .filter(|(_, placement)| {
                 placement.track == track
+                    && placement.sub_track.is_none()
                     && placement.range.start < edge
                     && edge < placement.range.end
             })
@@ -91,6 +92,7 @@ fn clear_range(
         .iter()
         .filter(|(_, placement)| {
             placement.track == track
+                && placement.sub_track.is_none()
                 && placement.range.start >= range.start
                 && placement.range.end <= range.end
         })

@@ -48,6 +48,8 @@ pub(super) struct Scope {
     pub(super) chains: Selection<ChainId>,
     /// `track_order` lists every track exactly once.
     pub(super) track_order: bool,
+    /// Every sub-track is listed exactly once, by one track.
+    pub(super) sub_tracks: bool,
     /// The walk down every device chain: each device and chain is in exactly one place, and
     /// the rules of each chain hold.
     pub(super) device_chains: bool,
@@ -65,6 +67,7 @@ impl Scope {
             devices: Selection::All,
             chains: Selection::All,
             track_order: true,
+            sub_tracks: true,
             device_chains: true,
             routing: true,
         }
@@ -89,7 +92,15 @@ impl Scope {
         let mut chain_edited = before.master.device_chain != after.master.device_chain;
         let mut output_edited = false;
         let mut kind_changed = false;
+        let sub_tracks = RegistryChanges::between(&before.sub_tracks, &after.sub_tracks, |_, _| {});
+        let mut rows_edited = false;
+        let mut row_unlisted = false;
         let tracks = RegistryChanges::between(&before.tracks, &after.tracks, |old, new| {
+            rows_edited |= old.sub_tracks != new.sub_tracks;
+            row_unlisted |= old
+                .sub_tracks
+                .iter()
+                .any(|row| !new.sub_tracks.contains(row));
             chain_edited |= old.device_chain != new.device_chain;
             output_edited |= old.output != new.output;
             kind_changed |= old.kind != new.kind;
@@ -97,8 +108,13 @@ impl Scope {
 
         // A clip must fit inside its asset, so a changed or missing asset affects its clips.
         let every_clip = assets.updated || assets.removed;
-        // A placement needs its clip and its track, and both their kinds.
-        let every_placement = clips.removed || tracks.removed || clip_kind_changed || kind_changed;
+        // A placement needs its clip, its track, both their kinds, and its row on that track.
+        let every_placement = clips.removed
+            || tracks.removed
+            || clip_kind_changed
+            || kind_changed
+            || sub_tracks.removed
+            || row_unlisted;
         // A bus output needs its target track, of the audio kind.
         let every_track = tracks.removed || kind_changed;
         let tracks_added_or_removed = tracks.membership_changed();
@@ -113,6 +129,7 @@ impl Scope {
             devices: pick(assets.removed, devices.touched),
             track_order: tracks_added_or_removed || before.track_order != after.track_order,
             chains: Selection::Only(chains.touched),
+            sub_tracks: sub_tracks.membership_changed() || tracks_added_or_removed || rows_edited,
             device_chains: chain_edited
                 || chain_shape_changed
                 || chains_added_or_removed

@@ -115,6 +115,7 @@ fn clip_with_note(session: &mut Session, track: TrackId, part: PartNumber) -> Cl
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     clip
@@ -703,6 +704,7 @@ fn unwrapping_an_instrument_makes_its_part_the_first() {
             track: other_track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     session
@@ -782,6 +784,7 @@ fn place(session: &mut Session, clip: ClipId, track: TrackId) {
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
 }
@@ -931,6 +934,7 @@ fn part_edits_that_cannot_run_say_why_and_change_nothing() {
             track,
             start: Tick(0),
             end: Tick(960),
+            sub_track: None,
         },
     ));
     let empty = session.state().placements[&daw_model::PlacementId::new(empty.get())].clip;

@@ -75,16 +75,6 @@ impl Viewport {
         self.scroll_x_ticks = (self.scroll_x_ticks + f64::from(dx_px) / self.px_per_tick).max(0.0);
         self.scroll_y_px = (self.scroll_y_px + dy_px).clamp(0.0, max_scroll_y.max(0.0));
     }
-
-    /// The track row under `y`, measured from the top of the rows (below the ruler).
-    #[must_use]
-    pub fn row_at(&self, y: f32, row_height: f32) -> Option<usize> {
-        let absolute = y + self.scroll_y_px;
-        if absolute < 0.0 {
-            return None;
-        }
-        Some((absolute / row_height) as usize)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -684,17 +674,6 @@ mod tests {
         assert_eq!((view.scroll_x_ticks, view.scroll_y_px), (0.0, 0.0));
         view.scroll_by(0.0, 500.0, 50.0);
         assert_eq!(view.scroll_y_px, 50.0);
-    }
-
-    #[test]
-    fn rows_are_found_through_the_scroll() {
-        let view = Viewport {
-            scroll_y_px: 36.0,
-            ..Viewport::default()
-        };
-        assert_eq!(view.row_at(0.0, 72.0), Some(0));
-        assert_eq!(view.row_at(40.0, 72.0), Some(1));
-        assert_eq!(view.row_at(-100.0, 72.0), None);
     }
 
     #[test]

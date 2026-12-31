@@ -50,6 +50,11 @@ impl Schedule {
         let glide_frames = ramp_frames(self.config.sample_rate);
         for node_index in 0..self.nodes.len() {
             let key = self.nodes[node_index].key;
+            // Rows are on the first piece, which `old_index` below misses when it is also the
+            // last and the old schedule had more pieces.
+            if let Some(&same) = old.nodes_by_key.get(&key) {
+                carry_rows(&mut self.nodes[node_index], &old.nodes[same], glide_frames);
+            }
             let is_last = self.last_nodes.get(&key.owner) == Some(&node_index);
             let old_index = if is_last {
                 old.last_nodes.get(&key.owner)
@@ -113,6 +118,18 @@ impl Schedule {
             latency_samples: 0,
             meters: Arc::new(MeterBank::new(1)),
         }
+    }
+}
+
+/// Each row glides from where it was to where it is going. A new row is already there.
+fn carry_rows(node: &mut Node, old: &Node, glide_frames: u32) {
+    for row in &mut node.rows {
+        let Ok(found) = old.rows.binary_search_by_key(&row.row, |old| old.row) else {
+            continue;
+        };
+        let target = row.gain.target();
+        row.gain = old.rows[found].gain;
+        row.gain.set_target(target, glide_frames);
     }
 }
 

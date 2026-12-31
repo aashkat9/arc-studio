@@ -2,7 +2,7 @@
 
 use daw_model::TrackKind;
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack};
-use iced::{Alignment, Color, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding, Point};
 
 use crate::app::{App, MenuMessage, Message};
 use crate::layout;
@@ -83,6 +83,15 @@ pub fn dropdown_layer(app: &App) -> Option<Element<'_, Message>> {
     Some(column![Space::new().height(layout::MENU_BAR_HEIGHT), layer].into())
 }
 
+impl App {
+    /// Where `pointer`, measured from the top left of the header column, is in the window.
+    pub(crate) fn header_point_in_window(&self, pointer: Point) -> Point {
+        let header_top =
+            layout::MENU_BAR_HEIGHT + layout::CONTROL_BAR_HEIGHT + layout::TOOLBAR_HEIGHT;
+        Point::new(self.browser_width() + pointer.x, header_top + pointer.y)
+    }
+}
+
 /// The add-track menu opened by a right-click in the header column, over a click-catcher.
 pub fn quick_menu_layer(app: &App) -> Option<Element<'_, Message>> {
     let pointer = app.view.quick_menu?;
@@ -108,10 +117,10 @@ pub fn quick_menu_layer(app: &App) -> Option<Element<'_, Message>> {
             .width(layout::QUICK_MENU_WIDTH)
             .style(theme::card(theme::RAISED, 8.0)),
     );
-    let header_top = layout::MENU_BAR_HEIGHT + layout::CONTROL_BAR_HEIGHT + layout::TOOLBAR_HEIGHT;
+    let at = app.header_point_in_window(pointer);
     let placed = container(panel).padding(Padding {
-        left: app.browser_width() + pointer.x,
-        top: header_top + pointer.y,
+        left: at.x,
+        top: at.y,
         ..Padding::ZERO
     });
     let catcher = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
@@ -226,9 +235,11 @@ fn item_button<'a>(item: Item) -> Element<'a, Message> {
     } else {
         item.shortcut.map(|text| Element::from(theme::label(text)))
     };
-    let content = row![theme::body(item.label).width(Length::Fill)]
-        .extend(trailing)
-        .align_y(Alignment::Center);
+    let mut label = theme::body(item.label).width(Length::Fill);
+    if item.destructive {
+        label = label.color(theme::RECORD);
+    }
+    let content = row![label].extend(trailing).align_y(Alignment::Center);
     row_button(content, item.message)
 }
 

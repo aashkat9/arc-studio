@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.2.2). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.3.0). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -23,13 +23,14 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 
 - Two kinds of track: audio tracks for recordings and audio files, instrument tracks for MIDI clips played by an instrument.
 - Arrange clips on a timeline: import audio and `.mid` files, move, trim either edge, cut, loop, and draw clips with the pencil tool. Drag a box over clips on several tracks to move or delete them together. Drag a MIDI clip past its end and its notes repeat.
+- Sub-tracks: fold out extra rows under a track, each with its own mute and solo, that play through the track's devices. One menu entry moves overlapping clips onto rows of their own.
 - Record from the sound card with input monitoring.
 - Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with layered instruments or parallel effects unfolds into a strip for each chain.
 - Layer instruments and run effects in parallel with containers, which open in the device row, fold away, nest, and take effects dragged between their chains.
 - Two kinds of device. Every instrument track has one generator, which you can swap or layer with others in a container, and any track or the master takes effects.
 - Generators: Basic Synth, a two-oscillator polyphonic instrument, a Drum Kit with sixteen pads to a bank that plays one sound per note, with velocity layers, start, length, decay and gate (load a kit on its card, or drag kits and single sounds from the library), or an installed instrument plugin, picked from a searchable list. Effects: gain and parametric EQ.
 - A resizable bottom dock with the device chain, the editor and the mixer.
-- Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit. Click or drag its ruler to move the playhead. A list beside the keys holds the track's instruments: add one or layer two on the same notes, switch by click, number key or Ctrl+click on a faint note, mute, solo, or edit them all together. Drag notes onto an instrument to move them there, or Shift+drag to copy.
+- Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit; a clip that plays at the same time as the edited one shows as outlines, and Ctrl+click on one switches to it. Click or drag its ruler to move the playhead. A list beside the keys holds the track's instruments: add one or layer two on the same notes, switch by click, number key or Ctrl+click on a faint note, mute, solo, or edit them all together. Drag notes onto an instrument to move them there, or Shift+drag to copy.
 - Try an instrument without pressing play: a plugin window's own on-screen keyboard sounds, and **Typing Keyboard** (Ctrl+K, or the Keys button) plays the selected track's chosen instrument from your computer keys. A to ; are the notes, Z and X change the octave. On Linux it also works while a plugin window has the focus.
 - Undo history, autosave, and recovery of unsaved work and interrupted recordings.
 - Export the mix to WAV.
@@ -42,7 +43,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 
 What's done and what's planned is in the [roadmap](docs/roadmap.md).
 
-Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 to 0.2.0 open in newer builds, which keep a copy of the original before first changing the file.
+Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 to 0.2.2 open in newer builds, which keep a copy of the original before first changing the file.
 
 ## Install
 
@@ -60,7 +61,7 @@ Releases after 0.1.0 can be checked before you install. `SHA256SUMS` lists the h
 
 You need Rust 1.92 or later.
 
-**Linux** also needs the ALSA, PipeWire and D-Bus headers and clang. On Debian or Ubuntu:
+**Linux** also needs the ALSA, PipeWire and D-Bus headers, clang and the [wild](https://github.com/wild-linker/wild) linker on your `PATH`. On Arch, `sudo pacman -S wild`; elsewhere, `cargo install --locked wild-linker`. On Debian or Ubuntu, the rest is:
 
 ```sh
 sudo apt install libasound2-dev libpipewire-0.3-dev libdbus-1-dev clang
@@ -100,6 +101,8 @@ arc -p MySong.arc note add 3 0 480 48 --part 2  # in part 2; a plain instrument 
 arc -p MySong.arc container wrap 2      # put instrument 2 in a container, so the track can hold more
 arc -p MySong.arc chain add 5 drum-kit --part 2  # a second instrument in container 5, for part 2
 arc -p MySong.arc part move 7 2 3         # move clip 7's notes and controllers from part 2 to part 3
+arc -p MySong.arc sub-track add 1 --name Fills  # an extra row of clips under track 1
+arc -p MySong.arc sub-track spread 1      # give each overlapping clip its own row
 arc -p MySong.arc export-midi 3 riff.mid --track 1  # one .mid track per part, named after track 1's instruments
 arc -p MySong.arc render --out mix.wav  # render the mix
 arc -p MySong.arc play                  # play through the sound card

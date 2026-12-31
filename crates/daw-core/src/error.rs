@@ -25,6 +25,8 @@ pub enum EntityKind {
     Note,
     /// A chain of a container.
     Chain,
+    /// An extra row of clips on a track.
+    SubTrack,
 }
 
 impl fmt::Display for EntityKind {
@@ -37,6 +39,7 @@ impl fmt::Display for EntityKind {
             EntityKind::Track => "track",
             EntityKind::Note => "note",
             EntityKind::Chain => "chain",
+            EntityKind::SubTrack => "sub-track",
         };
         f.write_str(name)
     }
@@ -172,6 +175,14 @@ pub enum CoreError {
         from: u64,
         /// The bus's ID.
         to: u64,
+    },
+    #[error("sub-track {sub_track} is not on track {track}")]
+    /// A row was named together with a track that does not have it.
+    SubTrackNotOnTrack {
+        /// The sub-track.
+        sub_track: u64,
+        /// The track.
+        track: u64,
     },
     #[error("index {index} is out of range, the list has {len} entries")]
     /// A list position is past the end.

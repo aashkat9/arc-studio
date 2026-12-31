@@ -1478,3 +1478,136 @@ fn a_part_is_moved_and_cleared_from_the_command_line_and_a_batch() {
         serde_json::json!({})
     );
 }
+
+/// A track with two clips of one bar that start a beat apart. Returns the track, the clip and
+/// the two placements.
+fn two_overlapping_clips(project_file: &Path) -> (String, String, [String; 2]) {
+    let (track, _) = instrument_track(project_file);
+    let clip = ok(project_file, &["clip", "add-midi", "3840"]);
+    let first = ok(project_file, &["place", "add", &clip, &track, "0"]);
+    let second = ok(project_file, &["place", "add", &clip, &track, "960"]);
+    (track, clip, [first, second])
+}
+
+#[test]
+fn sub_tracks_are_edited_one_command_at_a_time() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let (track, _) = instrument_track(&project_file);
+    let first = ok(&project_file, &["sub-track", "add", &track]);
+    let second = ok(
+        &project_file,
+        &["sub-track", "add", &track, "--name", "Fills"],
+    );
+    let number = |id: &str| id.parse::<u64>().unwrap();
+    let rows = |project: &Value| project["tracks"][&track]["sub_tracks"].clone();
+
+    ok(&project_file, &["sub-track", "move", &second, "0"]);
+    ok(&project_file, &["sub-track", "rename", &first, "Counter"]);
+    ok(
+        &project_file,
+        &["sub-track", "mixer", &first, "--mute", "true"],
+    );
+    ok(
+        &project_file,
+        &["sub-track", "mixer", &first, "--solo", "true"],
+    );
+
+    let project = inspect_json(&project_file);
+    assert_eq!(rows(&project), json!([number(&second), number(&first)]));
+    assert_eq!(
+        project["sub_tracks"][&first],
+        json!({ "name": "Counter", "mute": true, "solo": true })
+    );
+    let summary = ok(&project_file, &["inspect"]);
+    assert!(
+        summary.contains(&format!(
+            "    sub-track {second} \"Fills\"\n    sub-track {first} \"Counter\"  muted, solo"
+        )),
+        "{summary}"
+    );
+
+    ok(&project_file, &["sub-track", "remove", &first]);
+    let project = inspect_json(&project_file);
+    assert_eq!(rows(&project), json!([number(&second)]));
+}
+
+#[test]
+fn clips_are_placed_on_sub_tracks_and_moved_back() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let (track, clip, [placement, _]) = two_overlapping_clips(&project_file);
+    let row = ok(&project_file, &["sub-track", "add", &track]);
+    let on_row = ["--sub-track", row.as_str()];
+    let added = ok(
+        &project_file,
+        &[&["place", "add", &clip, &track, "3840"], &on_row[..]].concat(),
+    );
+    let copy = ok(
+        &project_file,
+        &[
+            &["place", "duplicate", &placement, &track, "7680"],
+            &on_row[..],
+        ]
+        .concat(),
+    );
+    let empty = ok(
+        &project_file,
+        &[
+            &["place", "add-empty", &track, "11520", "15360"],
+            &on_row[..],
+        ]
+        .concat(),
+    );
+    ok(
+        &project_file,
+        &[&["place", "move", &placement, "15360"], &on_row[..]].concat(),
+    );
+
+    let project = inspect_json(&project_file);
+    for id in [&added, &copy, &empty, &placement] {
+        let on = &project["placements"][id]["sub_track"];
+        assert_eq!(on.to_string(), row, "placement {id}");
+    }
+    let summary = ok(&project_file, &["inspect"]);
+    let line = format!("on track {track}, sub-track {row}  ticks 15360..19200");
+    assert!(summary.contains(&line), "{summary}");
+
+    ok(
+        &project_file,
+        &["place", "move", &placement, "0", "--track", &track],
+    );
+    let project = inspect_json(&project_file);
+    assert_eq!(project["placements"][&placement]["sub_track"], Value::Null);
+
+    let other = ok(&project_file, &["track", "add", "--name", "Other"]);
+    let refused = failure_text(
+        &project_file,
+        &[&["place", "add", &clip, &other, "0"], &on_row[..]].concat(),
+    );
+    assert!(refused.contains("sub-track"), "{refused}");
+}
+
+#[test]
+fn spread_gives_overlapping_clips_their_own_rows() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let (track, _, [first, second]) = two_overlapping_clips(&project_file);
+
+    let row = ok(&project_file, &["sub-track", "spread", &track]);
+
+    let project = inspect_json(&project_file);
+    assert_eq!(project["placements"][&first]["sub_track"], Value::Null);
+    let moved = &project["placements"][&second]["sub_track"];
+    assert_eq!(moved.to_string(), row);
+
+    let again = run(&project_file, &["sub-track", "spread", &track]);
+    assert!(again.status.success());
+    assert!(again.stdout.is_empty());
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(said.contains("no clips overlap on track"), "{said}");
+    assert_eq!(inspect_json(&project_file), project);
+
+    let unknown = failure_text(&project_file, &["sub-track", "spread", "999"]);
+    assert!(unknown.contains("track 999"), "{unknown}");
+}

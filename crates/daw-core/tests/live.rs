@@ -7,8 +7,8 @@ use daw_audio::{AudioEngine, AudioStatusEvent, InputFeed, offline_config, simula
 use daw_core::{ActionResult, CoreError, EngineHandle, ProcessKind, Session};
 use daw_model::{
     AudioEvent, AudioOutputSettings, AuditionNote, ClipId, DeviceId, DeviceKind, DeviceTarget,
-    EditCommand, GainParam, GainParams, OutputTarget, ParamId, PartNumber, RuntimeAction,
-    StockDevice, Tick, TrackId, TrackInput, TrackKind,
+    EditCommand, GainParam, GainParams, OutputTarget, ParamId, PartNumber, PlacementId,
+    RuntimeAction, StockDevice, SubTrackId, Tick, TrackId, TrackInput, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -60,6 +60,7 @@ fn rig() -> Rig {
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     let gain = DeviceId::new(created(
@@ -188,6 +189,7 @@ fn a_live_clip_move_reaches_the_engine_when_the_drag_ends() {
             placement,
             start: Tick(960 * 20),
             track: None,
+            sub_track: None,
         })
         .unwrap();
     let during = peak_after(&mut rig.engine, 2);
@@ -448,6 +450,35 @@ fn a_recording_shows_its_progress_and_becomes_one_undo_step() {
 }
 
 #[test]
+fn a_take_leaves_a_sub_track_clip_whole() {
+    let mut rig = recording_rig();
+    let track = rig.track;
+    let sub_track = SubTrackId::new(created(
+        &mut rig.session,
+        EditCommand::SubTrackAdd { track, name: None },
+    ));
+    let clip = EditCommand::PlacementAddEmpty {
+        track,
+        start: Tick(0),
+        end: Tick(3_840),
+        sub_track: Some(sub_track),
+    };
+    let placement = PlacementId::new(created(&mut rig.session, clip));
+    let before = rig.session.state().placements[&placement].clone();
+
+    rig.arm();
+    run(&mut rig.session, RuntimeAction::RecordStart);
+    for _ in 0..4 {
+        rig.record_one_block();
+    }
+    run(&mut rig.session, RuntimeAction::TransportStop);
+
+    assert_eq!(rig.session.state().assets.len(), 1);
+    assert_eq!(rig.session.state().placements.len(), 2);
+    assert_eq!(rig.session.state().placements[&placement], before);
+}
+
+#[test]
 fn a_take_survives_losing_the_device() {
     let mut rig = recording_rig();
     let mut errors = rig.engine.take_error_sink().unwrap();
@@ -624,6 +655,7 @@ fn replacing_the_generator_leaves_no_hung_note() {
             track: keys,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     let replace = |session: &mut Session| {

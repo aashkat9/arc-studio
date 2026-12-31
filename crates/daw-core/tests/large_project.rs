@@ -62,6 +62,7 @@ fn build_large_project(session: &mut Session) -> DeviceId {
                     track,
                     start,
                     end: None,
+                    sub_track: None,
                 },
             );
         }
@@ -203,6 +204,7 @@ fn live_placement_drag(session: &mut Session) -> (Duration, Duration) {
                 placement,
                 start: Tick(step as u64 * 10),
                 track: None,
+                sub_track: None,
             })
             .unwrap();
     }

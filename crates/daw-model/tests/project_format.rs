@@ -3,7 +3,7 @@
 
 use daw_model::{ChainId, DeviceTarget, PartNumber, ProjectState};
 
-const FIXTURE: &str = include_str!("fixtures/project_v14.json");
+const FIXTURE: &str = include_str!("fixtures/project_v15.json");
 
 #[test]
 fn a_saved_project_round_trips_to_identical_bytes() {

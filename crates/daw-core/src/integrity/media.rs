@@ -24,6 +24,7 @@ pub(super) fn check_ids(state: &ProjectState) -> Result<(), CoreError> {
         state.devices.get_max().map(|(id, _)| id.get()),
         state.chains.get_max().map(|(id, _)| id.get()),
         state.tracks.get_max().map(|(id, _)| id.get()),
+        state.sub_tracks.get_max().map(|(id, _)| id.get()),
     ]
     .into_iter()
     .flatten()
@@ -150,6 +151,14 @@ pub(super) fn check_media(state: &ProjectState, scope: &Scope) -> Result<(), Cor
                 placement.track
             )));
         };
+        if let Some(row) = placement.sub_track
+            && !(state.sub_tracks.contains_key(&row) && track.sub_tracks.contains(&row))
+        {
+            return Err(broken(format!(
+                "placement {id} is on sub-track {row}, which track {} does not have",
+                placement.track
+            )));
+        }
         if !track.kind.accepts(&state.clips[&placement.clip]) {
             let reason = match track.kind {
                 TrackKind::Audio => "MIDI clips can't go on an audio track",

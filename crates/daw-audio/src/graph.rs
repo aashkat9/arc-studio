@@ -19,7 +19,7 @@ use crate::engine::HeldNotes;
 pub(crate) use self::delay::DelayLine;
 use self::midi::MidiPlayer;
 pub(crate) use self::midi::MidiSchedule;
-pub(crate) use self::node::{ChainEntry, ClipRegion, Node, NodeKey, NodeOwner, Output};
+pub(crate) use self::node::{ChainEntry, ClipRegion, Node, NodeKey, NodeOwner, Output, RowGain};
 pub(crate) use self::pool::{PoolSlot, ProcessorPool};
 pub(crate) use self::render::InputBlock;
 pub(crate) use self::schedule::Schedule;
@@ -267,6 +267,14 @@ impl Graph {
         for node in &mut self.schedule.nodes {
             node.fader_left.snap();
             node.fader_right.snap();
+        }
+        self.snap_rows();
+    }
+
+    /// Puts every row's mute where it is heading. Does not allocate.
+    pub(crate) fn snap_rows(&mut self) {
+        for node in &mut self.schedule.nodes {
+            node.snap_rows();
         }
     }
 

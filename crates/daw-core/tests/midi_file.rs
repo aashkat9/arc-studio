@@ -360,6 +360,7 @@ fn place(session: &mut Session, clip: ClipId, track: TrackId) {
         track,
         start: Tick(0),
         end: None,
+        sub_track: None,
     };
     created(session, command);
 }

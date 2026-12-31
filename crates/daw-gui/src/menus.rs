@@ -2,6 +2,7 @@
 //! Drawing lives in `menu_bar.rs`; nothing here knows about iced widgets.
 
 use daw_core::{routing_targets, sends_from};
+use daw_model::SubTrackId;
 use daw_model::{
     ChainId, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, GainParams,
     OutputTarget, ParametricEqParams, PartNumber, PlacementId, ProjectState, StockDevice, TrackId,
@@ -10,6 +11,7 @@ use daw_model::{
 use iced::keyboard::{Key, Modifiers, key::Named};
 
 use crate::app::{App, Message, Transport};
+use crate::arrange_rows::RowKind;
 use crate::context_menu::MenuSubject;
 use crate::dialogs::DialogMessage;
 use crate::dock::piano_roll::InstrumentMessage;
@@ -19,6 +21,7 @@ use crate::dock::{
     DockMessage, DockTab, add_beside, chain_of, generator_of, replaceable_generator,
     selected_device_slot, selected_devices, selected_effects,
 };
+use crate::sub_tracks::{SubTrackMessage, sub_tracks_not_muted};
 
 /// A key press, as the menus label it and `shortcut` recognises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +216,8 @@ pub struct Item {
     /// `None` shows the item disabled.
     pub message: Option<Message>,
     pub checked: bool,
+    /// Drawn in red: it removes something and asks nothing first.
+    pub destructive: bool,
 }
 
 #[expect(
@@ -242,6 +247,7 @@ fn item(label: impl Into<String>, message: Option<Message>) -> Item {
         shortcut: None,
         message,
         checked: false,
+        destructive: false,
     }
 }
 
@@ -251,6 +257,7 @@ fn keyed(label: impl Into<String>, command: Command, enabled: bool) -> Item {
         shortcut: Some(command.chord().label()),
         message: enabled.then(|| command.message()),
         checked: false,
+        destructive: false,
     }
 }
 
@@ -344,7 +351,6 @@ fn file_menu(app: &App, has_project: bool) -> Menu {
 /// What is selected, checked against the project so a stale id never reaches a menu.
 struct Selection {
     track: Option<TrackId>,
-    track_index: Option<usize>,
     placement: Option<PlacementId>,
 }
 
@@ -354,16 +360,11 @@ impl Selection {
             .view
             .selected_track
             .filter(|id| state.tracks.contains_key(id));
-        let track_index = track.and_then(|id| state.track_order.iter().position(|t| *t == id));
         let placement = app
             .view
             .selected_placement
             .filter(|id| state.placements.contains_key(id));
-        Self {
-            track,
-            track_index,
-            placement,
-        }
+        Self { track, placement }
     }
 }
 
@@ -430,59 +431,163 @@ fn remove_send_items(state: &ProjectState, from: TrackId) -> Vec<Item> {
 
 fn track_menu(state: &ProjectState, selection: &Selection) -> Menu {
     let selected = selection.track;
-    let track_count = state.track_order.len();
-
-    let move_by = |step: isize| -> Option<Message> {
-        let (track, index) = (selected?, selection.track_index?);
-        let target = index
-            .checked_add_signed(step)
-            .filter(|t| *t < track_count)?;
-        Some(Message::Edit(EditCommand::TrackMove {
-            track,
-            index: target,
-        }))
-    };
+    let move_by = |step: isize| selected.and_then(|track| move_track(state, track, step));
     let output_items = selected.map_or_else(Vec::new, |track| output_items(state, track));
     let add_send_items = selected.map_or_else(Vec::new, |from| add_send_items(state, from));
     let remove_send_items = selected.map_or_else(Vec::new, |from| remove_send_items(state, from));
 
     Menu {
         title: "Track",
-        entries: vec![
-            Entry::Item(item("New Track…", Some(Message::ShowAddTrack))),
-            Entry::Item(keyed("Add Audio Track", Command::AddAudioTrack, true)),
-            Entry::Item(keyed(
-                "Add Instrument Track",
-                Command::AddInstrumentTrack,
-                true,
-            )),
-            Entry::Item(item("Rename Track…", selected.map(Message::RenameStart))),
-            Entry::Separator,
-            Entry::Item(item("Move Track Up", move_by(-1))),
-            Entry::Item(item("Move Track Down", move_by(1))),
-            Entry::Separator,
-            Entry::Submenu {
-                label: "Output",
-                items: output_items,
-            },
-            Entry::Submenu {
-                label: "Add Send",
-                items: add_send_items,
-            },
-            Entry::Submenu {
-                label: "Remove Send",
-                items: remove_send_items,
-            },
-            Entry::Separator,
-            Entry::Item(keyed("Mute", Command::Mute, selected.is_some())),
-            Entry::Item(keyed("Solo", Command::Solo, selected.is_some())),
-            Entry::Separator,
-            Entry::Item(item(
-                "Delete Track",
-                selected.map(|track| Message::Edit(EditCommand::TrackRemove { track })),
-            )),
-        ],
+        entries: [
+            vec![
+                Entry::Item(item("New Track…", Some(Message::ShowAddTrack))),
+                Entry::Item(keyed("Add Audio Track", Command::AddAudioTrack, true)),
+                Entry::Item(keyed(
+                    "Add Instrument Track",
+                    Command::AddInstrumentTrack,
+                    true,
+                )),
+                Entry::Item(rename_track(selected)),
+            ],
+            sub_track_entries(state, selected),
+            vec![
+                Entry::Separator,
+                Entry::Item(item("Move Track Up", move_by(-1))),
+                Entry::Item(item("Move Track Down", move_by(1))),
+                Entry::Separator,
+                Entry::Submenu {
+                    label: "Output",
+                    items: output_items,
+                },
+                Entry::Submenu {
+                    label: "Add Send",
+                    items: add_send_items,
+                },
+                Entry::Submenu {
+                    label: "Remove Send",
+                    items: remove_send_items,
+                },
+                Entry::Separator,
+                Entry::Item(keyed("Mute", Command::Mute, selected.is_some())),
+                Entry::Item(keyed("Solo", Command::Solo, selected.is_some())),
+                Entry::Separator,
+                Entry::Item(delete_track(selected)),
+            ],
+        ]
+        .concat(),
     }
+}
+
+fn rename_track(track: Option<TrackId>) -> Item {
+    let message = track.map(|track| Message::RenameStart(RowKind::Track(track)));
+    item("Rename Track…", message)
+}
+
+fn delete_track(track: Option<TrackId>) -> Item {
+    let message = track.map(|track| Message::Edit(EditCommand::TrackRemove { track }));
+    item("Delete Track", message)
+}
+
+/// Moving `track` by `step` places, or `None` past either end.
+fn move_track(state: &ProjectState, track: TrackId, step: isize) -> Option<Message> {
+    let index = state.track_order.iter().position(|id| *id == track)?;
+    let target = index
+        .checked_add_signed(step)
+        .filter(|target| *target < state.track_order.len())?;
+    Some(Message::Edit(EditCommand::TrackMove {
+        track,
+        index: target,
+    }))
+}
+
+/// The sub-track items of a track, for the Track menu and the header's right-click.
+fn sub_track_entries(state: &ProjectState, track: Option<TrackId>) -> Vec<Entry> {
+    let send = |message: fn(TrackId) -> SubTrackMessage| {
+        track.map(|track| Message::SubTracks(message(track)))
+    };
+    let mutable = track.filter(|track| sub_tracks_not_muted(state, *track).next().is_some());
+    vec![
+        Entry::Item(item("Add Sub-Track", send(SubTrackMessage::Add))),
+        Entry::Item(item(
+            "Move Overlapping Clips to Sub-Tracks",
+            send(SubTrackMessage::Spread),
+        )),
+        Entry::Item(item(
+            "Mute All Sub-Tracks",
+            mutable.map(|track| Message::SubTracks(SubTrackMessage::MuteAll(track))),
+        )),
+    ]
+}
+
+/// The menu of a right-clicked track header. The click selected the track.
+fn track_header_entries(state: &ProjectState, track: TrackId) -> Vec<Entry> {
+    if !state.tracks.contains_key(&track) {
+        return Vec::new();
+    }
+    let selected = Some(track);
+    [
+        vec![Entry::Item(rename_track(selected))],
+        sub_track_entries(state, selected),
+        vec![
+            Entry::Separator,
+            Entry::Item(item("Move Track Up", move_track(state, track, -1))),
+            Entry::Item(item("Move Track Down", move_track(state, track, 1))),
+            Entry::Separator,
+            Entry::Item(keyed("Mute", Command::Mute, true)),
+            Entry::Item(keyed("Solo", Command::Solo, true)),
+            Entry::Separator,
+            Entry::Item(delete_track(selected)),
+        ],
+    ]
+    .concat()
+}
+
+/// The menu of a right-clicked sub-track header.
+fn sub_track_header_entries(state: &ProjectState, sub_track: SubTrackId) -> Vec<Entry> {
+    let (Some(found), Some(track)) = (
+        state.sub_tracks.get(&sub_track),
+        state.track_of_sub_track(sub_track),
+    ) else {
+        return Vec::new();
+    };
+    let rows = &state.tracks[&track].sub_tracks;
+    let index = rows.iter().position(|id| *id == sub_track);
+    let move_by = |step: isize| {
+        let target = index?
+            .checked_add_signed(step)
+            .filter(|target| *target < rows.len())?;
+        Some(Message::Edit(EditCommand::SubTrackMove {
+            sub_track,
+            index: target,
+        }))
+    };
+    let mixer = |label: &str, on: bool, mute, solo| Item {
+        checked: on,
+        ..item(
+            label,
+            Some(Message::Edit(EditCommand::SubTrackSetMixer {
+                sub_track,
+                mute,
+                solo,
+            })),
+        )
+    };
+    let rename = Message::RenameStart(RowKind::SubTrack(sub_track));
+    let delete = Message::SubTracks(SubTrackMessage::Delete(sub_track));
+    vec![
+        Entry::Item(item("Rename\u{2026}", Some(rename))),
+        Entry::Separator,
+        Entry::Item(mixer("Mute", found.mute, Some(!found.mute), None)),
+        Entry::Item(mixer("Solo", found.solo, None, Some(!found.solo))),
+        Entry::Separator,
+        Entry::Item(item("Move Up", move_by(-1))),
+        Entry::Item(item("Move Down", move_by(1))),
+        Entry::Separator,
+        Entry::Item(Item {
+            destructive: true,
+            ..item("Delete Sub-Track", Some(delete))
+        }),
+    ]
 }
 
 fn accepts(state: &ProjectState, track: TrackId, clip: ClipId) -> bool {
@@ -505,6 +610,7 @@ fn clip_menu(selection: &Selection, state: &ProjectState) -> Menu {
                         placement: id,
                         start: current.range.start,
                         track: Some(track),
+                        sub_track: None,
                     })),
                 )
             })
@@ -784,6 +890,16 @@ pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
         MenuSubject::Device(device) => return card_entries(app, device),
         MenuSubject::Chain(chain) => return chain_entries(app, chain),
         MenuSubject::AddTo(chain) => return add_to_entries(chain),
+        MenuSubject::Track(track) => {
+            return app.session.as_ref().map_or_else(Vec::new, |session| {
+                track_header_entries(session.state(), track)
+            });
+        }
+        MenuSubject::SubTrack(sub_track) => {
+            return app.session.as_ref().map_or_else(Vec::new, |session| {
+                sub_track_header_entries(session.state(), sub_track)
+            });
+        }
         MenuSubject::Instrument(_) | MenuSubject::Unplayed(_) | MenuSubject::Notes => {}
     }
     if !app.piano_roll_is_shown() {
@@ -799,7 +915,11 @@ pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
         }),
         MenuSubject::Unplayed(part) => unplayed_entries(state, shown.track, part),
         MenuSubject::Notes => note_entries(app, state, shown.track),
-        MenuSubject::Device(_) | MenuSubject::Chain(_) | MenuSubject::AddTo(_) => Vec::new(),
+        MenuSubject::Device(_)
+        | MenuSubject::Chain(_)
+        | MenuSubject::AddTo(_)
+        | MenuSubject::Track(_)
+        | MenuSubject::SubTrack(_) => Vec::new(),
     }
 }
 

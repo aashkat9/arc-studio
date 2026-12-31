@@ -11,7 +11,8 @@ use daw_model::{
     Asset, AssetId, AudioClip, Chain, ChainId, Clip, ClipId, Container, DeviceCategory, DeviceId,
     DeviceInstance, DeviceKind, DeviceTarget, DrumKit, MidiClip, MidiController, MidiNote,
     MidiPart, NoteId, NoteSupport, OutputTarget, Pad, PadLayer, PartNumber, Placement, PlacementId,
-    ProjectState, SendEdge, StockDevice, Tick, TickRange, Track, TrackId, TrackKind,
+    ProjectState, SendEdge, StockDevice, SubTrack, SubTrackId, Tick, TickRange, Track, TrackId,
+    TrackKind,
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -68,6 +69,29 @@ impl TestProject {
         self.state.tracks.insert(id, track);
         self.state.track_order.push(id);
         id
+    }
+
+    pub fn add_sub_track(&mut self, track: TrackId) -> SubTrackId {
+        let id = SubTrackId::new(self.state.allocate_id());
+        let row = SubTrack {
+            name: "row".to_owned(),
+            mute: false,
+            solo: false,
+        };
+        self.state.sub_tracks.insert(id, row);
+        let track = self.state.tracks.get_mut(&track).unwrap();
+        track.sub_tracks.push(id);
+        id
+    }
+
+    pub fn row(&mut self, id: SubTrackId) -> &mut SubTrack {
+        self.state.sub_tracks.get_mut(&id).unwrap()
+    }
+
+    /// Moves the placement made last to a sub-track.
+    pub fn move_last_to(&mut self, row: SubTrackId) {
+        let id = *self.state.placements.keys().next_back().unwrap();
+        self.state.placements.get_mut(&id).unwrap().sub_track = Some(row);
     }
 
     pub fn add_send(&mut self, from_track: TrackId, to_bus: TrackId, pre_fader: bool) {
@@ -211,6 +235,7 @@ impl TestProject {
                 },
                 source_offset_samples: 0,
                 source_offset_ticks: 0,
+                sub_track: None,
             },
         );
     }
@@ -323,6 +348,7 @@ impl TestProject {
                 },
                 source_offset_samples: 0,
                 source_offset_ticks: 0,
+                sub_track: None,
             },
         );
         clip

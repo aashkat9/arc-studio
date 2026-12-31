@@ -1,6 +1,6 @@
 {
-  "schema_version": 14,
-  "next_id": 25,
+  "schema_version": 15,
+  "next_id": 26,
   "project_sample_rate": 48000,
   "tempo_map": {
     "0": 120.0
@@ -84,6 +84,7 @@
     "6": {
       "clip": 5,
       "track": 1,
+      "sub_track": 25,
       "range": {
         "start": 0,
         "end": 480
@@ -359,7 +360,10 @@
       "device_chain": [],
       "output": {
         "bus": 3
-      }
+      },
+      "sub_tracks": [
+        25
+      ]
     },
     "2": {
       "name": "Bass",
@@ -394,6 +398,13 @@
         18
       ],
       "output": "master"
+    }
+  },
+  "sub_tracks": {
+    "25": {
+      "name": "Sub-track 1",
+      "mute": true,
+      "solo": false
     }
   },
   "track_order": [

@@ -123,6 +123,7 @@ fn removing_a_clip_that_is_placed_is_refused() {
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
 
@@ -150,6 +151,7 @@ fn removing_a_track_that_uses_a_bus_cascades_to_its_placements_and_devices() {
             track: drums,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     add_gain(&mut session, drums);
@@ -1020,6 +1022,7 @@ fn a_placement_without_an_end_covers_the_whole_clip() {
             track,
             start: Tick(960),
             end: None,
+            sub_track: None,
         })
         .unwrap();
 
@@ -1043,6 +1046,7 @@ fn moving_a_placement_keeps_its_length_and_can_change_track() {
                 track: a,
                 start: Tick(0),
                 end: Some(Tick(100)),
+                sub_track: None,
             })
             .unwrap()
             .created
@@ -1054,6 +1058,7 @@ fn moving_a_placement_keeps_its_length_and_can_change_track() {
             placement,
             start: Tick(5_000),
             track: Some(b),
+            sub_track: None,
         })
         .unwrap();
 
@@ -1344,6 +1349,7 @@ fn build_live_project(session: &mut Session) -> LiveProject {
                 track: a,
                 start: Tick(0),
                 end: Some(Tick(100)),
+                sub_track: None,
             })
             .unwrap()
             .created
@@ -1398,6 +1404,7 @@ fn every_live_command_changes_the_project_like_apply_does() {
             placement: ids.placement,
             start: Tick(960),
             track: Some(ids.b),
+            sub_track: None,
         },
         EditCommand::TrackSetMixer {
             track: ids.a,
@@ -1651,6 +1658,7 @@ fn place_tone(session: &mut Session, track: TrackId, start: u64) -> PlacementId 
             track,
             start: Tick(start),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     PlacementId::new(applied.created.unwrap())
@@ -1831,6 +1839,7 @@ fn a_duplicate_shows_the_same_part_of_the_clip_at_the_new_position() {
             placement,
             track: b,
             start: Tick(2_000),
+            sub_track: None,
         })
         .unwrap();
 
@@ -1856,6 +1865,7 @@ fn an_empty_placement_has_a_clip_without_audio_and_cannot_grow_past_its_length()
             track,
             start: Tick(3_840),
             end: Tick(7_680),
+            sub_track: None,
         })
         .unwrap();
     let placement = PlacementId::new(applied.created.unwrap());
@@ -2054,6 +2064,7 @@ fn edits_that_point_outside_the_project_are_refused_and_change_nothing() {
         track,
         start: Tick(10),
         end: Tick(10),
+        sub_track: None,
     });
     assert!(matches!(empty, Err(CoreError::EmptyRange)));
     let moved = session.apply(EditCommand::TrackMove { track, index: 9 });
@@ -2136,6 +2147,7 @@ fn tempos_and_positions_far_outside_music_are_refused() {
             track,
             start: far,
             end: Tick(far.0 + 960),
+            sub_track: None,
         },
     ] {
         assert!(session.apply(command.clone()).is_err(), "{command:?}");
@@ -2170,6 +2182,7 @@ fn a_project_too_long_for_one_wav_file_is_not_rendered() {
             track: TrackId::new(track),
             start: Tick(100_000_000),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     session.save().unwrap();
@@ -2212,6 +2225,7 @@ fn stored_audio_that_does_not_match_its_hash_is_not_loaded() {
             track: TrackId::new(track),
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     session.save().unwrap();
@@ -2267,6 +2281,7 @@ fn place(session: &mut Session, clip: ClipId, track: TrackId) -> PlacementId {
             track,
             start: Tick(0),
             end: None,
+            sub_track: None,
         })
         .unwrap();
     PlacementId::new(applied.created.unwrap())
@@ -2307,6 +2322,7 @@ fn a_clip_only_goes_on_a_track_of_its_kind() {
                 track,
                 start: Tick(0),
                 end: None,
+                sub_track: None,
             },
         );
     }
@@ -2317,6 +2333,7 @@ fn a_clip_only_goes_on_a_track_of_its_kind() {
                 placement,
                 start: Tick(0),
                 track: Some(track),
+                sub_track: None,
             },
         );
         assert_wrong_kind(
@@ -2325,6 +2342,7 @@ fn a_clip_only_goes_on_a_track_of_its_kind() {
                 placement,
                 start: Tick(0),
                 track,
+                sub_track: None,
             },
         );
     }

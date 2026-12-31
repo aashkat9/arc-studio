@@ -10,7 +10,7 @@ use daw_model::{
     ChainId, ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind,
     DeviceTarget, DrumKit, EditCommand, ExternalDevice, GainParams, MonitorMode, NoteId,
     OutputTarget, ParamId, ParametricEqParams, PartNumber, PlacementId, PluginFormat, StockDevice,
-    SynthParams, Tick, TrackId, TrackInput, TrackKind,
+    SubTrackId, SynthParams, Tick, TrackId, TrackInput, TrackKind,
 };
 
 /// The environment variable that names the project file. A test checks it matches
@@ -167,6 +167,9 @@ pub enum EditCommands {
     /// Add, remove, reorder and mix tracks
     #[command(subcommand)]
     Track(TrackCommands),
+    /// Add and mix the extra rows of clips under a track. They play through the track's devices
+    #[command(subcommand)]
+    SubTrack(SubTrackCommands),
     /// Mix the master track
     #[command(subcommand)]
     Master(MasterCommands),
@@ -258,6 +261,42 @@ pub enum TrackCommands {
         track: TrackId,
         #[arg(value_enum)]
         mode: MonitorChoice,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SubTrackCommands {
+    /// Add a sub-track under a track. Prints the sub-track ID
+    Add {
+        track: TrackId,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a sub-track. Its clips leave the timeline
+    Remove {
+        sub_track: SubTrackId,
+    },
+    /// Move a sub-track to a position under its track, counting from 0
+    Move {
+        sub_track: SubTrackId,
+        index: usize,
+    },
+    Rename {
+        sub_track: SubTrackId,
+        name: String,
+    },
+    /// Set a sub-track's mute and solo. A setting left out keeps its value
+    Mixer {
+        sub_track: SubTrackId,
+        #[arg(long)]
+        mute: Option<bool>,
+        #[arg(long)]
+        solo: Option<bool>,
+    },
+    /// Move overlapping clips to sub-tracks, adding as few as it takes. The track sounds the
+    /// same afterwards. Prints the ID of each new sub-track
+    Spread {
+        track: TrackId,
     },
 }
 
@@ -453,12 +492,20 @@ pub enum PlaceCommands {
         /// End position in ticks. Defaults to the end of the whole clip
         #[arg(long)]
         end: Option<Tick>,
+        /// Put it on this sub-track of the track instead of the main row
+        #[arg(long)]
+        sub_track: Option<SubTrackId>,
     },
+    /// Move a placement in time, or to another row
     Move {
         placement: PlacementId,
         start: Tick,
+        /// The track's main row, also when the clip is already on this track
         #[arg(long)]
         track: Option<TrackId>,
+        /// A sub-track of `--track`, or of the clip's own track when that is left out
+        #[arg(long)]
+        sub_track: Option<SubTrackId>,
     },
     Remove {
         placement: PlacementId,
@@ -481,12 +528,18 @@ pub enum PlaceCommands {
         placement: PlacementId,
         track: TrackId,
         start: Tick,
+        /// Put it on this sub-track of the track instead of the main row
+        #[arg(long)]
+        sub_track: Option<SubTrackId>,
     },
     /// Place a new empty clip that makes no sound. Prints the placement ID
     AddEmpty {
         track: TrackId,
         start: Tick,
         end: Tick,
+        /// Put it on this sub-track of the track instead of the main row
+        #[arg(long)]
+        sub_track: Option<SubTrackId>,
     },
 }
 
@@ -867,6 +920,7 @@ impl EditCommands {
                 denominator,
             },
             EditCommands::Track(command) => command.into_edit_command(),
+            EditCommands::SubTrack(command) => command.into_edit_command(),
             EditCommands::Master(MasterCommands::Mixer { gain_db, mute }) => {
                 EditCommand::MasterSetMixer { gain_db, mute }
             }
@@ -933,6 +987,33 @@ impl TrackCommands {
                 track,
                 mode: mode.into(),
             },
+        }
+    }
+}
+
+impl SubTrackCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            SubTrackCommands::Add { track, name } => EditCommand::SubTrackAdd { track, name },
+            SubTrackCommands::Remove { sub_track } => EditCommand::SubTrackRemove { sub_track },
+            SubTrackCommands::Move { sub_track, index } => {
+                EditCommand::SubTrackMove { sub_track, index }
+            }
+            SubTrackCommands::Rename { sub_track, name } => {
+                EditCommand::SubTrackRename { sub_track, name }
+            }
+            SubTrackCommands::Mixer {
+                sub_track,
+                mute,
+                solo,
+            } => EditCommand::SubTrackSetMixer {
+                sub_track,
+                mute,
+                solo,
+            },
+            SubTrackCommands::Spread { .. } => {
+                unreachable!("several edits, so it is handled before this")
+            }
         }
     }
 }
@@ -1048,20 +1129,24 @@ impl PlaceCommands {
                 track,
                 start,
                 end,
+                sub_track,
             } => EditCommand::PlacementAdd {
                 clip,
                 track,
                 start,
                 end,
+                sub_track,
             },
             PlaceCommands::Move {
                 placement,
                 start,
                 track,
+                sub_track,
             } => EditCommand::PlacementMove {
                 placement,
                 start,
                 track,
+                sub_track,
             },
             PlaceCommands::Remove { placement } => EditCommand::PlacementRemove { placement },
             PlaceCommands::Resize {
@@ -1080,14 +1165,24 @@ impl PlaceCommands {
                 placement,
                 track,
                 start,
+                sub_track,
             } => EditCommand::PlacementDuplicate {
                 placement,
                 track,
                 start,
+                sub_track,
             },
-            PlaceCommands::AddEmpty { track, start, end } => {
-                EditCommand::PlacementAddEmpty { track, start, end }
-            }
+            PlaceCommands::AddEmpty {
+                track,
+                start,
+                end,
+                sub_track,
+            } => EditCommand::PlacementAddEmpty {
+                track,
+                start,
+                end,
+                sub_track,
+            },
         }
     }
 }

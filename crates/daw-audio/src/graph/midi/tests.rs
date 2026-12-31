@@ -87,6 +87,7 @@ fn place(
             },
             source_offset_samples: 0,
             source_offset_ticks: offset,
+            sub_track: None,
         },
     );
 }
