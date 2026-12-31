@@ -98,6 +98,7 @@ impl AudioProcessor for GainProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PlayedNoteId;
     use crate::event::EventBuffer;
     use crate::process::test_context;
 
@@ -283,6 +284,7 @@ mod tests {
                 channel: 0,
                 key: 60,
                 velocity: 100,
+                id: PlayedNoteId::FIRST,
             },
             Event::MidiCc {
                 offset: 2,
@@ -294,6 +296,7 @@ mod tests {
                 offset: 3,
                 channel: 0,
                 key: 60,
+                id: PlayedNoteId::FIRST,
             },
         ] {
             events.push(event).unwrap();

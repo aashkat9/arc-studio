@@ -3,9 +3,9 @@
 use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::events::io::{EventBuffer, OutputEventBuffer, TryPushError};
 use clack_host::events::spaces::CoreEventSpace;
-use clack_host::events::{Event as _, EventFlags, Match, UnknownEvent};
+use clack_host::events::{Event as _, EventFlags, UnknownEvent};
 use clack_host::prelude::*;
-use daw_dsp::Event;
+use daw_dsp::{Event, PlayedNoteId};
 use daw_model::ParamId;
 
 use crate::events::{PluginEdit, PluginOutput};
@@ -50,10 +50,11 @@ pub(crate) fn translate(events: &[Event], input: NoteInput, out: &mut EventBuffe
                 channel,
                 key,
                 velocity,
+                id,
             } => match input.notes {
                 Some(NoteDialectInUse::Clap) => {
                     let velocity = f64::from(velocity) / 127.0;
-                    out.push(&NoteOnEvent::new(offset, note(channel, key), velocity));
+                    out.push(&NoteOnEvent::new(offset, note(channel, key, id), velocity));
                 }
                 Some(NoteDialectInUse::Midi) => {
                     out.push(&MidiEvent::new(offset, 0, [0x90 | channel, key, velocity]));
@@ -64,9 +65,10 @@ pub(crate) fn translate(events: &[Event], input: NoteInput, out: &mut EventBuffe
                 offset,
                 channel,
                 key,
+                id,
             } => match input.notes {
                 Some(NoteDialectInUse::Clap) => {
-                    out.push(&NoteOffEvent::new(offset, note(channel, key), 0.0));
+                    out.push(&NoteOffEvent::new(offset, note(channel, key, id), 0.0));
                 }
                 Some(NoteDialectInUse::Midi) => {
                     out.push(&MidiEvent::new(offset, 0, [0x80 | channel, key, 0]));
@@ -91,8 +93,9 @@ pub(crate) fn translate(events: &[Event], input: NoteInput, out: &mut EventBuffe
     }
 }
 
-fn note(channel: u8, key: u8) -> Pckn {
-    Pckn::new(0_u16, u16::from(channel), u16::from(key), Match::<u32>::All)
+fn note(channel: u8, key: u8, id: PlayedNoteId) -> Pckn {
+    let id = id.get().cast_unsigned();
+    Pckn::new(0_u16, u16::from(channel), u16::from(key), id)
 }
 
 /// Takes and drops whatever a plugin sends while it is being set up: Arc caused that itself.
@@ -134,4 +137,47 @@ fn plugin_edit(event: &UnknownEvent) -> Option<PluginEdit> {
         _ => return None,
     };
     Some(edit)
+}
+
+#[cfg(test)]
+mod tests {
+    use daw_dsp::PlayedNoteId;
+
+    use super::*;
+
+    #[test]
+    fn a_note_on_and_its_note_off_carry_the_note_id() {
+        let id = PlayedNoteId::FIRST.next();
+        let events = [
+            Event::NoteOn {
+                offset: 0,
+                channel: 1,
+                key: 60,
+                velocity: 100,
+                id,
+            },
+            Event::NoteOff {
+                offset: 1,
+                channel: 1,
+                key: 60,
+                id,
+            },
+        ];
+        let input = NoteInput {
+            notes: Some(NoteDialectInUse::Clap),
+            midi: false,
+        };
+        let mut out = EventBuffer::new();
+
+        translate(&events, input, &mut out);
+
+        let ids: Vec<_> = (0..out.len())
+            .filter_map(|index| match out.get(index)?.as_core_event()? {
+                CoreEventSpace::NoteOn(event) => Some(event.pckn().note_id),
+                CoreEventSpace::NoteOff(event) => Some(event.pckn().note_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [Pckn::new(0_u16, 1_u16, 60_u16, 2_u32).note_id; 2]);
+    }
 }

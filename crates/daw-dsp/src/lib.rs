@@ -11,6 +11,6 @@ mod ramp;
 pub use devices::{
     DrumKitProcessor, EqProcessor, GainProcessor, PadAudio, SynthProcessor, create_processor,
 };
-pub use event::{Event, EventBuffer, EventBufferFull};
+pub use event::{Event, EventBuffer, EventBufferFull, PlayedNoteId};
 pub use process::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext, TransportInfo};
 pub use ramp::{Ramp, ramp_frames};

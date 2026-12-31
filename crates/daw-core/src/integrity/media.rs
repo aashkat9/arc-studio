@@ -5,6 +5,7 @@ use super::routing::wrong_kind;
 use super::scope::Scope;
 use crate::error::CoreError;
 use daw_model::{AudioClip, Clip, ClipId, MAX_TICK, MidiClip, ProjectState, TrackKind};
+use std::collections::BTreeSet;
 
 /// The highest `next_id` a project may hold. No project gets near it by editing, so
 /// [`ProjectState::allocate_id`] cannot overflow.
@@ -80,28 +81,37 @@ fn check_audio_clip(state: &ProjectState, id: ClipId, clip: &AudioClip) -> Resul
 fn check_midi_clip(state: &ProjectState, id: ClipId, clip: &MidiClip) -> Result<(), CoreError> {
     let invalid = |error| broken(format!("clip {id}: {error}"));
     MidiClip::check_length(clip.length).map_err(invalid)?;
-    if let Some((note, _)) = clip.notes.get_max()
-        && note.get() >= state.next_id
-    {
-        return Err(broken(format!(
-            "note id {note} is in use but next_id is {}",
-            state.next_id
-        )));
-    }
-    for note in clip.notes.values() {
-        note.check().map_err(invalid)?;
-    }
-    for point in &clip.controllers {
-        point.check().map_err(invalid)?;
-    }
-    let sorted = clip
-        .controllers
-        .windows(2)
-        .all(|pair| pair[0].key() < pair[1].key());
-    if !sorted {
-        return Err(broken(format!(
-            "clip {id} has controller points out of order or repeated"
-        )));
+    let mut note_ids = BTreeSet::new();
+    for (number, part) in &clip.parts {
+        if part.is_empty() {
+            return Err(broken(format!("clip {id} stores an empty part {number}")));
+        }
+        if let Some((note, _)) = part.notes.get_max()
+            && note.get() >= state.next_id
+        {
+            return Err(broken(format!(
+                "note id {note} is in use but next_id is {}",
+                state.next_id
+            )));
+        }
+        for (note_id, note) in &part.notes {
+            if !note_ids.insert(*note_id) {
+                return Err(broken(format!("clip {id} uses note id {note_id} twice")));
+            }
+            note.check().map_err(invalid)?;
+        }
+        for point in &part.controllers {
+            point.check().map_err(invalid)?;
+        }
+        let sorted = part
+            .controllers
+            .windows(2)
+            .all(|pair| pair[0].key() < pair[1].key());
+        if !sorted {
+            return Err(broken(format!(
+                "clip {id} has controller points out of order or repeated"
+            )));
+        }
     }
     Ok(())
 }

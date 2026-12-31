@@ -11,6 +11,8 @@ use crate::PluginHostError;
 use crate::clap::instance::ClapInstance;
 use crate::format::{Activation, EditorKind, Module, NodeRequest, Processor};
 #[cfg(target_os = "linux")]
+use daw_model::NoteSupport;
+
 use crate::platform::Ready;
 use crate::platform::{ResizeHints, Size, WindowId};
 use crate::requests::{MainRequests, SharedRequests};
@@ -47,6 +49,14 @@ impl Backend {
         match self {
             Self::Clap(instance) => instance.activate(config, params),
             Self::Vst3(instance) => instance.activate(config, params),
+        }
+    }
+
+    /// Only for an active plugin.
+    pub(crate) fn note_support(&mut self) -> NoteSupport {
+        match self {
+            Self::Clap(instance) => instance.note_support(),
+            Self::Vst3(instance) => instance.note_support(),
         }
     }
 

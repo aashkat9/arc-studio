@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Projects from 0.1.0 and 0.1.1 open in the new project format. Before the first change to such a file, Arc keeps the original beside it as `<name> (format 12).arc`.
+- Two notes on one key no longer cut each other off. Stock instruments, and plugins that support it, play both; other plugins hold the key until nothing holds it. **Allow overlapping notes** on a plugin's card overrides this. Existing projects sound different only where notes overlap on one key.
+- A save that fails now says why and offers Save As.
+- `arc note`, `arc cc` and `arc clip import-midi` take `--part`, to put notes and controllers in parts other than the first. A track's instrument plays part 1 only, and the piano roll says when a clip has notes it does not show.
+- Exporting a `.mid` file keeps every part of a clip, each in its own track.
+- After you stop or move the playhead, a plugin's leftover reverb or delay no longer sounds at the new position. If you press play at once, playback can start a second or two late while the plugin empties.
+- Device cards are calmer: the cables between them and the piano-key stripes on instruments are gone.
+
 ## 0.1.1
 
 - A plugin window's own on-screen keyboard now makes sound while the song is stopped.

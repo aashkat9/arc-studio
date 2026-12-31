@@ -178,5 +178,6 @@ pub fn test_plugin(plugins: &TestPlugins, plugin_id: &str) -> daw_model::DeviceK
         state: Default::default(),
         params: Default::default(),
         pinned_params: Vec::new(),
+        overlapping_notes: None,
     })
 }

@@ -1,5 +1,6 @@
 //! The project file: one SQLite database holding the project, its audio files and its backups.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -7,12 +8,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daw_model::{Asset, ProjectState};
+use daw_model::{Asset, ProjectState, SCHEMA_VERSION};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, db_error, io_error};
+use crate::library::create_numbered;
 use crate::plugins::states::{MAX_STATE_BYTES, PluginStateStore, named_states};
 use crate::project::format::{parse_project, serialize};
 use crate::project::{hex, unix_ms};
@@ -89,6 +91,8 @@ impl fmt::Display for AutosaveId {
 pub(crate) struct ProjectFile {
     conn: Connection,
     path: PathBuf,
+    /// Where the original of an older project was kept, until the session reports it.
+    kept_original: RefCell<Option<PathBuf>>,
 }
 
 impl ProjectFile {
@@ -120,6 +124,7 @@ impl ProjectFile {
         let file = Self {
             conn,
             path: path.to_path_buf(),
+            kept_original: RefCell::default(),
         };
         // A new project has no plugin states yet.
         file.save_project(state, &PluginStateStore::default())?;
@@ -165,7 +170,99 @@ impl ProjectFile {
         Ok(Self {
             conn,
             path: path.to_path_buf(),
+            kept_original: RefCell::default(),
         })
+    }
+
+    /// The connection every write goes through. A project from an older version is copied
+    /// first and then brought up to this build's format, so the original stays as it was.
+    fn writable(&self) -> Result<&Connection, CoreError> {
+        if let Some(format) = self.old_format()? {
+            let kept = self
+                .keep_original(format)
+                .map_err(|error| CoreError::KeepOriginal(Box::new(error)))?;
+            self.kept_original.replace(Some(kept));
+            let json = serialize(&self.read_project()?);
+            self.conn
+                .execute("UPDATE project SET json = ?1 WHERE id = 1", [json])
+                .map_err(db_error(&self.path))?;
+        }
+        Ok(&self.conn)
+    }
+
+    /// The format of the saved project when it is older than this build's.
+    pub(crate) fn old_format(&self) -> Result<Option<u32>, CoreError> {
+        let found: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(json, '$.schema_version') FROM project WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error(&self.path))?;
+        Ok(found
+            .flatten()
+            .and_then(|format| u32::try_from(format).ok())
+            .filter(|format| *format < SCHEMA_VERSION))
+    }
+
+    /// Copies the whole file, history and autosaves included, to "Name (format N).ext" beside
+    /// it. A failure leaves no file behind.
+    fn keep_original(&self, format: u32) -> Result<PathBuf, CoreError> {
+        let mut temp_name = self.path.file_name().unwrap_or_default().to_owned();
+        temp_name.push(".original.tmp");
+        let temp = self.path.with_file_name(temp_name);
+        let kept = self.copy_aside(&temp, format);
+        if kept.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        kept
+    }
+
+    fn copy_aside(&self, temp: &Path, format: u32) -> Result<PathBuf, CoreError> {
+        let folder = self
+            .path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // VACUUM INTO takes an empty file. Making it first reports a folder that cannot be
+        // written to in the operating system's words.
+        let _ = fs::remove_file(temp);
+        fs::File::create_new(temp).map_err(io_error(temp))?;
+        self.vacuum_into(temp)?;
+        // The copy is all that is left of the original, so it must survive a power cut.
+        // Windows only syncs a file opened for writing.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(temp)
+            .and_then(|file| file.sync_all())
+            .map_err(io_error(temp))?;
+
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut name = format!("{stem} (format {format})");
+        if let Some(extension) = self.path.extension() {
+            name = format!("{name}.{}", extension.to_string_lossy());
+        }
+        // Reserved under a free name, so no file is replaced.
+        let (kept, _) = create_numbered(&folder.join(name), folder, |path| {
+            fs::File::create_new(path)
+        })?;
+        if let Err(error) = fs::rename(temp, &kept) {
+            let _ = fs::remove_file(&kept);
+            return Err(io_error(&kept)(error));
+        }
+        // On Unix the new name is only durable once the folder is.
+        #[cfg(unix)]
+        fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .map_err(io_error(folder))?;
+        Ok(kept)
+    }
+
+    /// Where [`ProjectFile::writable`] kept the original. Given once.
+    pub(crate) fn take_kept_original(&self) -> Option<PathBuf> {
+        self.kept_original.take()
     }
 
     /// Loads and checks the saved project.
@@ -190,7 +287,7 @@ impl ProjectFile {
         let json = serialize(state);
         let now = unix_ms_i64();
         let tx = self
-            .conn
+            .writable()?
             .unchecked_transaction()
             .map_err(db_error(&self.path))?;
         tx.execute(
@@ -217,7 +314,7 @@ impl ProjectFile {
     ) -> Result<AutosaveId, CoreError> {
         let written_at_ms = unix_ms();
         let tx = self
-            .conn
+            .writable()?
             .unchecked_transaction()
             .map_err(db_error(&self.path))?;
         tx.execute(
@@ -277,13 +374,25 @@ impl ProjectFile {
     /// Sets every autosave aside, so none is offered for recovery again. The rows are kept in
     /// case the user changes their mind.
     pub(crate) fn discard_autosaves(&self) -> Result<(), CoreError> {
-        self.conn
-            .execute(
-                "UPDATE history SET kind = ?1 WHERE kind = ?2",
-                [KIND_DISCARDED, KIND_AUTOSAVE],
+        // Writing nothing must not count as a change to an older project.
+        let any: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM history WHERE kind = ?1)",
+                [KIND_AUTOSAVE],
+                |row| row.get(0),
             )
             .map_err(db_error(&self.path))?;
-        prune_history(&self.conn, KIND_DISCARDED).map_err(db_error(&self.path))
+        if !any {
+            return Ok(());
+        }
+        let conn = self.writable()?;
+        conn.execute(
+            "UPDATE history SET kind = ?1 WHERE kind = ?2",
+            [KIND_DISCARDED, KIND_AUTOSAVE],
+        )
+        .map_err(db_error(&self.path))?;
+        prune_history(conn, KIND_DISCARDED).map_err(db_error(&self.path))
     }
 
     /// The stored plugin state. `None` when the file holds none under this hash, or holds
@@ -308,7 +417,7 @@ impl ProjectFile {
         sha256: &str,
         bytes: &[u8],
     ) -> Result<(), CoreError> {
-        self.conn
+        self.writable()?
             .execute(
                 "INSERT OR REPLACE INTO assets (path, sha256, data) VALUES (?1, ?2, ?3)",
                 params![path, sha256, bytes],
@@ -318,7 +427,7 @@ impl ProjectFile {
     }
 
     pub(crate) fn delete_asset(&self, path: &str) -> Result<(), CoreError> {
-        self.conn
+        self.writable()?
             .execute("DELETE FROM assets WHERE path = ?1", [path])
             .map_err(db_error(&self.path))?;
         Ok(())
@@ -384,9 +493,8 @@ impl ProjectFile {
         copied
     }
 
-    fn write_clean_copy(&self, temp: &Path) -> Result<(), CoreError> {
-        // VACUUM INTO needs a target that does not exist yet.
-        let _ = fs::remove_file(temp);
+    /// A consistent copy of the whole database at `temp`, which is missing or empty.
+    fn vacuum_into(&self, temp: &Path) -> Result<(), CoreError> {
         let target = temp.to_str().ok_or_else(|| {
             io_error(temp)(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -396,6 +504,13 @@ impl ProjectFile {
         self.conn
             .execute("VACUUM INTO ?1", [target])
             .map_err(db_error(temp))?;
+        Ok(())
+    }
+
+    fn write_clean_copy(&self, temp: &Path) -> Result<(), CoreError> {
+        // VACUUM INTO needs a target that does not exist yet.
+        let _ = fs::remove_file(temp);
+        self.vacuum_into(temp)?;
 
         // Closed again before the rename: Windows cannot rename an open file.
         let copy = Self::open(temp)?;
@@ -534,4 +649,70 @@ pub fn read_project(path: &Path) -> Result<ProjectState, CoreError> {
 /// Fails when the file cannot be opened as a project file or read.
 pub fn stored_asset_paths(path: &Path) -> Result<HashSet<String>, CoreError> {
     ProjectFile::open_read_only(path)?.asset_paths()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Writer = fn(&ProjectFile, &ProjectState);
+
+    /// The five ways a project file is written to.
+    const WRITERS: [(&str, Writer); 5] = [
+        ("save_project", |file, state| {
+            file.save_project(state, &PluginStateStore::default())
+                .unwrap();
+        }),
+        ("write_autosave", |file, state| {
+            file.write_autosave(state, &PluginStateStore::default())
+                .unwrap();
+        }),
+        ("discard_autosaves", |file, _| {
+            file.discard_autosaves().unwrap();
+        }),
+        ("insert_asset", |file, _| {
+            file.insert_asset("audio/new.wav", "0", b"new").unwrap();
+        }),
+        ("delete_asset", |file, _| {
+            file.delete_asset("audio/af036c_tone.wav").unwrap();
+        }),
+    ];
+
+    /// The saved format, the history rows and the audio files, read without the app's code.
+    fn contents(path: &Path) -> (i64, i64, i64) {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT json_extract(json, '$.schema_version') FROM project),
+                        (SELECT COUNT(*) FROM history),
+                        (SELECT COUNT(*) FROM assets)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn every_writer_keeps_one_copy_of_an_older_project_first() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format_12.arc");
+        for (name, write) in WRITERS {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("Song.arc");
+            fs::copy(&fixture, &path).unwrap();
+            let file = ProjectFile::open(&path).unwrap();
+            let state = file.read_project().unwrap();
+
+            write(&file, &state);
+
+            let kept = dir.path().join("Song (format 12).arc");
+            assert_eq!(file.take_kept_original(), Some(kept.clone()), "{name}");
+            assert_eq!(contents(&kept), (12, 11, 1), "{name}");
+            assert_eq!(contents(&path).0, i64::from(SCHEMA_VERSION), "{name}");
+            // Neither this handle nor the next one copies the file again.
+            write(&file, &state);
+            drop(file);
+            write(&ProjectFile::open(&path).unwrap(), &state);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "{name}");
+        }
+    }
 }

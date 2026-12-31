@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use daw_model::{
-    AuditionNote, ClipId, EditCommand, MidiClip, MidiNote, NoteId, PlacementId, RuntimeAction,
-    Tick, TrackId, loops,
+    AuditionNote, ClipId, EditCommand, MidiClip, MidiNote, NoteId, PartNumber, PlacementId,
+    RuntimeAction, Tick, TrackId, loops,
 };
 
 use super::{PianoRollMessage, grid_height, max_scroll_y, shown_clip};
@@ -194,7 +194,7 @@ impl App {
             return;
         };
         let (placement, track) = (shown.placement, shown.track);
-        let Some(note) = shown.clip.notes.get(&id).copied() else {
+        let Some(note) = shown.clip.part(PartNumber::FIRST).notes.get(&id).copied() else {
             return;
         };
         let mut selected = self.view.piano_roll.selected.clone();
@@ -203,7 +203,7 @@ impl App {
         }
         let originals: Vec<(NoteId, MidiNote)> = selected
             .iter()
-            .filter_map(|id| Some((*id, *shown.clip.notes.get(id)?)))
+            .filter_map(|id| Some((*id, *shown.clip.part(PartNumber::FIRST).notes.get(id)?)))
             .collect();
         let held_edge = match edge {
             Some(Edge::End) => note.start.0 + note.length.0,
@@ -273,7 +273,7 @@ impl App {
             };
             let changed: Vec<(NoteId, MidiNote)> = next
                 .iter()
-                .filter(|(id, note)| shown.clip.notes.get(id) != Some(note))
+                .filter(|(id, note)| shown.clip.part(PartNumber::FIRST).notes.get(id) != Some(note))
                 .copied()
                 .collect();
             for (id, note) in changed {
@@ -325,12 +325,12 @@ impl App {
         };
         let present: Vec<NoteId> = notes
             .iter()
-            .filter(|id| midi.notes.contains_key(*id))
+            .filter(|id| midi.part(PartNumber::FIRST).notes.contains_key(*id))
             .copied()
             .collect();
         let erased: Vec<(NoteId, MidiNote)> = present
             .iter()
-            .filter_map(|id| Some((*id, *midi.notes.get(id)?)))
+            .filter_map(|id| Some((*id, *midi.part(PartNumber::FIRST).notes.get(id)?)))
             .collect();
         for (id, note) in erased {
             self.roll_edit(
@@ -350,7 +350,7 @@ impl App {
         };
         let changed: Vec<(NoteId, MidiNote)> = notes
             .iter()
-            .filter_map(|id| Some((*id, *midi.notes.get(id)?)))
+            .filter_map(|id| Some((*id, *midi.part(PartNumber::FIRST).notes.get(id)?)))
             .filter(|(_, note)| note.velocity != velocity)
             .collect();
         self.view.piano_roll.next_velocity = velocity;
@@ -384,7 +384,7 @@ impl App {
         let dragged = drag
             .originals
             .iter()
-            .filter_map(|(id, _)| clip.notes.get(id));
+            .filter_map(|(id, _)| clip.part(PartNumber::FIRST).notes.get(id));
         let visible_end = (offset + range.length()).min(clip.length.0);
         let Some(end) = grown_end(
             &state.time_signatures,
@@ -440,7 +440,7 @@ impl App {
             return;
         }
         let origin = placement.range.start.0.cast_signed() - offset.cast_signed();
-        let last_note_end = reach(clip.notes.values());
+        let last_note_end = reach(clip.parts.values().flat_map(|part| part.notes.values()));
         let last_bar_end = grown_end(&state.time_signatures, origin, 0, last_note_end, 0);
         let end = set_by_hand.0.max(last_bar_end.unwrap_or(0));
         if end >= length.0 {
@@ -518,6 +518,7 @@ fn within(note: MidiNote, end: u64) -> MidiNote {
 fn add_command(clip: ClipId, note: &MidiNote) -> EditCommand {
     EditCommand::MidiNoteAdd {
         clip,
+        part: PartNumber::FIRST,
         start: note.start,
         length: note.length,
         pitch: note.pitch,
@@ -535,12 +536,13 @@ fn set_command(clip: ClipId, id: NoteId, note: &MidiNote) -> EditCommand {
         pitch: Some(note.pitch),
         velocity: Some(note.velocity),
         channel: None,
+        part: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{ClipId, EditCommand, MidiNote, PlacementId, Tick, TrackKind};
+    use daw_model::{ClipId, EditCommand, MidiNote, PartNumber, PlacementId, Tick, TrackKind};
     use tempfile::TempDir;
 
     use super::*;
@@ -591,7 +593,8 @@ mod tests {
     fn notes(app: &App, clip: ClipId) -> Vec<(u64, u64, u8, u8)> {
         let state = app.session.as_ref().unwrap().state();
         let midi = state.clips[&clip].as_midi().unwrap();
-        midi.notes
+        midi.part(PartNumber::FIRST)
+            .notes
             .values()
             .map(|note: &MidiNote| (note.start.0, note.length.0, note.pitch, note.velocity))
             .collect()
@@ -600,7 +603,7 @@ mod tests {
     fn note_ids(app: &App, clip: ClipId) -> Vec<NoteId> {
         let state = app.session.as_ref().unwrap().state();
         let midi = state.clips[&clip].as_midi().unwrap();
-        midi.notes.keys().copied().collect()
+        midi.part(PartNumber::FIRST).notes.keys().copied().collect()
     }
 
     fn draw(app: &mut App, start: u64, pitch: u8) {
@@ -680,6 +683,7 @@ mod tests {
         send(
             &mut app,
             Message::Edit(EditCommand::MidiNoteAdd {
+                part: PartNumber::FIRST,
                 clip,
                 start: Tick(0),
                 length: Tick(BEAT / 2),
@@ -889,6 +893,34 @@ mod tests {
         );
 
         send(&mut app, Message::Undo);
+        assert_eq!(
+            clip_and_placement_lengths(&app, clip, placement),
+            (2 * BAR, 2 * BAR)
+        );
+    }
+
+    #[test]
+    fn a_grown_clip_does_not_shrink_over_another_parts_notes() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, placement, clip) = app_with_clip(&dir);
+        draw(&mut app, BAR, 60);
+        let drawn = note_ids(&app, clip);
+        send(
+            &mut app,
+            Message::Edit(EditCommand::MidiNoteAdd {
+                part: "2".parse().unwrap(),
+                clip,
+                start: Tick(BAR),
+                length: Tick(BEAT),
+                pitch: 36,
+                velocity: 100,
+                channel: 0,
+            }),
+        );
+
+        roll(&mut app, PianoRollMessage::Erase(drawn));
+        roll(&mut app, PianoRollMessage::Released);
+
         assert_eq!(
             clip_and_placement_lengths(&app, clip, placement),
             (2 * BAR, 2 * BAR)

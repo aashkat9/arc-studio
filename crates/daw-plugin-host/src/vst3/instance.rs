@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use daw_dsp::ProcessConfig;
-use daw_model::DeviceCategory;
+use daw_model::{DeviceCategory, NoteSupport};
 use daw_vst3::{
     ActivateConfig, BusDirection, BusKind, ClassId, RenderMode, Requests, StateSource, ViewSize,
     Vst3Error, Vst3Instance, Vst3Module, Vst3Processor,
@@ -146,8 +146,23 @@ impl Vst3Backend {
             processor: Processor::Vst3(processor),
             latency: activation.latency,
             receives_midi: has_bus(BusKind::Event, BusDirection::Input),
+            note_support: self.note_support(),
             has_output: has_bus(BusKind::Audio, BusDirection::Output),
         })
+    }
+
+    /// VST3 notes carry IDs, but a plugin has no way to say that it keeps apart two on one key.
+    pub(crate) fn note_support(&self) -> NoteSupport {
+        let takes_notes = self
+            .instance
+            .buses()
+            .iter()
+            .any(|bus| bus.kind == BusKind::Event && bus.direction == BusDirection::Input);
+        if takes_notes {
+            NoteSupport::Ids
+        } else {
+            NoteSupport::None
+        }
     }
 
     /// Activates and hands the plugin its values in calls without audio.

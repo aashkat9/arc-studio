@@ -10,8 +10,8 @@ use daw_core::{
 };
 use daw_model::{
     Clip, ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EmptyClip, GainParams,
-    OutputTarget, Pad, ParamId, PlacementId, SCHEMA_VERSION, StockDevice, SynthParams, Tick,
-    TrackId, TrackInput, TrackKind,
+    OutputTarget, Pad, ParamId, PartNumber, PlacementId, SCHEMA_VERSION, StockDevice, SynthParams,
+    Tick, TrackId, TrackInput, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -715,7 +715,8 @@ fn a_project_file_with_an_out_of_range_send_gain_does_not_open() {
 
 #[test]
 fn only_the_current_schema_opens() {
-    for found in [u64::from(SCHEMA_VERSION) - 1, u64::from(SCHEMA_VERSION) + 1] {
+    // 12 is the oldest released format, which still opens (`older_projects.rs`).
+    for found in [11, u64::from(SCHEMA_VERSION) + 1] {
         let dir = TempDir::new().unwrap();
         let mut session = new_session(&dir);
         add_track(&mut session, "Unsaved");
@@ -892,6 +893,7 @@ fn replacing_the_generator_keeps_everything_else() {
     );
     session
         .apply(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
             clip,
             start: Tick(0),
             length: Tick(240),

@@ -32,6 +32,7 @@ use crate::layout;
 use crate::library_drag::{self, DragMessage};
 use crate::menus;
 use crate::meter_ballistics::StereoMeter;
+use crate::older_project;
 use crate::timeline_math::{EXIT_SECONDS, Snap, SnapSetting, Viewport};
 use crate::toolbar::Tool;
 use crate::typing_keyboard::{TypingKeyboard, typing_key};
@@ -116,6 +117,9 @@ pub enum Message {
     },
     ToggleTypingKeyboard,
     ReleaseTypedKeys,
+    /// The two buttons of the notice about an older project's original.
+    ShowKeptOriginal,
+    DismissKeptOriginal,
     Autosave,
     Transport(Transport),
     /// Arms or disarms a track for recording.
@@ -375,6 +379,8 @@ pub struct App {
     last_tick: Option<Instant>,
     /// The latest message. `toasts` is what is on screen.
     pub(crate) status: Option<String>,
+    /// Where the original of an older project was kept, shown until dismissed.
+    pub(crate) kept_original: Option<PathBuf>,
     pub(crate) toasts: Vec<Toast>,
     /// Plugins that may have crashed an earlier session, not yet told about.
     plugin_suspects: Vec<daw_core::PluginSuspect>,
@@ -425,6 +431,7 @@ impl App {
             last_tick: None,
             typing: TypingKeyboard::default(),
             status: None,
+            kept_original: None,
             toasts: Vec::new(),
             plugin_suspects: Vec::new(),
             record_armed: false,
@@ -654,6 +661,7 @@ impl App {
         let rows_before = self.arrangement_rows_height();
         let dock_before = self.dock_height();
         let mut task = self.apply_message(message);
+        self.note_kept_original();
         if self.dock_height() != dock_before {
             self.clamp_piano_roll_scroll();
         }
@@ -790,6 +798,8 @@ impl App {
             Message::ToggleTypingKeyboard => self.toggle_typing_keyboard(),
             Message::ReleaseTypedKeys => self.release_typed_keys(),
             Message::Autosave => self.autosave(),
+            Message::ShowKeptOriginal => self.show_kept_original(),
+            Message::DismissKeptOriginal => self.kept_original = None,
             Message::Transport(action) => self.transport(action),
             Message::ToggleArm(track) => self.toggle_arm(track),
             Message::Undo => {
@@ -1380,7 +1390,8 @@ impl App {
             page,
             generator_picker::layer(self),
             plugin_popup::layer(self),
-            library_drag::layer(self)
+            library_drag::layer(self),
+            older_project::layer(self)
         ]
         .into();
         let page: Element<'_, Message> =
@@ -1831,6 +1842,67 @@ pub(crate) mod tests {
         assert!(saves_the_current_state(&mut app));
         assert!(!app.save_failed);
         assert!(!app.has_unsaved_changes());
+    }
+
+    /// An app with the format 12 sample open, in `folder`.
+    fn app_with_older_project(folder: &std::path::Path) -> (App, PathBuf) {
+        let base = TempDir::new().unwrap();
+        let mut app = app_with_project(&base);
+        let path = folder.join("Song.arc");
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../daw-core/tests/fixtures/format_12.arc");
+        fs::copy(sample, &path).unwrap();
+        app.open(&path);
+        app.dialog = None;
+        (app, path)
+    }
+
+    #[test]
+    fn the_first_save_of_an_older_project_says_where_the_original_went() {
+        let dir = TempDir::new().unwrap();
+        let (mut app, _) = app_with_older_project(dir.path());
+        assert_eq!(app.kept_original, None, "opening changes nothing");
+        add_track(&mut app, "A");
+
+        send(&mut app, Message::Save);
+
+        assert_eq!(
+            app.kept_original,
+            Some(dir.path().join("Song (format 12).arc"))
+        );
+        send(&mut app, Message::DismissKeptOriginal);
+        assert_eq!(app.kept_original, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_cannot_keep_the_original_asks_what_to_do() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let (mut app, _) = app_with_older_project(dir.path());
+        let set_mode =
+            |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        add_track(&mut app, "A");
+        set_mode(0o555);
+
+        send(&mut app, Message::CloseRequested);
+        send(&mut app, Message::Dialog(DialogMessage::SaveAndContinue));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::SaveFailed {
+                then: Some(PendingAction::Close),
+                ..
+            })
+        ));
+        send(&mut app, Message::Dialog(DialogMessage::RetrySave));
+        assert!(matches!(app.dialog, Some(Dialog::SaveFailed { .. })));
+        assert!(app.has_unsaved_changes());
+        set_mode(0o755);
+        send(&mut app, Message::Dialog(DialogMessage::RetrySave));
+
+        assert!(app.dialog.is_none());
+        assert!(app.session.is_none(), "closing went on after the save");
     }
 
     #[test]
@@ -3752,6 +3824,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::Edit(EditCommand::MidiNoteAdd {
+                part: daw_model::PartNumber::FIRST,
                 clip,
                 start: Tick(0),
                 length: Tick(960),
@@ -3761,7 +3834,12 @@ pub(crate) mod tests {
             }),
         );
         let midi = state(&app).clips[&clip].as_midi().unwrap();
-        let note = *midi.notes.keys().next().unwrap();
+        let note = *midi
+            .part(daw_model::PartNumber::FIRST)
+            .notes
+            .keys()
+            .next()
+            .unwrap();
         app.view.piano_roll.selected.insert(note);
 
         send(&mut app, Message::Undo);

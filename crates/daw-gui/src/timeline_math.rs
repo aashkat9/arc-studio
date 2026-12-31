@@ -3,8 +3,9 @@
 
 use daw_core::{PeakBucket, PeakLevel};
 use daw_model::{
-    Asset, AudioClip, MidiClip, PPQN, TempoMap, Tick, TickRange, TimeSignature, TimeSignatureMap,
-    bar_beat_sixteenth, bar_start, loop_passes, sample_to_tick, tick_to_sample, ticks_per_beat,
+    Asset, AudioClip, MidiClip, PPQN, PartNumber, TempoMap, Tick, TickRange, TimeSignature,
+    TimeSignatureMap, bar_beat_sixteenth, bar_start, loop_passes, sample_to_tick, tick_to_sample,
+    ticks_per_beat,
 };
 use iced::Rectangle;
 
@@ -284,7 +285,7 @@ const NOTE_HEIGHT: f32 = 4.0;
 pub fn note_rects(clip: &MidiClip, offset: Tick, visible: Tick, area: Rectangle) -> Vec<Rectangle> {
     let mut heard: Vec<(u64, u64, u8)> = Vec::new();
     for pass in loop_passes(offset.0, visible.0, clip.length) {
-        for note in clip.notes.values() {
+        for note in clip.part(PartNumber::FIRST).notes.values() {
             let from = note.start.0.max(pass.ticks.start);
             let to = note
                 .start
@@ -489,17 +490,23 @@ mod tests {
         let clip = MidiClip {
             grown_from: None,
             length: Tick(1_000),
-            notes: [
-                note(0, 50),   // ends before the offset
-                note(300, 60), // crosses the left edge
-                note(600, 72),
-                note(1_000, 80), // past the clip's end
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(id, note)| (NoteId::new(id as u64 + 1), note))
+            parts: std::iter::once((
+                PartNumber::FIRST,
+                MidiPart {
+                    notes: [
+                        note(0, 50),   // ends before the offset
+                        note(300, 60), // crosses the left edge
+                        note(600, 72),
+                        note(1_000, 80), // past the clip's end
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(id, note)| (NoteId::new(id as u64 + 1), note))
+                    .collect(),
+                    controllers: Vec::new(),
+                },
+            ))
             .collect(),
-            controllers: Vec::new(),
         };
         let area = Rectangle::new(Point::new(10.0, 20.0), Size::new(60.0, 31.0));
 
@@ -529,8 +536,14 @@ mod tests {
         let clip = MidiClip {
             grown_from: None,
             length: Tick(400),
-            notes: [(NoteId::new(1), note)].into_iter().collect(),
-            controllers: Vec::new(),
+            parts: std::iter::once((
+                PartNumber::FIRST,
+                MidiPart {
+                    notes: [(NoteId::new(1), note)].into_iter().collect(),
+                    controllers: Vec::new(),
+                },
+            ))
+            .collect(),
         };
         let area = Rectangle::new(Point::ORIGIN, Size::new(1_000.0, 20.0));
 
@@ -555,8 +568,14 @@ mod tests {
         let clip = MidiClip {
             grown_from: None,
             length: Tick(100),
-            notes: std::iter::once((NoteId::new(1), note)).collect(),
-            controllers: Vec::new(),
+            parts: std::iter::once((
+                PartNumber::FIRST,
+                MidiPart {
+                    notes: std::iter::once((NoteId::new(1), note)).collect(),
+                    controllers: Vec::new(),
+                },
+            ))
+            .collect(),
         };
         let area = Rectangle::new(Point::ORIGIN, Size::new(100.0, 31.0));
 
@@ -593,6 +612,7 @@ mod tests {
     }
 
     use super::*;
+    use daw_model::MidiPart;
     use daw_model::{PPQN, TimeSignature};
 
     fn four_four_then_three_four() -> TimeSignatureMap {

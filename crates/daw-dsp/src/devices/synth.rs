@@ -11,7 +11,7 @@ use daw_model::{ParamId, SynthParams};
 use envelope::frames_in;
 use voice::{Controls, Voice, VoiceSettings};
 
-use crate::event::{Chunks, Event};
+use crate::event::{Chunks, Event, PlayedNoteId};
 use crate::process::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext};
 use crate::ramp::{Ramp, checked_value, ramp_frames};
 
@@ -130,9 +130,13 @@ impl SynthProcessor {
                 channel,
                 key,
                 velocity,
+                id,
                 ..
-            } => self.note_on(channel, key, velocity),
-            Event::NoteOff { channel, key, .. } => self.note_off(channel, key),
+            } => self.note_on(channel, key, id, velocity),
+            Event::NoteOff {
+                channel, key, id, ..
+            } => self
+                .release_keys(|voice| (voice.channel, voice.key, voice.id) == (channel, key, id)),
             Event::MidiCc {
                 channel,
                 controller,
@@ -142,20 +146,21 @@ impl SynthProcessor {
         }
     }
 
-    fn note_on(&mut self, channel: u8, key: u8, velocity: u8) {
+    fn note_on(&mut self, channel: u8, key: u8, id: PlayedNoteId, velocity: u8) {
         self.notes_started += 1;
         let glide_frames = frames_in(TAKE_OVER_SECONDS, self.settings.sample_rate) as u32;
         let index = self.voice_for(channel, key);
-        self.voices[index].start(channel, key, velocity, self.notes_started, glide_frames);
+        self.voices[index].start(channel, key, id, velocity, self.notes_started, glide_frames);
     }
 
-    /// The voice a new note takes: the one already on that key, then an idle one, then the
+    /// The voice a new note takes: one already let go on that key, then an idle one, then the
     /// quietest one that is releasing, then the oldest.
     fn voice_for(&self, channel: u8, key: u8) -> usize {
         let voices = || self.voices.iter().enumerate();
         let same_key = || {
-            voices()
-                .find(|(_, voice)| !voice.is_idle() && (voice.channel, voice.key) == (channel, key))
+            voices().find(|(_, voice)| {
+                !voice.is_idle() && !voice.key_down && (voice.channel, voice.key) == (channel, key)
+            })
         };
         let idle = || voices().find(|(_, voice)| voice.is_idle());
         let quietest_releasing = || {
@@ -171,14 +176,14 @@ impl SynthProcessor {
             .map_or(0, |(index, _)| index)
     }
 
-    fn note_off(&mut self, channel: u8, key: u8) {
-        let pedal_down = self.pedals[usize::from(channel & 15)];
+    /// Lets go of the keys of the voices that `released` picks. The pedal keeps them sounding.
+    fn release_keys(&mut self, released: impl Fn(&Voice) -> bool) {
         let held = self
             .voices
             .iter_mut()
-            .filter(|voice| voice.key_down && (voice.channel, voice.key) == (channel, key));
+            .filter(|voice| voice.key_down && released(voice));
         for voice in held {
-            if pedal_down {
+            if self.pedals[usize::from(voice.channel & 15)] {
                 voice.key_down = false;
                 voice.sustained = true;
             } else {
@@ -196,11 +201,7 @@ impl SynthProcessor {
                     voice.cut();
                 }
             }
-            CC_ALL_NOTES_OFF => {
-                for key in 0..=127 {
-                    self.note_off(channel, key);
-                }
-            }
+            CC_ALL_NOTES_OFF => self.release_keys(|voice| voice.channel == channel),
             _ => {}
         }
     }

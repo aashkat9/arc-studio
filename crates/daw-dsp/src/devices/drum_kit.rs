@@ -6,7 +6,7 @@ use std::sync::Arc;
 use daw_math::{db_to_gain, pan_gains};
 use daw_model::{DrumKit, DrumParam, Pad, ParamId};
 
-use crate::event::{Chunks, Event};
+use crate::event::{Chunks, Event, PlayedNoteId};
 use crate::process::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext};
 use crate::ramp::{Ramp, checked_value, ramp_frames};
 
@@ -62,6 +62,8 @@ fn tune_rate(semitones: f32) -> f64 {
 struct Voice {
     /// The index of the pad it plays, or `None` for a free voice.
     pad: Option<usize>,
+    /// Which note hit it.
+    id: Option<PlayedNoteId>,
     layer: usize,
     /// The next source frame to play.
     position: f64,
@@ -152,7 +154,9 @@ impl DrumKitProcessor {
     fn handle(&mut self, event: Event) {
         match event {
             Event::ParamChange { param, value, .. } => self.set_param(param, value),
-            Event::NoteOn { key, velocity, .. } => self.hit(key, velocity),
+            Event::NoteOn {
+                key, velocity, id, ..
+            } => self.hit(key, velocity, id),
             Event::MidiCc {
                 controller: CC_ALL_SOUND_OFF,
                 ..
@@ -161,13 +165,13 @@ impl DrumKitProcessor {
                     voice.stop(self.fade_step);
                 }
             }
-            Event::NoteOff { key, .. } => self.release(key),
+            Event::NoteOff { key, id, .. } => self.release(key, id),
             Event::MidiCc { .. } => {}
         }
     }
 
     /// Fades out the sounds of a gated pad over its decay, when its note ends.
-    fn release(&mut self, note: u8) {
+    fn release(&mut self, note: u8, id: PlayedNoteId) {
         let Some(index) = self.pads.iter().position(|pad| pad.note == note) else {
             return;
         };
@@ -181,13 +185,13 @@ impl DrumKitProcessor {
             self.fade_step
         };
         for voice in &mut self.voices {
-            if voice.pad == Some(index) {
+            if voice.pad == Some(index) && voice.id == Some(id) {
                 voice.stop(by);
             }
         }
     }
 
-    fn hit(&mut self, note: u8, velocity: u8) {
+    fn hit(&mut self, note: u8, velocity: u8, id: PlayedNoteId) {
         let Some(index) = self.pads.iter().position(|pad| pad.note == note) else {
             return;
         };
@@ -229,6 +233,7 @@ impl DrumKitProcessor {
         if let Some(free) = free {
             self.voices[free] = Voice {
                 pad: Some(index),
+                id: Some(id),
                 layer,
                 position: f64::from(self.pads[index].settings.start) * frames,
                 loudness,
@@ -385,6 +390,7 @@ impl AudioProcessor for DrumKitProcessor {
 
 #[cfg(test)]
 mod tests {
+    use crate::PlayedNoteId;
     use daw_model::{AssetId, PadLayer};
 
     use super::*;
@@ -456,6 +462,7 @@ mod tests {
             channel: 0,
             key,
             velocity: 127,
+            id: PlayedNoteId::FIRST,
         }
     }
 
@@ -466,6 +473,7 @@ mod tests {
             offset: 1,
             channel: 0,
             key: 36,
+            id: PlayedNoteId::FIRST,
         };
 
         let out = run(&mut processor, &[on(36), off], 128);
@@ -489,6 +497,7 @@ mod tests {
             channel: 0,
             key: 36,
             velocity,
+            id: PlayedNoteId::FIRST,
         };
 
         for (velocity, recorded) in [(1_u8, 0.25_f32), (59, 0.25), (60, 0.5), (127, 0.5)] {
@@ -532,11 +541,37 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_note_releases_only_its_own_hit_of_a_gated_pad() {
+        let mut processor = kit(&[0], 10_000);
+        set(&mut processor, "drum.36.gate", 1.0);
+        let other = Event::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 36,
+            velocity: 127,
+            id: PlayedNoteId::FIRST.next(),
+        };
+        let both = run(&mut processor, &[on(36), other], 64);
+        assert!((both[63] - 1.0).abs() < 1e-6, "{}", both[63]);
+        let off = Event::NoteOff {
+            offset: 0,
+            channel: 0,
+            key: 36,
+            id: PlayedNoteId::FIRST,
+        };
+
+        let out = run(&mut processor, &[off], 1_024);
+
+        assert!((out[1_023] - 0.5).abs() < 1e-6, "{}", out[1_023]);
+    }
+
+    #[test]
     fn the_end_of_a_note_releases_only_a_gated_pad() {
         let off = Event::NoteOff {
             offset: 0,
             channel: 0,
             key: 36,
+            id: PlayedNoteId::FIRST,
         };
         for (gate, decay_s, silent_from, sounding_at) in
             [(1.0, 0.0, 193, 100), (1.0, 0.01, 481, 400)]

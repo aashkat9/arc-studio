@@ -123,15 +123,15 @@ fn turn(first: impl FnOnce(&mut Instances)) {
             return;
         };
         first(instances);
-        instances.report_dirty();
+        instances.report_changes();
         while let Ok(message) = receiver.try_recv() {
             instances.handle(message);
-            instances.report_dirty();
+            instances.report_changes();
         }
         instances.run_timers();
         instances.run_rescans();
         instances.update_editors();
-        instances.report_dirty();
+        instances.report_changes();
     });
 }
 

@@ -15,12 +15,13 @@ use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
 use clack_extensions::tail::PluginTail;
 use clack_extensions::timer::{PluginTimer, TimerId};
+use clack_extensions::voice_info::{PluginVoiceInfo, VoiceInfoFlags};
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::events::io::EventBuffer;
 use clack_host::prelude::*;
 use daw_dsp::ProcessConfig;
-use daw_model::DeviceCategory;
 use daw_model::brand::APP_NAME;
+use daw_model::{DeviceCategory, NoteSupport};
 
 use crate::PluginHostError;
 use crate::clap::events::{DiscardEvents, NoteDialectInUse, NoteInput};
@@ -52,6 +53,7 @@ pub(crate) struct ClapInstance {
     /// `None` also when the plugin supports nothing this system has.
     gui: Option<PluginGui>,
     state: Option<PluginState>,
+    voice_info: Option<PluginVoiceInfo>,
 }
 
 impl ClapInstance {
@@ -90,6 +92,7 @@ impl ClapInstance {
         let note_ports = shared.get_extension::<PluginNotePorts>();
         let params = shared.get_extension::<PluginParams>();
         let state = shared.get_extension::<PluginState>();
+        let voice_info = shared.get_extension::<PluginVoiceInfo>();
         let render = shared.get_extension::<PluginRender>();
         let latency = shared.get_extension::<PluginLatency>();
         let tail = shared.get_extension::<PluginTail>();
@@ -148,6 +151,7 @@ impl ClapInstance {
             posix_fd,
             gui,
             state,
+            voice_info,
         })
     }
 
@@ -177,6 +181,7 @@ impl ClapInstance {
             .latency
             .map_or(0, |extension| extension.get(&self.plugin.plugin_handle()));
 
+        let note_support = self.note_support();
         let has_output = self.output_channels.first().is_some_and(|&count| count > 0);
         let processor = ClapProcessor::new(ClapSetup {
             processor,
@@ -191,8 +196,31 @@ impl ClapInstance {
             processor: Processor::Clap(processor),
             latency,
             receives_midi: self.notes.notes.is_some() || self.notes.midi,
+            note_support,
             has_output,
         })
+    }
+
+    /// How the active plugin takes notes that overlap on one key.
+    pub(crate) fn note_support(&mut self) -> NoteSupport {
+        match self.notes.notes {
+            None => NoteSupport::None,
+            Some(NoteDialectInUse::Midi) => NoteSupport::Midi,
+            Some(NoteDialectInUse::Clap) => {
+                let overlapping = self
+                    .voice_info
+                    .and_then(|extension| extension.get(&self.plugin.plugin_handle()))
+                    .is_some_and(|info| {
+                        info.flags
+                            .contains(VoiceInfoFlags::SUPPORTS_OVERLAPPING_NOTES)
+                    });
+                if overlapping {
+                    NoteSupport::Overlapping
+                } else {
+                    NoteSupport::Ids
+                }
+            }
+        }
     }
 
     pub(crate) fn deactivate(&mut self, processor: ClapProcessor) {

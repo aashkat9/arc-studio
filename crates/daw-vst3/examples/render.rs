@@ -144,9 +144,9 @@ fn play(
                     }
                     let offset = (frame - start) as u32;
                     if on {
-                        processor.note_on(offset, 0, key, 0.8);
+                        processor.note_on(offset, 0, key, 0.8, i32::from(key));
                     } else {
-                        processor.note_off(offset, 0, key);
+                        processor.note_off(offset, 0, key, i32::from(key));
                     }
                 }
             }

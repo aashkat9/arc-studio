@@ -275,7 +275,7 @@ fn stop_and_save(session: &mut Session) -> Result<()> {
         }
         println!("recorded {} take(s)", report.takes_added);
     }
-    session.save().context("saving the project")?;
+    crate::save(session).context("saving the project")?;
     // Saving may have found a plugin that could not give its state.
     for event in session.poll_audio()? {
         println!("{}", describe_event(&event));

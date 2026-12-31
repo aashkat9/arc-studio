@@ -5,8 +5,8 @@ use super::media::MAX_SAMPLES;
 use super::scope::Scope;
 use super::scope::Selection;
 use daw_model::{
-    Asset, DeviceInstance, GainParams, MidiController, MidiNote, NoteId, ParametricEqParams,
-    Placement, SendEdge, SidechainEdge, Tick, TickRange, Track,
+    Asset, DeviceInstance, GainParams, MidiController, MidiNote, MidiPart, NoteId,
+    ParametricEqParams, PartNumber, Placement, SendEdge, SidechainEdge, Tick, TickRange, Track,
 };
 
 use super::*;
@@ -63,17 +63,22 @@ fn base_project() -> ProjectState {
         Clip::Midi(MidiClip {
             grown_from: None,
             length: Tick(3_840),
-            notes: OrdMap::unit(
-                note,
-                MidiNote {
-                    start: Tick(0),
-                    length: Tick(480),
-                    pitch: 60,
-                    velocity: 100,
-                    channel: 0,
+            parts: OrdMap::unit(
+                PartNumber::FIRST,
+                MidiPart {
+                    notes: OrdMap::unit(
+                        note,
+                        MidiNote {
+                            start: Tick(0),
+                            length: Tick(480),
+                            pitch: 60,
+                            velocity: 100,
+                            channel: 0,
+                        },
+                    ),
+                    controllers: vec![point(0), point(960)],
                 },
             ),
-            controllers: vec![point(0), point(960)],
         }),
     );
     clips.push(midi);
@@ -441,15 +446,21 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
             {
                 match rng.below(6) {
                     0 => clip.length = Tick(0),
-                    1 => clip.controllers.reverse(),
-                    2 => clip.controllers.push(clip.controllers[0]),
                     3 => clip.length = Tick(960),
-                    4 => clip.controllers[0].value = 200,
-                    _ => {
-                        for (_, note) in clip.notes.iter_mut() {
-                            note.pitch = 200;
+                    damage => clip.edit_part(PartNumber::FIRST, |part| match damage {
+                        1 => part.controllers.reverse(),
+                        2 => part.controllers.extend(part.controllers.first().copied()),
+                        4 => {
+                            if let Some(point) = part.controllers.first_mut() {
+                                point.value = 200;
+                            }
                         }
-                    }
+                        _ => {
+                            for (_, note) in part.notes.iter_mut() {
+                                note.pitch = 200;
+                            }
+                        }
+                    }),
                 }
             }
         }
@@ -719,6 +730,7 @@ fn plugin_device() -> ExternalDevice {
             .into_iter()
             .collect(),
         pinned_params: vec![1],
+        overlapping_notes: None,
     }
 }
 
@@ -833,8 +845,18 @@ fn damaged_media_is_refused() {
         |state| first_asset(state).channels = 0,
         |state| first_asset(state).frames = 0,
         |state| {
-            let points = &mut midi_clip(state).controllers;
-            points[1] = points[0];
+            midi_clip(state).edit_part(PartNumber::FIRST, |part| {
+                part.controllers[1] = part.controllers[0];
+            });
+        },
+        |state| {
+            let second = "2".parse().unwrap();
+            midi_clip(state).parts.insert(second, Default::default());
+        },
+        |state| {
+            let clip = midi_clip(state);
+            let copy = clip.part(PartNumber::FIRST).clone();
+            clip.parts.insert("2".parse().unwrap(), copy);
         },
         |state| {
             let id = ClipId::new(state.allocate_id());

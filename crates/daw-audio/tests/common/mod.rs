@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use daw_audio::{AssetCache, RamSource};
-use daw_dsp::{AudioBuffers, AudioProcessor, Event, ProcessConfig, ProcessContext};
+use daw_dsp::{AudioBuffers, AudioProcessor, Event, PlayedNoteId, ProcessConfig, ProcessContext};
 use daw_model::{
     Asset, AssetId, AudioClip, Clip, ClipId, DeviceId, DeviceInstance, DeviceKind, DrumKit,
-    MidiClip, MidiController, MidiNote, NoteId, OutputTarget, Pad, PadLayer, Placement,
-    PlacementId, ProjectState, SendEdge, StockDevice, Tick, TickRange, Track, TrackId,
+    MidiClip, MidiController, MidiNote, MidiPart, NoteId, NoteSupport, OutputTarget, Pad, PadLayer,
+    PartNumber, Placement, PlacementId, ProjectState, SendEdge, StockDevice, Tick, TickRange,
+    Track, TrackId,
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -231,8 +232,14 @@ impl TestProject {
             Clip::Midi(MidiClip {
                 grown_from: None,
                 length: Tick(length),
-                notes,
-                controllers: controllers.to_vec(),
+                parts: std::iter::once((
+                    PartNumber::FIRST,
+                    MidiPart {
+                        notes,
+                        controllers: controllers.to_vec(),
+                    },
+                ))
+                .collect(),
             }),
         );
         let placement = PlacementId::new(self.state.allocate_id());
@@ -250,6 +257,14 @@ impl TestProject {
             },
         );
         clip
+    }
+
+    /// Part 1 of a clip made with `place_midi`.
+    pub fn midi_part(&mut self, clip: ClipId) -> &mut MidiPart {
+        self.midi_clip(clip)
+            .parts
+            .get_mut(&PartNumber::FIRST)
+            .expect("the clip has a part 1")
     }
 
     /// The contents of a clip made with `place_midi`.
@@ -281,7 +296,7 @@ pub fn cc(tick: u64, controller: u8, value: u8) -> MidiController {
 }
 
 /// What a [`MidiRecorder`] got: the graph position of each MIDI event, and the event with its
-/// offset set to zero.
+/// offset set to zero and its note ID to the first.
 pub type MidiLog = Arc<Mutex<Vec<(u64, Event)>>>;
 
 /// A silent device that writes down the MIDI it receives.
@@ -289,6 +304,10 @@ pub struct MidiRecorder {
     pub log: MidiLog,
     pub latency: u32,
     pub receives_midi: bool,
+    /// Records the note IDs as sent. Otherwise every note is logged with the first one, so
+    /// that tests can name the events they expect.
+    pub keeps_ids: bool,
+    pub note_support: NoteSupport,
 }
 
 impl MidiRecorder {
@@ -297,6 +316,8 @@ impl MidiRecorder {
             log: Arc::clone(log),
             latency: 0,
             receives_midi: true,
+            keeps_ids: false,
+            note_support: NoteSupport::Overlapping,
         }
     }
 }
@@ -310,6 +331,9 @@ impl AudioProcessor for MidiRecorder {
     fn receives_midi(&self) -> bool {
         self.receives_midi
     }
+    fn note_support(&self) -> NoteSupport {
+        self.note_support
+    }
     fn process(&mut self, ctx: &mut ProcessContext, _buffers: &mut AudioBuffers) {
         let mut log = self.log.lock().unwrap();
         for event in ctx.events_in.as_slice() {
@@ -317,9 +341,13 @@ impl AudioProcessor for MidiRecorder {
             let at = ctx.steady_time_samples + u64::from(event.offset());
             let mut event = *event;
             match &mut event {
-                Event::NoteOn { offset, .. }
-                | Event::NoteOff { offset, .. }
-                | Event::MidiCc { offset, .. } => *offset = 0,
+                Event::NoteOn { offset, id, .. } | Event::NoteOff { offset, id, .. } => {
+                    *offset = 0;
+                    if !self.keeps_ids {
+                        *id = PlayedNoteId::FIRST;
+                    }
+                }
+                Event::MidiCc { offset, .. } => *offset = 0,
                 Event::ParamChange { .. } => continue,
             }
             log.push((at, event));
@@ -333,6 +361,7 @@ pub fn on(key: u8) -> Event {
         channel: 0,
         key,
         velocity: 100,
+        id: PlayedNoteId::FIRST,
     }
 }
 
@@ -341,6 +370,7 @@ pub fn off(key: u8) -> Event {
         offset: 0,
         channel: 0,
         key,
+        id: PlayedNoteId::FIRST,
     }
 }
 

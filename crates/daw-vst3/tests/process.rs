@@ -64,9 +64,9 @@ fn notes_start_and_end_at_their_frames() {
     let mut bundle = Bundle::new();
     let mut synth = run(&mut bundle, plugin::SYNTH);
 
-    assert!(synth.processor.note_on(10, 3, 60, 0.5));
-    assert!(synth.processor.note_on(20, 0, 64, 0.25));
-    assert!(synth.processor.note_off(30, 3, 60));
+    assert!(synth.processor.note_on(10, 3, 60, 0.5, 1));
+    assert!(synth.processor.note_on(20, 0, 64, 0.25, 2));
+    assert!(synth.processor.note_off(30, 3, 60, 1));
     let (left, _) = block(&mut synth, 0.0, 0.0);
 
     let levels = [left[9], left[10], left[19], left[20], left[29], left[30]];
@@ -75,9 +75,9 @@ fn notes_start_and_end_at_their_frames() {
         bundle.probe.take_calls(),
         [
             "processor.setProcessing 1",
-            "synth.noteOn 10 3 60 0.5 -1",
-            "synth.noteOn 20 0 64 0.25 -1",
-            "synth.noteOff 30 3 60 0 -1",
+            "synth.noteOn 10 3 60 0.5 1",
+            "synth.noteOn 20 0 64 0.25 2",
+            "synth.noteOff 30 3 60 0 1",
         ]
     );
     assert_eq!(block(&mut synth, 0.0, 0.0).0, [0.25; FRAMES]);
@@ -144,7 +144,7 @@ fn a_flush_shows_no_buses() {
 fn a_failed_block_is_not_sent_again() {
     let mut bundle = Bundle::new();
     let mut failing = run(&mut bundle, plugin::FAILS_PROCESS);
-    assert!(failing.processor.note_on(0, 0, 60, 1.0));
+    assert!(failing.processor.note_on(0, 0, 60, 1.0, 1));
     assert!(failing.processor.set_param(0, 0, 1.0));
 
     for _ in 0..2 {
@@ -172,8 +172,8 @@ fn an_offset_past_the_block_is_its_last_frame() {
     let mut synth = run(&mut bundle, plugin::SYNTH);
     let mut gain = run(&mut bundle, plugin::GAIN);
 
-    assert!(synth.processor.note_on(FRAMES as u32, 0, 60, 0.5));
-    assert!(synth.processor.note_on(u32::MAX, 0, 62, 0.25));
+    assert!(synth.processor.note_on(FRAMES as u32, 0, 60, 0.5, 1));
+    assert!(synth.processor.note_on(u32::MAX, 0, 62, 0.25, 1));
     assert!(gain.processor.set_param(FRAMES as u32, 0, 0.25));
     assert!(gain.processor.set_param(u32::MAX, 0, 1.0));
     let (notes, _) = block(&mut synth, 0.0, 0.0);
@@ -203,10 +203,10 @@ fn bad_values_are_refused() {
     let mut bundle = Bundle::new();
     let mut synth = run(&mut bundle, plugin::SYNTH);
 
-    assert!(!synth.processor.note_on(0, 16, 60, 1.0));
-    assert!(!synth.processor.note_on(0, 0, 128, 1.0));
-    assert!(!synth.processor.note_on(0, 0, 60, f32::NAN));
-    assert!(!synth.processor.note_off(0, 16, 60));
+    assert!(!synth.processor.note_on(0, 16, 60, 1.0, 1));
+    assert!(!synth.processor.note_on(0, 0, 128, 1.0, 1));
+    assert!(!synth.processor.note_on(0, 0, 60, f32::NAN, 1));
+    assert!(!synth.processor.note_off(0, 16, 60, 1));
     assert!(!synth.processor.set_param(0, 0, f64::NAN));
     assert_eq!(synth.processor.take_refused(), 0, "no list was full");
 }
@@ -301,8 +301,8 @@ impl AudioWork {
             self.gain.set_param(offset, 0, 0.5);
             assert!(self.gain.controller(offset, 0, 1, 0.5));
             assert!(self.synth.controller(offset, 0, 7, 0.5));
-            self.synth.note_on(offset, 0, 60, 0.5);
-            self.synth.note_off(FRAMES as u32 - 1, 0, 60);
+            self.synth.note_on(offset, 0, 60, 0.5, 1);
+            self.synth.note_off(FRAMES as u32 - 1, 0, 60, 1);
             for running in [&mut self.gain, &mut self.synth, &mut self.edited] {
                 let result = running.process(&transport, left, right);
                 assert_eq!(result, Ok(()));
@@ -320,7 +320,7 @@ impl AudioWork {
         assert!(self.failing.process(&transport, left, right).is_err());
 
         for _ in 0..3000 {
-            self.synth.note_on(0, 0, 60, 0.5);
+            self.synth.note_on(0, 0, 60, 0.5, 1);
         }
         for id in 0..1100 {
             self.gain.set_param(0, id, 0.5);

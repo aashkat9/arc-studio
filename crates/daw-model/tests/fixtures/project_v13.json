@@ -1,6 +1,6 @@
 {
-  "schema_version": 7,
-  "next_id": 17,
+  "schema_version": 13,
+  "next_id": 18,
   "project_sample_rate": 48000,
   "tempo_map": {
     "0": 120.0
@@ -32,30 +32,46 @@
     "10": {
       "midi": {
         "length": 3840,
-        "notes": {
-          "11": {
-            "start": 0,
-            "length": 480,
-            "pitch": 60,
-            "velocity": 100,
-            "channel": 0
+        "parts": {
+          "1": {
+            "notes": {
+              "11": {
+                "start": 0,
+                "length": 480,
+                "pitch": 60,
+                "velocity": 100,
+                "channel": 0
+              },
+              "12": {
+                "start": 480,
+                "length": 960,
+                "pitch": 67,
+                "velocity": 1,
+                "channel": 9
+              }
+            },
+            "controllers": [
+              {
+                "tick": 0,
+                "channel": 0,
+                "controller": 64,
+                "value": 127
+              }
+            ]
           },
-          "12": {
-            "start": 480,
-            "length": 960,
-            "pitch": 67,
-            "velocity": 1,
-            "channel": 9
+          "2": {
+            "notes": {
+              "17": {
+                "start": 0,
+                "length": 240,
+                "pitch": 36,
+                "velocity": 90,
+                "channel": 0
+              }
+            },
+            "controllers": []
           }
-        },
-        "controllers": [
-          {
-            "tick": 0,
-            "channel": 0,
-            "controller": 64,
-            "value": 127
-          }
-        ]
+        }
       }
     },
     "13": {

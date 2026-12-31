@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use daw_model::{ClipId, EditCommand, PlacementId, Tick, TrackId, TrackKind};
+use daw_model::{ClipId, EditCommand, PartNumber, PlacementId, Tick, TrackId, TrackKind};
 use iced::Task;
 
 use crate::app::{App, Message};
@@ -122,7 +122,13 @@ impl App {
 
     fn import_midi_and_place(&mut self, path: PathBuf) -> Option<PlacementId> {
         // Reading comes first, so a file that cannot be read adds no track.
-        let clip = ClipId::new(self.apply_edit(EditCommand::MidiImport { path })?.created?);
+        let clip = ClipId::new(
+            self.apply_edit(EditCommand::MidiImport {
+                path,
+                part: PartNumber::FIRST,
+            })?
+            .created?,
+        );
         let selected = self.view.selected_track.filter(|id| {
             self.session.as_ref().is_some_and(|session| {
                 session

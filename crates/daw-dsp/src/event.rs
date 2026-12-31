@@ -1,6 +1,31 @@
 //! Sample-accurate events delivered to a processor with each block.
 
+use std::num::NonZeroI32;
+
 use daw_model::ParamId;
+
+/// Which sounding note a note-on and its note-off belong to, 1 to `i32::MAX`. A plugin can tell
+/// two notes on one key apart by it. It is not the ID a clip stores a note under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayedNoteId(NonZeroI32);
+
+impl PlayedNoteId {
+    /// The first ID.
+    pub const FIRST: Self = Self(NonZeroI32::new(1).unwrap());
+
+    /// The ID after this one, back at [`Self::FIRST`] after the last.
+    #[must_use]
+    pub fn next(self) -> Self {
+        let next = self.0.get().checked_add(1).and_then(NonZeroI32::new);
+        next.map_or(Self::FIRST, Self)
+    }
+
+    /// The raw ID, as CLAP and VST3 take it.
+    #[must_use]
+    pub fn get(self) -> i32 {
+        self.0.get()
+    }
+}
 
 /// One event inside a block, following CLAP's event model.
 ///
@@ -27,6 +52,8 @@ pub enum Event {
         key: u8,
         /// How hard the key was struck, 1 to 127.
         velocity: u8,
+        /// Which note this is.
+        id: PlayedNoteId,
     },
     /// Releases a note.
     NoteOff {
@@ -36,6 +63,8 @@ pub enum Event {
         channel: u8,
         /// The MIDI key, 0 to 127.
         key: u8,
+        /// The ID of the note-on it answers.
+        id: PlayedNoteId,
     },
     /// A MIDI control change.
     MidiCc {
@@ -244,6 +273,13 @@ mod tests {
     }
 
     #[test]
+    fn played_note_ids_wrap_to_one() {
+        assert_eq!(PlayedNoteId::FIRST.next().get(), 2);
+        let last = PlayedNoteId(NonZeroI32::MAX);
+        assert_eq!(last.next(), PlayedNoteId::FIRST);
+    }
+
+    #[test]
     fn push_keeps_events_sorted_by_offset() {
         let mut buffer = EventBuffer::new(8);
 
@@ -273,12 +309,14 @@ mod tests {
             offset: 20,
             channel: 0,
             key: 60,
+            id: PlayedNoteId::FIRST,
         };
         let on = Event::NoteOn {
             offset: 20,
             channel: 0,
             key: 60,
             velocity: 100,
+            id: PlayedNoteId::FIRST,
         };
         let cc = Event::MidiCc {
             offset: 5,
@@ -302,6 +340,7 @@ mod tests {
             offset: 0,
             channel: 0,
             key: 60,
+            id: PlayedNoteId::FIRST,
         };
 
         assert_eq!(buffer.push(off), Err(EventBufferFull));

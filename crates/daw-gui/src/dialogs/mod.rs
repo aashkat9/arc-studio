@@ -9,6 +9,7 @@ pub(crate) mod new_project;
 mod parts;
 mod plugin_crash;
 mod recover;
+mod save_failed;
 mod unsaved;
 
 pub(crate) use plugin_crash::{crashed, suspect_notice};
@@ -43,6 +44,12 @@ pub enum Dialog {
     AudioOutput(AudioForm),
     /// The open project has changes that leaving it would lose.
     Unsaved(PendingAction),
+    /// The original of an older project could not be kept, so the save wrote nothing.
+    SaveFailed {
+        reason: String,
+        /// What the save was for, done once it works.
+        then: Option<PendingAction>,
+    },
     AddTrack(AddTrackForm),
     /// Audio was imported with an instrument track selected.
     AudioTrackNeeded {
@@ -110,6 +117,9 @@ pub enum DialogMessage {
     SaveAndContinue,
     DiscardAndContinue,
     CancelUnsaved,
+    /// The failed-save card's "Try again" and "Save As…".
+    RetrySave,
+    ChooseSaveAs,
     TrackKindPicked(TrackKind),
     TrackNameChanged(String),
     InstrumentSearch(String),
@@ -137,6 +147,7 @@ impl Dialog {
             Dialog::Export(_) => DialogMessage::StartExport,
             Dialog::AudioOutput(_) => DialogMessage::UseDevice,
             Dialog::Unsaved(_) => DialogMessage::SaveAndContinue,
+            Dialog::SaveFailed { .. } => DialogMessage::ChooseSaveAs,
             Dialog::AddTrack(_) => DialogMessage::CreateTrack,
             Dialog::AudioTrackNeeded { .. } => DialogMessage::ImportIntoNewAudioTrack,
             Dialog::About | Dialog::PluginCrash(_) | Dialog::PluginSuspect { .. } => {
@@ -155,6 +166,7 @@ pub fn card<'a>(dialog: &'a Dialog, app: &'a App, project_name: &str) -> Element
         Dialog::Export(form) => export::view(form),
         Dialog::AudioOutput(form) => audio_output::view(form),
         Dialog::Unsaved(_) => unsaved::view(project_name),
+        Dialog::SaveFailed { reason, .. } => save_failed::view(reason),
         Dialog::AddTrack(form) => add_track::view(form, &app.plugin_catalog, app.scanning),
         Dialog::AudioTrackNeeded { path, track_name } => audio_track_needed::view(path, track_name),
         Dialog::PluginCrash(names) => plugin_crash::view(names),
@@ -183,6 +195,7 @@ pub fn card<'a>(dialog: &'a Dialog, app: &'a App, project_name: &str) -> Element
         | Dialog::Export(_)
         | Dialog::AudioOutput(_)
         | Dialog::Unsaved(_)
+        | Dialog::SaveFailed { .. }
         | Dialog::AddTrack(_)
         | Dialog::AudioTrackNeeded { .. }
         | Dialog::PluginCrash(_)
@@ -273,6 +286,8 @@ impl App {
             DialogMessage::SaveAndContinue => return self.save_and_continue(),
             DialogMessage::DiscardAndContinue => return self.discard_and_continue(),
             DialogMessage::CancelUnsaved => self.cancel_unsaved(),
+            DialogMessage::RetrySave => return self.retry_save(),
+            DialogMessage::ChooseSaveAs => return self.save_as_message(),
             DialogMessage::SaveAsPicked(picked) => return self.save_as_picked(picked),
             DialogMessage::Confirm => return self.confirm_dialog(),
             DialogMessage::TrackKindPicked(kind) => {

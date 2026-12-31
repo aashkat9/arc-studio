@@ -9,7 +9,7 @@ use common::live::{NOTE, assert_level, centred, setup};
 use common::test_plugin;
 use daw_core::{Session, owner_file_for, render_mixdown_cancellable};
 use daw_model::{
-    AudioEvent, DeviceTarget, EditCommand, EditorState, ExternalDeviceStatus, ParamId,
+    AudioEvent, DeviceTarget, EditCommand, EditorState, ExternalDeviceStatus, NoteSupport, ParamId,
 };
 
 fn plugins_load_and_follow_their_parameters(plugins: &'static TestPlugins) {
@@ -20,6 +20,7 @@ fn plugins_load_and_follow_their_parameters(plugins: &'static TestPlugins) {
         setup.status(),
         Some(ExternalDeviceStatus::Loaded {
             latency_samples: 0,
+            note_support: NoteSupport::None,
             editor: EditorState::Absent,
         })
     ));

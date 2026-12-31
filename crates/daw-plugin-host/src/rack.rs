@@ -165,9 +165,12 @@ impl PluginRack {
         let state = match &slot.phase {
             Phase::Loading | Phase::Restarting => RackState::Loading,
             Phase::Active {
-                latency_samples, ..
+                latency_samples,
+                note_support,
+                ..
             } => RackState::Loaded {
                 latency_samples: *latency_samples,
+                note_support: *note_support,
                 editor: slot.editor,
             },
             Phase::Failed(reason) => RackState::Failed {

@@ -1,6 +1,6 @@
 //! The processor trait and the data every `process` call receives (design doc §7).
 
-use daw_model::{Tick, TickRange, TimeSignature};
+use daw_model::{NoteSupport, Tick, TickRange, TimeSignature};
 
 use crate::event::EventBuffer;
 
@@ -77,10 +77,26 @@ pub trait AudioProcessor: Send {
     /// and seek. The next block still brings a note-off for every note that was held.
     fn reset(&mut self);
 
+    /// Whether it may still sound from what it was given before a [`reset`](Self::reset) that
+    /// did not clear it, as some plugins' reverbs do not. Runs on the audio thread.
+    fn is_ringing(&self) -> bool {
+        false
+    }
+
+    /// Runs one block of silence through it and drops the output, to use up what it still
+    /// sounds. Called while [`is_ringing`](Self::is_ringing). Runs on the audio thread.
+    fn drain(&mut self) {}
+
     /// Whether the engine sends this processor the notes and controller changes of its track's
     /// MIDI clips. Asked once, after `prepare`.
     fn receives_midi(&self) -> bool {
         false
+    }
+
+    /// What it can do with notes that overlap on one key. Asked after `prepare`, of a
+    /// processor that receives MIDI. The stock instruments give every note its own voice.
+    fn note_support(&self) -> NoteSupport {
+        NoteSupport::Overlapping
     }
 
     /// Whether this processor can make sound without the song playing, so a stopped engine

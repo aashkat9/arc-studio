@@ -78,6 +78,7 @@ impl PluginRack {
             Reply::Node { key, .. }
             | Reply::Failed { key, .. }
             | Reply::Dirty { key }
+            | Reply::NoteSupport { key, .. }
             | Reply::Texts { key, .. }
             | Reply::Editor { key, .. }
             | Reply::Rescanned { key, .. }
@@ -109,6 +110,7 @@ impl PluginRack {
                 slot.phase = Phase::Active {
                     health,
                     latency_samples: daw_dsp::AudioProcessor::latency_samples(&*node),
+                    note_support: daw_dsp::AudioProcessor::note_support(&*node),
                 };
                 self.changes.push(RackChange::Ready {
                     device,
@@ -167,6 +169,13 @@ impl PluginRack {
                 }
             }
             Reply::Dirty { .. } => self.changes.push(RackChange::Dirty),
+            Reply::NoteSupport { support, .. } => {
+                if let Phase::Active { note_support, .. } = &mut slot.phase {
+                    *note_support = support;
+                    self.changes
+                        .push(RackChange::NoteSupport { device, support });
+                }
+            }
             Reply::Failed { error, .. } => {
                 let reason = error.to_string();
                 slot.phase = Phase::Failed(reason.clone());

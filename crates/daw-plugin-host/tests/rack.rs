@@ -9,7 +9,9 @@ use daw_clap_test_plugin::perform;
 use daw_dsp::{
     AudioBuffers, AudioProcessor, Event, EventBuffer, ProcessConfig, ProcessContext, TransportInfo,
 };
-use daw_model::{DeviceCategory, DeviceId, ParamId, PluginStateRef, Tick, TimeSignature};
+use daw_model::{
+    DeviceCategory, DeviceId, NoteSupport, ParamId, PluginStateRef, Tick, TimeSignature,
+};
 use daw_plugin_host::{
     NodeRequest, PluginAudioNode, PluginEdit, PluginHost, PluginRack, RackChange, RackState,
 };
@@ -680,4 +682,38 @@ fn changed_texts_of_a_vst3_plugin_are_read_again() {
     settle();
 
     assert_eq!(asked(&plugin), 1);
+}
+
+#[test]
+fn a_plugin_that_changes_its_answer_is_heard() {
+    let dir = TempDir::new().unwrap();
+    let mut rack = rack();
+    rack.set_wanted(vec![request_of(&CLAP, dir.path(), "overlap", CLAP.synth)]);
+    let (mut node, _) = ready(&mut rack);
+    assert_eq!(node.note_support(), NoteSupport::Overlapping);
+
+    // The test synth gives up overlapping notes on controller 119.
+    let mut events = EventBuffer::new(1);
+    events
+        .push(Event::MidiCc {
+            offset: 0,
+            channel: 0,
+            controller: 119,
+            value: 0,
+        })
+        .unwrap();
+    process(&mut node, &events);
+
+    let support = wait_for(&mut rack, |change| match change {
+        RackChange::NoteSupport { support, .. } => Some(support),
+        _ => None,
+    });
+    assert_eq!(support, NoteSupport::Ids);
+    assert!(matches!(
+        rack.state(DEVICE),
+        Some(RackState::Loaded {
+            note_support: NoteSupport::Ids,
+            ..
+        })
+    ));
 }

@@ -342,7 +342,7 @@ fn a_controller_moves_its_parameter() {
     assert_eq!(controller_gain(&mut gain.instance), 1.0);
 
     let mut synth = run(&mut bundle, plugin::SYNTH);
-    assert!(synth.processor.note_on(0, 0, 60, 1.0));
+    assert!(synth.processor.note_on(0, 0, 60, 1.0, 1));
     assert!(synth.processor.controller(100, 3, 7, 0.25));
     let out = block(&mut synth.processor);
     synth.instance.update();
@@ -369,7 +369,7 @@ fn an_unmapped_controller_does_nothing() {
 fn a_changed_map_is_used() {
     let mut bundle = Bundle::new();
     let mut synth = run(&mut bundle, plugin::SYNTH);
-    assert!(synth.processor.note_on(0, 0, 60, 1.0));
+    assert!(synth.processor.note_on(0, 0, 60, 1.0, 1));
     bundle.probe.map_controller(11);
 
     bundle
@@ -394,7 +394,7 @@ fn a_processor_says_whether_something_waits() {
     gain.processor.flush().unwrap();
     assert!(!gain.processor.has_pending());
 
-    assert!(gain.processor.note_on(0, 0, 60, 0.5));
+    assert!(gain.processor.note_on(0, 0, 60, 0.5, 1));
     assert!(gain.processor.has_pending());
     gain.processor.flush().unwrap();
     assert!(!gain.processor.has_pending());

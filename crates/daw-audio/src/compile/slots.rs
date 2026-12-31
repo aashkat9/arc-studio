@@ -53,6 +53,7 @@ pub(super) fn device_chains(
                     PoolDevice::Plugin(PluginValues {
                         generation: node.generation,
                         params: stored_values(state, *device_id).unwrap_or_default(),
+                        note_support: node.note_support,
                     })
                 }
             };

@@ -206,7 +206,7 @@ pub(crate) fn execute(
         EditCommand::ClipRemove { clip } => remove_clip(state, clip)?,
 
         EditCommand::MidiClipAdd { length } => return add_midi_clip(state, length),
-        EditCommand::MidiImport { path } => return import_midi(state, &path),
+        EditCommand::MidiImport { path, part } => return import_midi(state, &path, part),
         EditCommand::MidiClipSetLength { clip, length } => {
             MidiClip::check_length(length)?;
             let midi = midi_clip_mut(state, clip)?;
@@ -222,6 +222,7 @@ pub(crate) fn execute(
         }
         EditCommand::MidiNoteAdd {
             clip,
+            part,
             start,
             length,
             pitch,
@@ -235,11 +236,12 @@ pub(crate) fn execute(
                 velocity,
                 channel,
             };
-            return add_note(state, clip, note);
+            return add_note(state, clip, part, note);
         }
         EditCommand::MidiNoteSet {
             clip,
             note,
+            part,
             start,
             length,
             pitch,
@@ -247,21 +249,33 @@ pub(crate) fn execute(
             channel,
         } => {
             // Checked as a whole before it is written, because a note drag is a live edit.
-            let mut changed = note_ref(state, clip, note)?;
+            let (from, mut changed) = note_ref(state, clip, note)?;
             changed.start = start.unwrap_or(changed.start);
             changed.length = length.unwrap_or(changed.length);
             changed.pitch = pitch.unwrap_or(changed.pitch);
             changed.velocity = velocity.unwrap_or(changed.velocity);
             changed.channel = channel.unwrap_or(changed.channel);
             changed.check()?;
-            midi_clip_mut(state, clip)?.notes.insert(note, changed);
+            let to = part.unwrap_or(from);
+            let midi = midi_clip_mut(state, clip)?;
+            if to != from {
+                midi.edit_part(from, |part| {
+                    part.notes.remove(&note);
+                });
+            }
+            midi.edit_part(to, |part| {
+                part.notes.insert(note, changed);
+            });
         }
         EditCommand::MidiNoteRemove { clip, note } => {
-            note_ref(state, clip, note)?;
-            midi_clip_mut(state, clip)?.notes.remove(&note);
+            let (part, _) = note_ref(state, clip, note)?;
+            midi_clip_mut(state, clip)?.edit_part(part, |part| {
+                part.notes.remove(&note);
+            });
         }
         EditCommand::MidiControllerSet {
             clip,
+            part,
             tick,
             channel,
             controller,
@@ -273,14 +287,15 @@ pub(crate) fn execute(
                 controller,
                 value,
             };
-            set_controller(state, clip, point)?;
+            set_controller(state, clip, part, point)?;
         }
         EditCommand::MidiControllerRemove {
             clip,
+            part,
             tick,
             channel,
             controller,
-        } => remove_controller(state, clip, (tick, channel, controller))?,
+        } => remove_controller(state, clip, part, (tick, channel, controller))?,
 
         EditCommand::PlacementAdd {
             clip,
@@ -329,6 +344,9 @@ pub(crate) fn execute(
         EditCommand::DeviceMove { device, index } => move_device(state, device, index)?,
         EditCommand::DeviceSetBypass { device, bypassed } => {
             device_mut(state, device)?.bypassed = bypassed;
+        }
+        EditCommand::DeviceSetOverlappingNotes { device, allowed } => {
+            external_mut(state, device)?.overlapping_notes = allowed;
         }
         EditCommand::DeviceRename { device, name } => {
             let name = non_empty(name)?;

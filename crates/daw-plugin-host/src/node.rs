@@ -7,9 +7,9 @@ use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 
 use daw_dsp::{
-    AudioBuffers, AudioProcessor, EventBuffer, ProcessConfig, ProcessContext, TransportInfo,
+    AudioBuffers, AudioProcessor, Event, EventBuffer, ProcessConfig, ProcessContext, TransportInfo,
 };
-use daw_model::DeviceCategory;
+use daw_model::{DeviceCategory, NoteSupport};
 
 use crate::blame::Mark;
 use crate::events::{PluginEdits, PluginOutput, plugin_output};
@@ -19,6 +19,13 @@ use crate::thread_role::AudioRole;
 
 /// Frames of silence for a plugin whose editor is open while nothing plays.
 const IDLE_FRAMES: usize = 64;
+/// Frames of silence per call while draining: larger, so that fewer calls are needed.
+const DRAIN_FRAMES: usize = 512;
+/// Below this, -60 dBFS, a plugin's output counts as quiet.
+const QUIET_PEAK: f32 = 0.001;
+/// How long a plugin has to be quiet before it is done sounding, longer than the gap between
+/// the echoes of a delay.
+const QUIET_SECONDS: f64 = 1.0;
 const BAD_BLOCKS_BEFORE_FAILING: u32 = 10;
 const MAX_TAIL_SECONDS: f64 = 30.0;
 /// The release an instrument that says nothing about its tail is given.
@@ -80,6 +87,7 @@ pub(crate) struct NodeSetup {
     pub(crate) mailbox: Mailbox,
     pub(crate) config: ProcessConfig,
     pub(crate) receives_midi: bool,
+    pub(crate) note_support: NoteSupport,
     /// Whether the plugin replaces the block it processes.
     pub(crate) has_output: bool,
     pub(crate) category: DeviceCategory,
@@ -99,6 +107,8 @@ pub struct PluginAudioNode {
     mailbox: Mailbox,
     output_events: PluginOutput,
     receives_midi: bool,
+    /// As of the activation. Later changes reach the engine from the rack.
+    note_support: NoteSupport,
     has_output: bool,
     category: DeviceCategory,
     sample_rate: f64,
@@ -111,6 +121,9 @@ pub struct PluginAudioNode {
     /// As of the last block.
     transport: Option<TransportInfo>,
     idle_frames: usize,
+    drain_frames: usize,
+    /// Frames since the output was last heard or a note was struck.
+    quiet_frames: u32,
 }
 
 impl PluginAudioNode {
@@ -125,6 +138,7 @@ impl PluginAudioNode {
             mailbox: setup.mailbox,
             output_events,
             receives_midi: setup.receives_midi,
+            note_support: setup.note_support,
             has_output: setup.has_output,
             category: setup.category,
             sample_rate: setup.config.sample_rate,
@@ -136,6 +150,8 @@ impl PluginAudioNode {
             editor_open: setup.editor_open,
             transport: None,
             idle_frames: IDLE_FRAMES.min(max_frames),
+            drain_frames: DRAIN_FRAMES.min(max_frames),
+            quiet_frames: u32::MAX,
         });
         node.tail_samples = node.default_tail();
         (node, health, edits)
@@ -194,6 +210,15 @@ impl PluginAudioNode {
             );
         }
         self.transport = Some(ctx.transport);
+        // A slow attack is not heard yet, and still has to be drained.
+        let struck = ctx
+            .events_in
+            .as_slice()
+            .iter()
+            .any(|event| matches!(event, Event::NoteOn { .. }));
+        if struck {
+            self.quiet_frames = 0;
+        }
         let left = &mut buffers.left[..frames];
         let right = &mut buffers.right[..frames];
         if !self.call_process(self.transport, left, right) {
@@ -225,7 +250,12 @@ impl PluginAudioNode {
             self.health.0.slow.store(true, Ordering::Relaxed);
         }
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                if self.has_output {
+                    self.listen(left, right);
+                }
+                true
+            }
             Err(ProcessFault::NotStarted) => {
                 self.fail();
                 false
@@ -234,15 +264,27 @@ impl PluginAudioNode {
         }
     }
 
-    /// Runs the plugin on silence and drops what comes out.
-    fn process_silence(&mut self) {
+    /// Counts how long the output has been quiet.
+    fn listen(&mut self, left: &[f32], right: &[f32]) {
+        let heard = left
+            .iter()
+            .chain(right)
+            .any(|sample| sample.abs() > QUIET_PEAK);
+        self.quiet_frames = if heard {
+            0
+        } else {
+            self.quiet_frames.saturating_add(left.len() as u32)
+        };
+    }
+
+    /// Runs the plugin on `frames` of silence and drops what comes out.
+    fn process_silence(&mut self, frames: usize) {
         let transport = self.transport.map(|transport| TransportInfo {
             playing: false,
             ..transport
         });
-        let mut left = [0.0; IDLE_FRAMES];
-        let mut right = [0.0; IDLE_FRAMES];
-        let frames = self.idle_frames;
+        let mut left = [0.0; DRAIN_FRAMES];
+        let mut right = [0.0; DRAIN_FRAMES];
         self.call_process(transport, &mut left[..frames], &mut right[..frames]);
     }
 }
@@ -264,8 +306,22 @@ impl AudioProcessor for PluginAudioNode {
         }
     }
 
+    fn is_ringing(&self) -> bool {
+        !self.failed && self.quiet_frames < self.samples(QUIET_SECONDS)
+    }
+
+    fn drain(&mut self) {
+        let _role = AudioRole::enter();
+        let _running = self.mark.as_ref().map(Mark::enter);
+        self.process_silence(self.drain_frames);
+    }
+
     fn receives_midi(&self) -> bool {
         self.receives_midi
+    }
+
+    fn note_support(&self) -> NoteSupport {
+        self.note_support
     }
 
     fn wants_to_run(&self) -> bool {
@@ -293,7 +349,7 @@ impl AudioProcessor for PluginAudioNode {
             processor.queue(events_in.as_slice(), Notes::Drop, &mut self.output_events);
         }
         if self.editor_open.load(Ordering::Relaxed) {
-            self.process_silence();
+            self.process_silence(self.idle_frames);
             return true;
         }
         if let Some(processor) = self.processor.as_mut() {

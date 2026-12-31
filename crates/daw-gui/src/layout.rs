@@ -60,9 +60,9 @@ pub const PLUGIN_GENERATOR_CARD_WIDTH: f32 = 280.0;
 /// Four dials across, and two buttons side by side.
 pub const PLUGIN_EFFECT_CARD_WIDTH: f32 = 220.0;
 pub const ADD_CARD_WIDTH: f32 = 100.0;
-/// The piano-key edge a generator's card adds to its controls.
-pub const KEY_STRIP_WIDTH: f32 = 10.0;
-/// Between two cards, filled by the cable.
+/// The colored left edge of a generator's card and inspector row.
+pub const GENERATOR_EDGE_WIDTH: f32 = 10.0;
+/// Between two cards.
 pub const CARD_GAP: f32 = 16.0;
 /// The knob in a device card: a 32 px dial, its name and its value (13 px each).
 pub const DIAL_SIZE: f32 = 32.0;

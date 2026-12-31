@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use daw_core::CoreError;
 use iced::Task;
 
 use crate::app::{App, Message};
@@ -53,6 +54,19 @@ impl App {
                     self.status = None;
                 }
                 true
+            }
+            Err(CoreError::KeepOriginal(source)) => {
+                self.save_failed = true;
+                let then = match self.dialog.take() {
+                    Some(Dialog::Unsaved(action)) => Some(action),
+                    Some(Dialog::SaveFailed { then, .. }) => then,
+                    _ => None,
+                };
+                self.dialog = Some(Dialog::SaveFailed {
+                    reason: source.to_string(),
+                    then,
+                });
+                false
             }
             Err(error) => {
                 if !self.save_failed {
@@ -131,13 +145,30 @@ impl App {
         self.continue_after_save()
     }
 
-    /// Runs the action the Unsaved card was holding, if that is what asked for the save.
+    /// Closes the card that asked for the save and runs the action it was holding.
     fn continue_after_save(&mut self) -> Task<Message> {
-        let Some(Dialog::Unsaved(action)) = self.dialog.clone() else {
-            return Task::none();
+        let action = match &self.dialog {
+            Some(Dialog::Unsaved(action)) => Some(action.clone()),
+            Some(Dialog::SaveFailed { then, .. }) => then.clone(),
+            _ => return Task::none(),
         };
         self.dialog = None;
-        self.run_pending(action)
+        match action {
+            // Asked here, because leaving drops the session that knows where the copy went.
+            Some(action) => {
+                self.note_kept_original();
+                self.run_pending(action)
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// The "Try again" button of the failed-save card.
+    pub(crate) fn retry_save(&mut self) -> Task<Message> {
+        if !matches!(self.dialog, Some(Dialog::SaveFailed { .. })) || !self.save() {
+            return Task::none();
+        }
+        self.continue_after_save()
     }
 
     /// Runs `action` at once when nothing would be lost, and otherwise asks first.
@@ -176,6 +207,7 @@ impl App {
         };
         self.dialog = None;
         self.set_autosaves_aside();
+        self.note_kept_original();
         self.run_pending(action)
     }
 

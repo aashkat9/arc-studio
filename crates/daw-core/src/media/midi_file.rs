@@ -1,11 +1,15 @@
-//! Standard MIDI Files (`.mid`). A file becomes one MIDI clip, and a clip becomes a
-//! single-track file. Positions are rescaled between the file's ticks and the project's.
+//! Standard MIDI Files (`.mid`). A file becomes one MIDI clip with one part, and a clip
+//! becomes a file with a track for each of its parts. Positions are rescaled between the
+//! file's ticks and the project's.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use daw_model::{ClipId, MidiClip, MidiController, MidiNote, NoteId, PPQN, ProjectState, Tick};
+use daw_model::{
+    ClipId, MidiClip, MidiController, MidiNote, MidiPart, NoteId, PPQN, PartNumber, ProjectState,
+    Tick,
+};
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
@@ -15,7 +19,11 @@ use crate::{CoreError, EntityKind};
 /// Reads `path` into a clip. Every track is merged and each note keeps its channel. The
 /// file's tempo and time signature are ignored, so notes stay on the same beats at the
 /// project's tempo. Pitch bend, aftertouch and program changes are not stored.
-pub(crate) fn read_clip(state: &mut ProjectState, path: &Path) -> Result<MidiClip, CoreError> {
+pub(crate) fn read_clip(
+    state: &mut ProjectState,
+    path: &Path,
+    number: PartNumber,
+) -> Result<MidiClip, CoreError> {
     let bytes = fs::read(path).map_err(io_error(path))?;
     let file = Smf::parse(&bytes).map_err(|error| file_error(path, error.to_string()))?;
     let Timing::Metrical(per_quarter) = file.header.timing else {
@@ -85,20 +93,21 @@ pub(crate) fn read_clip(state: &mut ProjectState, path: &Path) -> Result<MidiCli
     }
 
     MidiClip::check_length(length)?;
-    let mut clip = MidiClip {
-        grown_from: None,
-        length,
-        notes: Default::default(),
-        controllers: Vec::new(),
-    };
+    let mut part = MidiPart::default();
     for note in notes {
         note.check()?;
-        clip.notes.insert(NoteId::new(state.allocate_id()), note);
+        part.notes.insert(NoteId::new(state.allocate_id()), note);
     }
     for point in controllers.into_values() {
         point.check()?;
-        clip.controllers.push(point);
+        part.controllers.push(point);
     }
+    let mut clip = MidiClip {
+        grown_from: None,
+        length,
+        parts: Default::default(),
+    };
+    clip.edit_part(number, |empty| *empty = part);
     Ok(clip)
 }
 
@@ -113,9 +122,12 @@ fn note(start: Tick, end: Tick, pitch: u8, velocity: u8, channel: u8) -> MidiNot
     }
 }
 
-/// Writes what a MIDI clip plays to `out`: notes are cut at the clip's end, and notes and
+/// Writes what a MIDI clip holds to `out`: notes are cut at the clip's end, and notes and
 /// controller points past it are left out. The file carries the project's starting tempo and
 /// time signature.
+///
+/// A clip with one part, or none, becomes a single track. A clip with more becomes a tempo
+/// track followed by one track per part in number order, named "Part N".
 ///
 /// # Errors
 ///
@@ -132,10 +144,50 @@ pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(),
             expected: "a MIDI clip",
         })?;
 
+    let names: Vec<String> = midi
+        .parts
+        .keys()
+        .map(|number| format!("Part {number}"))
+        .collect();
+    let timing = Timing::Metrical(u15::new(PPQN as u16));
+    let mut file;
+    if midi.parts.len() > 1 {
+        file = Smf::new(Header::new(Format::Parallel, timing));
+        let mut tempo = header_events(state);
+        tempo.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        file.tracks.push(tempo);
+        for (name, part) in names.iter().zip(midi.parts.values()) {
+            let mut track = vec![TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::TrackName(name.as_bytes())),
+            }];
+            track.extend(part_events(part, midi.length, out)?);
+            file.tracks.push(track);
+        }
+    } else {
+        file = Smf::new(Header::new(Format::SingleTrack, timing));
+        let mut track = header_events(state);
+        let empty = MidiPart::default();
+        let part = midi.parts.values().next().unwrap_or(&empty);
+        track.extend(part_events(part, midi.length, out)?);
+        file.tracks.push(track);
+    }
+    file.save(out).map_err(io_error(out))
+}
+
+/// The events of one part up to the clip's `length`, ending the track there.
+fn part_events(
+    part: &MidiPart,
+    length: Tick,
+    out: &Path,
+) -> Result<Vec<TrackEvent<'static>>, CoreError> {
     // At one tick, notes end before controllers change and new notes start.
     let mut events = Vec::new();
-    for note in midi.notes.values().filter(|note| note.start < midi.length) {
-        let end = Tick((note.start.0 + note.length.0).min(midi.length.0));
+    for note in part.notes.values().filter(|note| note.start < length) {
+        let end = Tick((note.start.0 + note.length.0).min(length.0));
         let key = u7::new(note.pitch);
         let on = MidiMessage::NoteOn {
             key,
@@ -148,11 +200,7 @@ pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(),
         events.push((note.start, 2, note.channel, on));
         events.push((end, 0, note.channel, off));
     }
-    for point in midi
-        .controllers
-        .iter()
-        .filter(|point| point.tick < midi.length)
-    {
+    for point in part.controllers.iter().filter(|point| point.tick < length) {
         let message = MidiMessage::Controller {
             controller: u7::new(point.controller),
             value: u7::new(point.value),
@@ -161,7 +209,7 @@ pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(),
     }
     events.sort_by_key(|&(tick, order, ..)| (tick, order));
 
-    let mut track = header_events(state);
+    let mut track = Vec::with_capacity(events.len() + 1);
     let mut previous = Tick(0);
     for (tick, _, channel, message) in events {
         let kind = TrackEventKind::Midi {
@@ -172,12 +220,8 @@ pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(),
         previous = tick;
     }
     let end = TrackEventKind::Meta(MetaMessage::EndOfTrack);
-    track.push(event_after(out, previous, midi.length, end)?);
-
-    let timing = Timing::Metrical(u15::new(PPQN as u16));
-    let mut file = Smf::new(Header::new(Format::SingleTrack, timing));
-    file.tracks.push(track);
-    file.save(out).map_err(io_error(out))
+    track.push(event_after(out, previous, length, end)?);
+    Ok(track)
 }
 
 fn header_events(state: &ProjectState) -> Vec<TrackEvent<'static>> {

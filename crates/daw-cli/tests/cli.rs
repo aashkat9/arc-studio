@@ -380,8 +380,8 @@ fn a_batch_script_can_write_a_midi_clip() {
 
     let project = inspect_json(&project_file);
     let midi = &project["clips"][&printed["$riff"]]["midi"];
-    assert_eq!(midi["notes"][&printed["$note"]]["pitch"], 64);
-    assert_eq!(midi["controllers"][0]["value"], 127);
+    assert_eq!(midi["parts"]["1"]["notes"][&printed["$note"]]["pitch"], 64);
+    assert_eq!(midi["parts"]["1"]["controllers"][0]["value"], 127);
     let text = ok(&project_file, &["inspect"]);
     assert!(
         text.contains("midi  3840 ticks, 1 notes, 1 controller points"),
@@ -677,7 +677,7 @@ fn a_midi_clip_goes_out_to_a_mid_file_and_back() {
 
     let state = inspect_json(&project_file);
     assert_eq!(
-        state["clips"][&copy]["midi"]["notes"]
+        state["clips"][&copy]["midi"]["parts"]["1"]["notes"]
             .as_object()
             .unwrap()
             .len(),
@@ -700,7 +700,7 @@ fn midi_clips_notes_and_controllers_can_be_edited_one_command_at_a_time() {
     ok(&project_file, &["place", "add", &clip, &track, "0"]);
 
     let note = ok(&project_file, &["note", "add", &clip, "0", "480", "60"]);
-    let added = &midi_of(&clip)["notes"][&note];
+    let added = &midi_of(&clip)["parts"]["1"]["notes"][&note];
     assert_eq!(
         *added,
         json!({"start": 0, "length": 480, "pitch": 60, "velocity": 100, "channel": 0})
@@ -712,7 +712,7 @@ fn midi_clips_notes_and_controllers_can_be_edited_one_command_at_a_time() {
             "note", "set", &clip, &note, "--pitch", "64", "--start", "240",
         ],
     );
-    let changed = &midi_of(&clip)["notes"][&note];
+    let changed = &midi_of(&clip)["parts"]["1"]["notes"][&note];
     assert_eq!(
         *changed,
         json!({"start": 240, "length": 480, "pitch": 64, "velocity": 100, "channel": 0})
@@ -723,7 +723,7 @@ fn midi_clips_notes_and_controllers_can_be_edited_one_command_at_a_time() {
         &["cc", "set", &clip, "480", "64", "127", "--channel", "2"],
     );
     assert_eq!(
-        midi_of(&clip)["controllers"],
+        midi_of(&clip)["parts"]["1"]["controllers"],
         json!([{"tick": 480, "channel": 2, "controller": 64, "value": 127}])
     );
 
@@ -738,10 +738,7 @@ fn midi_clips_notes_and_controllers_can_be_edited_one_command_at_a_time() {
         &["cc", "remove", &clip, "480", "64", "--channel", "2"],
     );
     ok(&project_file, &["clip", "set-length", &clip, "960"]);
-    assert_eq!(
-        midi_of(&clip),
-        json!({"length": 960, "notes": {}, "controllers": []})
-    );
+    assert_eq!(midi_of(&clip), json!({"length": 960, "parts": {}}));
 }
 
 #[test]
@@ -955,6 +952,14 @@ fn plugin_devices_are_edited_without_loading_them() {
     assert!(!run(&["device", "params", &effect]).contains("pinned"));
     assert!(run(&["inspect"]).contains(GAIN_ID));
 
+    assert!(!run(&["inspect"]).contains("overlapping notes"));
+    run(&["device", "overlap", &effect, "off"]);
+    assert!(run(&["inspect"]).contains("(overlapping notes off)"));
+    run(&["device", "overlap", &effect, "on"]);
+    assert!(run(&["inspect"]).contains("(overlapping notes on)"));
+    run(&["device", "overlap", &effect, "auto"]);
+    assert!(!run(&["inspect"]).contains("overlapping notes"));
+
     let track = run(&["track", "add", "--name", "Keys", "--kind", "instrument"]);
     let synth = run(&["device", "change", &track, "--clap", SYNTH_ID]);
     assert_eq!(
@@ -1089,4 +1094,78 @@ fn vst3_plugins_are_added_heard_and_keep_their_state() {
     assert!(!other.status.success());
     let error = String::from_utf8_lossy(&other.stderr);
     assert!(error.contains("no installed plugin"), "{error}");
+}
+
+#[test]
+fn the_first_edit_of_an_older_project_says_where_the_original_went() {
+    let dir = TempDir::new().unwrap();
+    state_dir();
+    let project_file = dir.path().join("Song.arc");
+    let sample = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../daw-core/tests/fixtures/format_12.arc"
+    );
+    fs::copy(sample, &project_file).unwrap();
+
+    // The sample holds an autosave, which has to be settled before an edit.
+    let discarded = run(&project_file, &["recover", "--discard"]);
+    let again = run(&project_file, &["tempo", "100"]);
+
+    let first = String::from_utf8_lossy(&discarded.stderr);
+    assert!(discarded.status.success(), "{first}");
+    assert!(first.contains("Song (format 12).arc"), "{first}");
+    assert!(again.status.success());
+    assert_eq!(String::from_utf8_lossy(&again.stderr), "");
+}
+
+#[test]
+fn notes_and_controllers_go_in_the_part_the_command_line_names() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let midi_of = |clip: &str| inspect_json(&project_file)["clips"][clip]["midi"].clone();
+    let clip = ok(&project_file, &["clip", "add-midi", "1920"]);
+
+    let note = ok(
+        &project_file,
+        &["note", "add", &clip, "0", "480", "60", "--part", "2"],
+    );
+    ok(
+        &project_file,
+        &["cc", "set", &clip, "480", "64", "127", "--part", "2"],
+    );
+    let parts = midi_of(&clip)["parts"].clone();
+    assert_eq!(parts["2"]["notes"][&note]["pitch"], 60);
+    assert_eq!(parts["2"]["controllers"][0]["value"], 127);
+    assert!(parts.get("1").is_none(), "{parts}");
+
+    ok(&project_file, &["note", "set", &clip, &note, "--part", "3"]);
+    let parts = midi_of(&clip)["parts"].clone();
+    assert_eq!(parts["3"]["notes"][&note]["pitch"], 60);
+    assert!(
+        parts["2"]
+            .get("notes")
+            .is_none_or(|notes| notes == &json!({})),
+        "{parts}"
+    );
+
+    ok(
+        &project_file,
+        &["cc", "remove", &clip, "480", "64", "--part", "2"],
+    );
+    assert!(midi_of(&clip)["parts"].get("2").is_none());
+
+    let before = midi_of(&clip);
+    failure_text(
+        &project_file,
+        &["note", "add", &clip, "0", "480", "60", "--part", "0"],
+    );
+    assert_eq!(midi_of(&clip), before);
+
+    let out = dir.path().join("out.mid");
+    let out = out.to_str().unwrap();
+    ok(&project_file, &["export-midi", &clip, out]);
+    let copy = ok(&project_file, &["clip", "import-midi", out, "--part", "4"]);
+    let parts = midi_of(&copy)["parts"].clone();
+    assert_eq!(parts.as_object().unwrap().len(), 1, "{parts}");
+    assert_eq!(parts["4"]["notes"].as_object().unwrap().len(), 1);
 }

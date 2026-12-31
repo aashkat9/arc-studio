@@ -14,7 +14,7 @@ use crate::{
 
 /// Version written to `project.json`. `daw-core` opens only this version, so bump it whenever
 /// an older file would no longer be valid.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// The sample rate of a new project, in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -452,8 +452,7 @@ mod tests {
         let midi = Clip::Midi(MidiClip {
             grown_from: None,
             length: Tick(960),
-            notes: Default::default(),
-            controllers: Vec::new(),
+            parts: Default::default(),
         });
         let empty = Clip::Empty(EmptyClip { length_samples: 1 });
 

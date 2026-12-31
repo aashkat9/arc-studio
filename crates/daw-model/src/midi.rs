@@ -1,6 +1,10 @@
 //! MIDI clip contents. Every position and length is in ticks, counted from the clip's start.
 
+use std::fmt;
+use std::num::{NonZeroU16, ParseIntError};
 use std::ops::Range;
+use std::str::FromStr;
+use std::sync::LazyLock;
 
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
@@ -60,10 +64,57 @@ pub struct MidiClip {
     /// part holds no note. `None` when the length was set by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grown_from: Option<Tick>,
-    /// The notes by ID. A persistent map, so undo steps share what an edit left alone.
+    /// What each instrument plays. A part is stored only while it holds something.
+    pub parts: OrdMap<PartNumber, MidiPart>,
+}
+
+/// The notes and controllers for one instrument.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiPart {
+    /// The notes by ID, unique across the clip. A persistent map, so undo steps share what an
+    /// edit left alone.
     pub notes: OrdMap<NoteId, MidiNote>,
     /// Controller points, sorted by [`MidiController::key`], one value per key.
     pub controllers: Vec<MidiController>,
+}
+
+impl MidiPart {
+    /// Whether the part holds no note and no controller point.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.controllers.is_empty()
+    }
+}
+
+/// Which part of a clip, counted from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PartNumber(NonZeroU16);
+
+impl PartNumber {
+    /// Part 1.
+    pub const FIRST: Self = Self(NonZeroU16::MIN);
+}
+
+impl Default for PartNumber {
+    fn default() -> Self {
+        Self::FIRST
+    }
+}
+
+impl fmt::Display for PartNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for PartNumber {
+    type Err = ParseIntError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
+    }
 }
 
 impl MidiClip {
@@ -75,6 +126,31 @@ impl MidiClip {
     /// [`MAX_TICK`].
     pub fn check_length(length: Tick) -> Result<(), ModelError> {
         check_span(Tick(0), length)
+    }
+
+    /// Part `number`, empty when the clip holds nothing for it.
+    #[must_use]
+    pub fn part(&self, number: PartNumber) -> &MidiPart {
+        static EMPTY: LazyLock<MidiPart> = LazyLock::new(MidiPart::default);
+        self.parts.get(&number).unwrap_or(&EMPTY)
+    }
+
+    /// The note with `id`, and the part it is in.
+    #[must_use]
+    pub fn find_note(&self, id: NoteId) -> Option<(PartNumber, &MidiNote)> {
+        self.parts
+            .iter()
+            .find_map(|(number, part)| Some((*number, part.notes.get(&id)?)))
+    }
+
+    /// Changes part `number`, which appears with its first note or controller point and goes
+    /// with its last.
+    pub fn edit_part(&mut self, number: PartNumber, edit: impl FnOnce(&mut MidiPart)) {
+        let mut part = self.parts.remove(&number).unwrap_or_default();
+        edit(&mut part);
+        if !part.is_empty() {
+            self.parts.insert(number, part);
+        }
     }
 }
 
@@ -208,6 +284,31 @@ mod tests {
         velocity: 127,
         channel: 15,
     };
+
+    #[test]
+    fn a_missing_part_reads_as_empty_and_an_emptied_one_is_dropped() {
+        let mut clip = MidiClip {
+            length: Tick(960),
+            grown_from: None,
+            parts: OrdMap::new(),
+        };
+        let second: PartNumber = "2".parse().unwrap();
+        assert!(clip.part(second).is_empty());
+
+        clip.edit_part(second, |part| {
+            part.notes.insert(NoteId::new(1), NOTE);
+        });
+        assert_eq!(clip.find_note(NoteId::new(1)), Some((second, &NOTE)));
+
+        clip.edit_part(second, |part| part.notes.clear());
+        assert!(clip.parts.is_empty());
+    }
+
+    #[test]
+    fn there_is_no_part_zero() {
+        assert!("0".parse::<PartNumber>().is_err());
+        assert!(serde_json::from_str::<PartNumber>("0").is_err());
+    }
 
     #[test]
     fn a_note_at_the_limits_passes_and_one_past_them_fails() {

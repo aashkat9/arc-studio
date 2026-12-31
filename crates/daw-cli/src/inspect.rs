@@ -64,8 +64,14 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
                 out,
                 "  {id} midi  {} ticks, {} notes, {} controller points",
                 midi.length,
-                midi.notes.len(),
-                midi.controllers.len()
+                midi.parts
+                    .values()
+                    .map(|part| part.notes.len())
+                    .sum::<usize>(),
+                midi.parts
+                    .values()
+                    .map(|part| part.controllers.len())
+                    .sum::<usize>()
             )?,
             Clip::Empty(empty) => {
                 writeln!(out, "  {id} empty  {} samples", empty.length_samples)?;
@@ -109,6 +115,12 @@ fn print_chain(
         write!(out, "{indent}device {id} {:?}", device.name)?;
         if let DeviceKind::External(external) = &device.kind {
             write!(out, " plugin {}", external.plugin_id)?;
+        }
+        if let DeviceKind::External(external) = &device.kind
+            && let Some(allowed) = external.overlapping_notes
+        {
+            let setting = if allowed { "on" } else { "off" };
+            write!(out, " (overlapping notes {setting})")?;
         }
         writeln!(out, "{}", flag(device.bypassed, " (bypassed)"))?;
     }

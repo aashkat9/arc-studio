@@ -12,8 +12,8 @@ use daw_core::{
 };
 use daw_model::{
     ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, GainParam, GainParams,
-    OutputTarget, ParamId, ParametricEqParams, RuntimeAction, StockDevice, SynthParam, Tick,
-    TrackId, TrackKind,
+    OutputTarget, ParamId, ParametricEqParams, PartNumber, RuntimeAction, StockDevice, SynthParam,
+    Tick, TrackId, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -206,6 +206,7 @@ fn synth_project(dir: &TempDir) -> Session {
     for (start, length, pitch) in [(0, 240, 48), (0, 240, 55), (240, 120, 64)] {
         session
             .apply(EditCommand::MidiNoteAdd {
+                part: PartNumber::FIRST,
                 clip,
                 start: Tick(start),
                 length: Tick(length),

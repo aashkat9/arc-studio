@@ -2,7 +2,7 @@
 
 use std::mem;
 
-use daw_model::ParamId;
+use daw_model::{NoteMode, ParamId};
 
 use super::Graph;
 use super::pool::PoolSlot;
@@ -19,6 +19,8 @@ pub struct SwapPacket {
     pub(crate) removed_slots: Vec<usize>,
     /// Changed parameters of devices that stay.
     pub(crate) param_updates: Vec<(usize, Vec<(ParamId, f64)>)>,
+    /// How overlapping notes reach the processor of each slot.
+    pub(crate) note_modes: Vec<(usize, NoteMode)>,
     /// Filled by the audio thread with what it replaces. Its capacity is reserved up front.
     pub(crate) retired_schedule: Option<Box<Schedule>>,
     pub(crate) retired_slots: Vec<PoolSlot>,
@@ -33,6 +35,7 @@ impl SwapPacket {
             new_slots: Vec::new(),
             removed_slots: Vec::new(),
             param_updates: Vec::new(),
+            note_modes: Vec::new(),
             retired_schedule: None,
             retired_slots: Vec::new(),
             retired_pool: None,
@@ -71,6 +74,7 @@ impl Graph {
                 }
             }
         }
+        set_note_modes(&mut self.pool.slots, &packet.note_modes);
         for slot in packet.removed_slots.drain(..) {
             let Some(target) = self.pool.slots.get_mut(slot) else {
                 continue;
@@ -87,5 +91,13 @@ impl Graph {
             }
         }
         dropped_events
+    }
+}
+
+pub(super) fn set_note_modes(slots: &mut [PoolSlot], modes: &[(usize, NoteMode)]) {
+    for &(slot, mode) in modes {
+        if let Some(midi) = slots.get_mut(slot).and_then(|slot| slot.midi.as_mut()) {
+            midi.set_mode(mode);
+        }
     }
 }

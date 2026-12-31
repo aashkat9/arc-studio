@@ -19,6 +19,14 @@ use crate::denormals::without_denormals;
 use crate::graph::{Graph, InputBlock, SwapPacket};
 use crate::status::{AudioStatusEvent, ErrorSink};
 
+/// How much of a callback goes to draining what a reset left sounding. Nothing else is heard
+/// meanwhile, and the rest is headroom for a plugin's slow block.
+const DRAIN_SHARE: f64 = 0.6;
+/// How long playback waits for that, for a plugin that never goes quiet.
+const DRAIN_LIMIT: Duration = Duration::from_secs(3);
+/// The block that hands processors the note-offs after a reset.
+const NOTE_OFF_FRAMES: usize = 64;
+
 /// What the engine does for a note sounded from outside the clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Audition {
@@ -143,6 +151,8 @@ pub struct AudioEngine {
     pub(super) left: Vec<f32>,
     pub(super) right: Vec<f32>,
     pub(super) smoothed_load: f32,
+    /// While a reset's leftovers drain, how long that has taken.
+    pub(super) draining: Option<Duration>,
 }
 
 impl AudioEngine {
@@ -169,8 +179,9 @@ impl AudioEngine {
 
         self.apply_commands();
         self.flush_garbage();
+        let draining = self.drain_tails(started, out.len() / channels);
         for block in out.chunks_mut(MAX_CALLBACK_FRAMES * channels) {
-            self.render_block(block, channels);
+            self.render_block(block, channels, draining);
         }
         // Here rather than in the playback, which does not run at all while stopped behind a
         // resampler.
@@ -308,6 +319,35 @@ impl AudioEngine {
         if let Some(resampler) = self.resampler.as_mut() {
             resampler.reset();
         }
+        if self.playback.graph.is_ringing() {
+            // The held notes have to end first, or they would sound for as long as it drained.
+            self.playback.graph.process_without_denormals(
+                self.playback.position,
+                &mut self.left[..NOTE_OFF_FRAMES],
+                &mut self.right[..NOTE_OFF_FRAMES],
+                InputBlock::none(false),
+            );
+            self.draining = Some(Duration::ZERO);
+        }
+    }
+
+    /// Spends part of a callback of `frames` using up what a reset left sounding, such as a
+    /// reverb the plugin did not clear. Returns whether it did: that callback plays nothing
+    /// else, as there may not be time for both.
+    fn drain_tails(&mut self, started: Instant, frames: usize) -> bool {
+        let Some(waited) = self.draining else {
+            return false;
+        };
+        let period = Duration::from_secs_f64(frames as f64 / f64::from(self.output_rate));
+        let graph = &mut self.playback.graph;
+        if waited < DRAIN_LIMIT && graph.drain(started + period.mul_f64(DRAIN_SHARE)) {
+            self.draining = Some(waited + period);
+        } else {
+            // What the note-off block left in them belongs to the old position.
+            graph.clear_delays();
+            self.draining = None;
+        }
+        true
     }
 
     fn has_staging_room(&self) -> bool {
@@ -339,7 +379,7 @@ impl AudioEngine {
         }
     }
 
-    fn render_block(&mut self, block: &mut [f32], channels: usize) {
+    fn render_block(&mut self, block: &mut [f32], channels: usize, draining: bool) {
         let frames = block.len() / channels;
         let left = &mut self.left[..frames];
         let right = &mut self.right[..frames];
@@ -347,7 +387,7 @@ impl AudioEngine {
             Some(port) => {
                 port.pull(frames);
                 port.meter(f64::from(self.project_rate));
-                if self.playback.playing && self.playback.recording {
+                if self.playback.playing && self.playback.recording && !draining {
                     port.capture(self.playback.position);
                 }
                 port.block(false, false)
@@ -358,6 +398,10 @@ impl AudioEngine {
             || self.playback.audition != Audition::Idle
             || self.playback.graph.wants_to_run();
         match self.resampler.as_mut() {
+            _ if draining => {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
             Some(resampler) if renders => {
                 let playback = &mut self.playback;
                 resampler.render(left, right, &mut |l, r| {

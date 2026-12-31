@@ -69,12 +69,13 @@ pub fn load_kit(project: &Path, device: DeviceId, folder: &Path) -> Result<()> {
     });
     // A kit goes in whole or not at all.
     if let Err(error) = loaded {
+        crate::report_kept_original(&mut session);
         if let Err(cleanup) = session.discard_unsaved_imports() {
             eprintln!("warning: the imported audio stays in the project file: {cleanup}");
         }
         return Err(error.into());
     }
-    session.save()?;
+    crate::save(&mut session)?;
     Ok(())
 }
 
@@ -99,6 +100,6 @@ pub fn import_state(project: &Path, device: DeviceId, file: &Path) -> Result<()>
 
     let mut session = open_session(project)?;
     session.load_state(device, bytes)?;
-    session.save()?;
+    crate::save(&mut session)?;
     Ok(())
 }
