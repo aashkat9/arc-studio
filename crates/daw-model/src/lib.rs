@@ -19,12 +19,14 @@ pub use command::{EditCommand, RuntimeAction};
 pub use device::{
     DRUM_CHOKE_GROUPS, DRUM_FIRST_NOTE, DRUM_MAX_LAYERS, DeviceCategory, DeviceInstance,
     DeviceKind, DrumKit, EQ_BAND_COUNT, EQ_DEFAULT_FREQS_HZ, EnvelopeParams, EqBand, EqBandKind,
-    ExternalDevice, ExternalParam, GainParams, MAX_PINNED_PARAMS, OscillatorParams, Pad, PadLayer,
-    ParametricEqParams, PluginStateRef, StockDevice, SynthParams, SynthWave,
+    ExternalDevice, ExternalParam, GainParams, MAX_PINNED_PARAMS, NoteMode, NoteSupport,
+    OscillatorParams, Pad, PadLayer, ParametricEqParams, PluginStateRef, StockDevice, SynthParams,
+    SynthWave,
 };
 pub use id::{AssetId, ClipId, DeviceId, NoteId, PlacementId, TrackId};
 pub use midi::{
-    AuditionNote, LoopPass, MAX_LOOP_PASSES, MidiClip, MidiController, MidiNote, loop_passes, loops,
+    AuditionNote, LoopPass, MAX_LOOP_PASSES, MidiClip, MidiController, MidiNote, MidiPart,
+    PartNumber, loop_passes, loops,
 };
 pub use params::{
     DrumParam, EqParam, GainParam, ParamDescriptor, ParamError, ParamId, ParamSpec, SynthParam,

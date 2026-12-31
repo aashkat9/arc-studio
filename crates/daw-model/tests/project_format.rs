@@ -3,7 +3,7 @@
 
 use daw_model::ProjectState;
 
-const FIXTURE: &str = include_str!("fixtures/project_v7.json");
+const FIXTURE: &str = include_str!("fixtures/project_v13.json");
 
 #[test]
 fn a_saved_project_round_trips_to_identical_bytes() {

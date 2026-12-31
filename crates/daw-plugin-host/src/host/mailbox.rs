@@ -72,6 +72,11 @@ pub(crate) enum Reply {
         key: u64,
         texts: Vec<(u32, Option<String>)>,
     },
+    /// The plugin now takes overlapping notes differently.
+    NoteSupport {
+        key: u64,
+        support: daw_model::NoteSupport,
+    },
     /// The plugin says its state changed.
     Dirty {
         key: u64,

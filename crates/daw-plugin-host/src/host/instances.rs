@@ -274,10 +274,16 @@ impl Instances {
         }
     }
 
-    pub(super) fn report_dirty(&self) {
-        for (&key, instance) in &self.live {
+    /// Passes on what plugins said changed: their state, or how they take notes.
+    pub(super) fn report_changes(&mut self) {
+        for (&key, instance) in &mut self.live {
             if instance.requests.take_dirty() {
                 let _ = instance.replies.send(Reply::Dirty { key });
+            }
+            // An inactive one is asked when it is next activated.
+            if instance.requests.take_note_support_changed() && instance.active {
+                let support = instance.backend.note_support();
+                let _ = instance.replies.send(Reply::NoteSupport { key, support });
             }
         }
     }
@@ -361,6 +367,7 @@ fn activate(
         mailbox: mailbox.clone(),
         config,
         receives_midi: activation.receives_midi,
+        note_support: activation.note_support,
         has_output: activation.has_output,
         category: instance.category,
         latency: activation.latency,

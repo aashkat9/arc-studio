@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use daw_model::{DeviceKind, DrumKit, MidiNote, StockDevice, Tick, TickRange};
+use daw_model::{DeviceKind, DrumKit, MidiNote, PartNumber, StockDevice, Tick, TickRange};
 use iced::widget::canvas::{self, Path, Stroke, Text};
 use iced::{Color, Point, Rectangle, Size, Vector};
 
@@ -328,33 +328,38 @@ impl PianoRoll<'_> {
                 if !shows_unplayed && axes.tick_to_x(played.end) < KEYS_WIDTH {
                     continue;
                 }
-                let notes = clip.clip.notes.iter().filter_map(|(id, note)| {
-                    let end = note.start.0 + note.length.0;
-                    let heard = note.start.0 < played.end && end > played.start;
-                    if !heard && !shows_unplayed {
-                        return None;
-                    }
-                    let fill = if selected.contains(id) {
-                        theme::TEXT
-                    } else {
-                        color
-                    };
-                    let alpha = if !heard {
-                        OUTSIDE_NOTE_ALPHA
-                    } else if index > 0 {
-                        REPEAT_NOTE_ALPHA
-                    } else {
-                        1.0
-                    };
-                    // A note that runs past a repeat is cut where the clip starts again.
-                    let mut drawn = *note;
-                    if !shows_unplayed {
-                        let start = note.start.0.max(played.start);
-                        drawn.start = Tick(start);
-                        drawn.length = Tick(end.min(played.end) - start);
-                    }
-                    Some((drawn, Color { a: alpha, ..fill }))
-                });
+                let notes =
+                    clip.clip
+                        .part(PartNumber::FIRST)
+                        .notes
+                        .iter()
+                        .filter_map(|(id, note)| {
+                            let end = note.start.0 + note.length.0;
+                            let heard = note.start.0 < played.end && end > played.start;
+                            if !heard && !shows_unplayed {
+                                return None;
+                            }
+                            let fill = if selected.contains(id) {
+                                theme::TEXT
+                            } else {
+                                color
+                            };
+                            let alpha = if !heard {
+                                OUTSIDE_NOTE_ALPHA
+                            } else if index > 0 {
+                                REPEAT_NOTE_ALPHA
+                            } else {
+                                1.0
+                            };
+                            // A note that runs past a repeat is cut where the clip starts again.
+                            let mut drawn = *note;
+                            if !shows_unplayed {
+                                let start = note.start.0.max(played.start);
+                                drawn.start = Tick(start);
+                                drawn.length = Tick(end.min(played.end) - start);
+                            }
+                            Some((drawn, Color { a: alpha, ..fill }))
+                        });
                 self.draw_note_blocks(frame, &axes, notes.clone());
                 self.draw_stems(frame, &axes, notes);
             }

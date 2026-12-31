@@ -13,6 +13,7 @@ mod swap;
 use daw_dsp::{ProcessConfig, ramp_frames};
 use daw_math::{db_to_gain, pan_gains};
 use daw_model::{DeviceId, GAIN_DB_RANGE, PAN_RANGE, ParamId, TrackId};
+use std::time::Instant;
 
 use crate::engine::HeldNotes;
 
@@ -49,6 +50,7 @@ impl Graph {
         for (slot, new_slot) in packet.new_slots.drain(..) {
             pool.slots[slot] = new_slot;
         }
+        swap::set_note_modes(&mut pool.slots, &packet.note_modes);
         let schedule = packet
             .new_schedule
             .take()
@@ -244,12 +246,48 @@ impl Graph {
                 midi.forget_position();
             }
         }
+        self.clear_delays();
+        for node in &mut self.schedule.nodes {
+            node.fader_left.snap();
+            node.fader_right.snap();
+        }
+    }
+
+    pub(crate) fn clear_delays(&mut self) {
         for node in &mut self.schedule.nodes {
             for output in &mut node.outputs {
                 output.delay.clear();
             }
-            node.fader_left.snap();
-            node.fader_right.snap();
+        }
+    }
+
+    /// Whether some processor may still sound from before the last [`Graph::reset`].
+    pub(crate) fn is_ringing(&self) -> bool {
+        self.pool
+            .slots
+            .iter()
+            .filter_map(|slot| slot.processor.as_ref())
+            .any(|processor| processor.is_ringing())
+    }
+
+    /// Runs the ringing processors on silence until none is left or another round would pass
+    /// `deadline`, and returns whether one still is. Does not allocate.
+    pub(crate) fn drain(&mut self, deadline: Instant) -> bool {
+        loop {
+            let began = Instant::now();
+            let mut ringing = false;
+            for slot in &mut self.pool.slots {
+                if let Some(processor) = slot.processor.as_mut()
+                    && processor.is_ringing()
+                {
+                    processor.drain();
+                    ringing |= processor.is_ringing();
+                }
+            }
+            let now = Instant::now();
+            if !ringing || now + (now - began) >= deadline {
+                return ringing;
+            }
         }
     }
 }

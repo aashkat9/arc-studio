@@ -101,6 +101,7 @@ fn add_plugin(project: &mut TestProject, track: TrackId, value: f64) -> DeviceId
         .into_iter()
         .collect(),
         pinned_params: Vec::new(),
+        overlapping_notes: None,
     };
     project.state.devices.insert(
         id,

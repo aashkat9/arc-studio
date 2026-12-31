@@ -117,6 +117,12 @@ impl LivePlugins {
                         sync = true;
                     }
                 }
+                RackChange::NoteSupport { device, support } => {
+                    if let Some(engine) = engine.as_deref_mut() {
+                        engine.controller().note_plugin_support(device, support);
+                        sync = true;
+                    }
+                }
                 RackChange::Captured {
                     device,
                     name,
@@ -302,9 +308,11 @@ impl LivePlugins {
                 Some(RackState::Loading) => ExternalDeviceStatus::Loading,
                 Some(RackState::Loaded {
                     latency_samples,
+                    note_support,
                     editor,
                 }) => ExternalDeviceStatus::Loaded {
                     latency_samples,
+                    note_support,
                     editor,
                 },
                 Some(RackState::Failed { reason }) => ExternalDeviceStatus::Failed { reason },

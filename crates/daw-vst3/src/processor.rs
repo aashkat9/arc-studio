@@ -145,9 +145,17 @@ impl Vst3Processor {
         }
     }
 
-    /// Queues a note for the next call. `false` when the list is full or the note does not
+    /// Queues a note for the next call. `note_id` is the caller's, and the same one ends the
+    /// note; VST3 keeps -10000 to -1000 for itself, so give 0 or more. `false` when the list is full or the note does not
     /// exist: the caller keeps it.
-    pub fn note_on(&mut self, offset: u32, channel: u8, key: u8, velocity: f32) -> bool {
+    pub fn note_on(
+        &mut self,
+        offset: u32,
+        channel: u8,
+        key: u8,
+        velocity: f32,
+        note_id: i32,
+    ) -> bool {
         if velocity.is_nan() {
             return false;
         }
@@ -157,7 +165,7 @@ impl Vst3Processor {
             tuning: 0.0,
             velocity: velocity.clamp(0.0, 1.0),
             length: 0,
-            noteId: -1,
+            noteId: note_id,
         };
         self.push_note(
             offset,
@@ -169,12 +177,12 @@ impl Vst3Processor {
     }
 
     /// As [`Self::note_on`].
-    pub fn note_off(&mut self, offset: u32, channel: u8, key: u8) -> bool {
+    pub fn note_off(&mut self, offset: u32, channel: u8, key: u8, note_id: i32) -> bool {
         let note = NoteOffEvent {
             channel: i16::from(channel),
             pitch: i16::from(key),
             velocity: 0.0,
-            noteId: -1,
+            noteId: note_id,
             tuning: 0.0,
         };
         self.push_note(

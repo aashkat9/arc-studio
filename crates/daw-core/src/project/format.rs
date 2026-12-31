@@ -6,6 +6,7 @@ use daw_model::{ProjectState, SCHEMA_VERSION};
 
 use crate::error::CoreError;
 use crate::integrity;
+use crate::project::convert::{OLDEST_SCHEMA, convert};
 
 pub(crate) fn serialize(state: &ProjectState) -> String {
     serde_json::to_string(state).expect("project state always serializes")
@@ -17,8 +18,11 @@ pub(crate) fn parse_project(source: &Path, bytes: &[u8]) -> Result<ProjectState,
         path: source.to_path_buf(),
         source: error,
     };
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(project_error)?;
-    check_schema(&value)?;
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(project_error)?;
+    let found = check_schema(&value)?;
+    if found < SCHEMA_VERSION {
+        convert(&mut value, found);
+    }
     let state: ProjectState = serde_json::from_value(value).map_err(project_error)?;
 
     integrity::check(&state)?;
@@ -28,20 +32,20 @@ pub(crate) fn parse_project(source: &Path, bytes: &[u8]) -> Result<ProjectState,
     Ok(state)
 }
 
-/// Refuses a project of another schema, older or newer. It runs before the typed parse, so
-/// an old file gives this message and not a complaint about its JSON.
-fn check_schema(value: &serde_json::Value) -> Result<(), CoreError> {
+/// Refuses a project of a format this build cannot read. It runs before the typed parse, so
+/// such a file gives this message and not a complaint about its JSON.
+fn check_schema(value: &serde_json::Value) -> Result<u32, CoreError> {
     let found = value
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    if found != u64::from(SCHEMA_VERSION) {
-        return Err(CoreError::UnsupportedSchema {
+    match u32::try_from(found) {
+        Ok(version) if (OLDEST_SCHEMA..=SCHEMA_VERSION).contains(&version) => Ok(version),
+        _ => Err(CoreError::UnsupportedSchema {
             found,
             supported: SCHEMA_VERSION,
-        });
+        }),
     }
-    Ok(())
 }
 
 /// Whether a file name works on every OS. Windows refuses `<>:"|?*` and control characters,

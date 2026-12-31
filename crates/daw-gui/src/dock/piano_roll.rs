@@ -9,12 +9,14 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use daw_model::{
-    Clip, ClipId, MidiClip, NoteId, PPQN, PlacementId, ProjectState, Tick, TickRange, TrackId,
-    loop_passes, loops,
+    Clip, ClipId, MidiClip, NoteId, PPQN, PartNumber, PlacementId, ProjectState, Tick, TickRange,
+    TrackId, loop_passes, loops,
 };
 use iced::widget::canvas::{self, Action, Canvas, Geometry};
-use iced::widget::{Space, row};
-use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Theme, keyboard, mouse};
+use iced::widget::{Space, container, row, stack};
+use iced::{
+    Alignment, Element, Length, Padding, Point, Rectangle, Renderer, Theme, keyboard, mouse,
+};
 
 use crate::app::{App, Message};
 use crate::piano_roll_math::{
@@ -238,7 +240,12 @@ impl PianoRollState {
 
 /// The scroll that puts the middle of the clip's notes, or middle C, in the middle.
 fn centered_scroll_y(clip: &MidiClip, row_height: f32, grid_height: f32) -> f32 {
-    let pitches = || clip.notes.values().map(|note| note.pitch);
+    let pitches = || {
+        clip.part(PartNumber::FIRST)
+            .notes
+            .values()
+            .map(|note| note.pitch)
+    };
     let middle = match (pitches().min(), pitches().max()) {
         (Some(low), Some(high)) => low.midpoint(high),
         _ => MIDDLE_C,
@@ -268,7 +275,7 @@ impl App {
                 .selected
                 .iter()
                 .copied()
-                .filter(|id| shown.clip.notes.contains_key(id))
+                .filter(|id| shown.clip.part(PartNumber::FIRST).notes.contains_key(id))
                 .collect();
             let scroll_y = centered_scroll_y(
                 shown.clip,
@@ -318,7 +325,7 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
         .as_ref()
         .and_then(|session| session.state().tracks.get(&shown.track))
         .map_or_else(String::new, |track| track.name.clone());
-    let count = match shown.clip.notes.len() {
+    let count = match shown.clip.part(PartNumber::FIRST).notes.len() {
         1 => "1 note".to_owned(),
         count => format!("{count} notes"),
     };
@@ -343,11 +350,55 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
     .into()
 }
 
-pub(crate) fn view<'a>(app: &'a App, shown: ShownClip<'a>) -> Element<'a, Message> {
-    Canvas::new(PianoRoll { app, shown })
-        .width(Length::Fill)
-        .height(Length::Fill)
+/// What to say about notes the roll does not show, because it shows part 1 only.
+fn other_parts_notice(clip: &MidiClip) -> Option<String> {
+    let others = clip
+        .parts
+        .iter()
+        .filter(|(number, part)| **number != PartNumber::FIRST && !part.notes.is_empty())
+        .count();
+    match others {
+        0 => None,
+        1 => Some("This clip has notes for 1 other part. It is silent on this track.".to_owned()),
+        count => Some(format!(
+            "This clip has notes for {count} other parts. They are silent on this track."
+        )),
+    }
+}
+
+/// The notice at the top right of the grid, under the ruler. Presses go through it to the
+/// canvas, and it is empty without a notice, so the canvas keeps its state either way.
+fn notice_layer<'a>(clip: &MidiClip) -> Element<'a, Message> {
+    let Some(notice) = other_parts_notice(clip) else {
+        return Space::new().into();
+    };
+    let info = theme::icon(Icon::Info)
+        .size(theme::SMALL_GLYPH_SIZE)
+        .color(theme::CYCLE);
+    let card = container(
+        row![info, theme::label(notice)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    )
+    .padding([7, 12])
+    .style(theme::card(theme::PANEL, 6.0));
+    container(card)
+        .align_right(Length::Fill)
+        .padding(Padding {
+            top: RULER_HEIGHT + 8.0,
+            right: 14.0,
+            bottom: 0.0,
+            left: 14.0,
+        })
         .into()
+}
+
+pub(crate) fn view<'a>(app: &'a App, shown: ShownClip<'a>) -> Element<'a, Message> {
+    let notice = notice_layer(shown.clip);
+    let canvas = Canvas::new(PianoRoll { app, shown })
+        .width(Length::Fill)
+        .height(Length::Fill);
+    stack![canvas, notice].into()
 }
 
 struct PianoRoll<'a> {
@@ -874,7 +925,7 @@ impl canvas::Program<Message> for PianoRoll<'_> {
 #[cfg(test)]
 mod tests {
     use crate::layout;
-    use daw_model::{EditCommand, PPQN, TrackKind};
+    use daw_model::{EditCommand, PPQN, PartNumber, TrackKind};
     use iced::Size;
     use iced::widget::canvas::Program;
     use tempfile::TempDir;
@@ -932,7 +983,12 @@ mod tests {
     }
 
     fn note_count(app: &App) -> usize {
-        shown_clip(app).unwrap().clip.notes.len()
+        shown_clip(app)
+            .unwrap()
+            .clip
+            .part(PartNumber::FIRST)
+            .notes
+            .len()
     }
 
     /// Sends one mouse event to the canvas and applies what it published.
@@ -964,6 +1020,7 @@ mod tests {
         // A key whose row is under the velocity lane.
         let hidden = axes(&app).y_to_pitch(BOUNDS.height - LANE_HEIGHT / 2.0);
         drop(app.update(Message::Edit(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
             clip,
             start: Tick(0),
             length: Tick(PPQN),
@@ -1080,7 +1137,11 @@ mod tests {
 
     fn note_starts(app: &App) -> Vec<u64> {
         let clip = shown_clip(app).unwrap().clip;
-        clip.notes.values().map(|note| note.start.0).collect()
+        clip.part(PartNumber::FIRST)
+            .notes
+            .values()
+            .map(|note| note.start.0)
+            .collect()
     }
 
     /// A one-bar clip on screen, resized to four bars.
@@ -1162,5 +1223,49 @@ mod tests {
 
         assert_eq!(shown_clip(&app).unwrap().clip.length, Tick(BAR));
         assert_eq!(note_starts(&app), [BAR - 1]);
+    }
+
+    #[test]
+    fn the_notice_counts_the_other_parts_that_hold_notes() {
+        let mut clip = MidiClip {
+            grown_from: None,
+            length: Tick(PPQN),
+            parts: Default::default(),
+        };
+        let note = daw_model::MidiNote {
+            start: Tick(0),
+            length: Tick(PPQN),
+            pitch: 60,
+            velocity: 100,
+            channel: 0,
+        };
+        let part = |number: &str| number.parse::<PartNumber>().unwrap();
+        let add_note = |clip: &mut MidiClip, number: &str| {
+            clip.edit_part(part(number), |p| {
+                p.notes.insert(NoteId::new(1), note);
+            });
+        };
+        add_note(&mut clip, "1");
+        clip.edit_part(part("4"), |p| {
+            p.controllers.push(daw_model::MidiController {
+                tick: Tick(0),
+                channel: 0,
+                controller: 64,
+                value: 127,
+            });
+        });
+        assert_eq!(other_parts_notice(&clip), None);
+
+        add_note(&mut clip, "2");
+        assert_eq!(
+            other_parts_notice(&clip).as_deref(),
+            Some("This clip has notes for 1 other part. It is silent on this track.")
+        );
+
+        add_note(&mut clip, "3");
+        assert_eq!(
+            other_parts_notice(&clip).as_deref(),
+            Some("This clip has notes for 2 other parts. They are silent on this track.")
+        );
     }
 }

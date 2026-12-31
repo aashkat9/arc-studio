@@ -108,7 +108,7 @@ fn copy_sound(source: &Path, into: &Path, added: &mut Added) {
 
 /// Makes a new file or folder in `into` named like `source`, or with " 2", " 3" and so on
 /// after the name while it is taken.
-fn create_numbered<T>(
+pub(crate) fn create_numbered<T>(
     source: &Path,
     into: &Path,
     create: impl Fn(&Path) -> std::io::Result<T>,

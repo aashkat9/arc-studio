@@ -4,7 +4,6 @@
 
 mod actions;
 mod add_card;
-mod cable;
 pub mod device_card;
 pub(crate) mod drum_card;
 mod editor;
@@ -213,10 +212,12 @@ pub(crate) fn card_width(device: &DeviceInstance) -> f32 {
         DeviceKind::Stock(StockDevice::Synth(_)) => layout::SYNTH_CARD_WIDTH,
     };
     match device.category() {
-        DeviceCategory::Generator => controls + layout::KEY_STRIP_WIDTH,
+        DeviceCategory::Generator => controls + layout::GENERATOR_EDGE_WIDTH,
         DeviceCategory::Effect => controls,
     }
 }
+
+const LANDING_LINE_WIDTH: f32 = 2.5;
 
 /// The dock bar above the cards.
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -430,7 +431,7 @@ fn devices_body(app: &App) -> Element<'_, Message> {
     }
 }
 
-/// The cards of the dock target's chain joined by cables, then the Add effect card. `None`
+/// The cards of the dock target's chain, then the Add effect card. `None`
 /// without a project or a target.
 fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     let state = app.session.as_ref()?.state();
@@ -464,22 +465,13 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     let lead = if has_generator {
         Space::new().width(layout::DOCK_PADDING).into()
     } else {
-        cable::gap(layout::DOCK_PADDING, card_height, landing == Some(0))
+        card_gap(layout::DOCK_PADDING, card_height, landing == Some(0))
     };
     let mut cards: Vec<Element<'_, Message>> = vec![lead];
-    let mut previous = None;
     for (index, device) in devices.iter().copied().enumerate() {
-        let color = match device.category() {
-            DeviceCategory::Generator => accent,
-            DeviceCategory::Effect => theme::EFFECT,
-        };
-        if let Some(previous) = previous {
-            cards.push(cable::between(
-                previous,
-                color,
-                card_height,
-                landing == Some(index),
-            ));
+        if index > 0 {
+            let marked = landing == Some(index);
+            cards.push(card_gap(layout::CARD_GAP, card_height, marked));
         }
         let lift = match drag {
             Some((dragged, drag)) if dragged == index => drag.lift(&widths, index),
@@ -487,11 +479,10 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
         };
         let dimmed = over_generator && index == 0;
         cards.push(device_card::view(app, state, device, accent, lift, dimmed));
-        previous = Some(color);
     }
-    if previous.is_some() {
+    if !devices.is_empty() {
         let marked = landing == Some(widths.len());
-        cards.push(cable::gap(layout::CARD_GAP, card_height, marked));
+        cards.push(card_gap(layout::CARD_GAP, card_height, marked));
     }
     cards.push(add_card::view(Some(target), card_height));
 
@@ -526,6 +517,21 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     .width(Length::Fill)
     .height(Length::Fill);
     Some(stack![row_of_cards, pan].into())
+}
+
+/// The space between two cards, with a rose line down its middle while a dragged card would
+/// land there.
+fn card_gap<'a>(width: f32, height: f32, marked: bool) -> Element<'a, Message> {
+    let line = marked.then(|| {
+        container(Space::new())
+            .width(LANDING_LINE_WIDTH)
+            .height(Length::Fill)
+            .style(theme::rounded(theme::EFFECT, 0.0))
+    });
+    let gap = container(line.map_or_else(|| Element::from(Space::new()), Element::from))
+        .center_x(width)
+        .height(height);
+    gap.into()
 }
 
 /// The width of the row: the padding at both ends, every card with the gap after it, and the
@@ -571,7 +577,7 @@ pub(crate) fn slot_edge(
     }
 }
 
-/// The color of a track's generator and cables; the master has no track color.
+/// The color of a track's generator; the master has no track color.
 fn accent_of(state: &ProjectState, target: DeviceTarget) -> iced::Color {
     match target {
         DeviceTarget::Track(track) => track_color(state, track),

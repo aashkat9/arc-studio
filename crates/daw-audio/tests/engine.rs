@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
@@ -13,15 +14,16 @@ use common::{
     constant_audio, control, held_keys, note, off, on, sine_audio,
 };
 use daw_audio::{
-    AudioEngine, AudioStatusEvent, Decoded, EngineController, QueueSizes, compile, engine_pair,
-    offline_config, render,
+    AudioEngine, AudioStatusEvent, Decoded, EngineController, PluginNode, QueueSizes, compile,
+    engine_pair, offline_config, render,
 };
-use daw_dsp::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext};
+use daw_dsp::{AudioBuffers, AudioProcessor, Event, ProcessConfig, ProcessContext};
 use daw_math::gain_to_db;
 use daw_model::{
-    AuditionNote, ClipId, DeviceId, DeviceKind, EqParam, GainParam, GainParams, MidiController,
-    MidiNote, MonitorMode, NoteId, OutputTarget, ParamId, ParametricEqParams, StockDevice,
-    SynthParams, Tick, TickRange, TrackId, TrackInput, tick_to_sample,
+    AuditionNote, ClipId, DeviceCategory, DeviceId, DeviceKind, EqParam, ExternalDevice, GainParam,
+    GainParams, MidiController, MidiNote, MonitorMode, NoteId, NoteSupport, OutputTarget, ParamId,
+    ParametricEqParams, PluginFormat, PluginStateRef, StockDevice, SynthParams, Tick, TickRange,
+    TrackId, TrackInput, tick_to_sample,
 };
 
 const BLOCK: usize = 128;
@@ -841,7 +843,7 @@ impl MidiRig {
     }
 
     /// Runs `blocks` blocks and returns the events that arrived during them.
-    fn run(&mut self, blocks: usize) -> Vec<(u64, daw_dsp::Event)> {
+    fn run(&mut self, blocks: usize) -> Vec<(u64, Event)> {
         let before = self.log.lock().unwrap().len();
         fill_left(&mut self.engine, blocks);
         self.controller
@@ -851,7 +853,7 @@ impl MidiRig {
     }
 
     fn only_note(&mut self) -> &mut MidiNote {
-        let notes = &mut self.project.midi_clip(self.clip).notes;
+        let notes = &mut self.project.midi_part(self.clip).notes;
         let id = *notes.keys().next().unwrap();
         notes.get_mut(&id).unwrap()
     }
@@ -962,7 +964,7 @@ fn an_edit_releases_a_held_note_only_when_it_no_longer_covers_the_playhead() {
     let unrelated: fn(&mut MidiRig) = |rig| {
         rig.project.add_track(OutputTarget::Master);
     };
-    let delete: fn(&mut MidiRig) = |rig| rig.project.midi_clip(rig.clip).notes.clear();
+    let delete: fn(&mut MidiRig) = |rig| rig.project.midi_part(rig.clip).notes.clear();
     let shorten: fn(&mut MidiRig) = |rig| rig.only_note().length = Tick(2);
     let move_away: fn(&mut MidiRig) = |rig| rig.only_note().start = Tick(500);
     let change_pitch: fn(&mut MidiRig) = |rig| rig.only_note().pitch = 72;
@@ -972,7 +974,7 @@ fn an_edit_releases_a_held_note_only_when_it_no_longer_covers_the_playhead() {
         ("delete", delete, vec![off(60)]),
         ("shorten", shorten, vec![off(60)]),
         ("move", move_away, vec![off(60)]),
-        ("pitch", change_pitch, vec![on(72), off(60)]),
+        ("pitch", change_pitch, vec![off(60), on(72)]),
     ] {
         let mut rig = MidiRig::new(&[note(0, 100, 60)], &[]);
         rig.controller.play();
@@ -992,7 +994,7 @@ fn deleting_the_pedal_point_lifts_the_pedal() {
     let mut rig = MidiRig::new(&[], &[cc(0, 64, 127)]);
     rig.controller.play();
     rig.run(1);
-    rig.project.midi_clip(rig.clip).controllers.clear();
+    rig.project.midi_part(rig.clip).controllers.clear();
     rig.sync();
 
     assert_eq!(rig.run(1), [(BLOCK_FRAMES, control(64, 0))]);
@@ -1060,33 +1062,93 @@ impl Dice {
     }
 }
 
-/// The keys that sound just before `position`, worked out from the project alone.
-fn keys_at(rig: &mut MidiRig, position: u64) -> Vec<u8> {
-    let notes = rig.project.midi_clip(rig.clip).notes.clone();
+/// How many notes on each key cover `position`, worked out from the project alone.
+fn keys_at(rig: &mut MidiRig, position: u64) -> BTreeMap<u8, usize> {
+    let notes = rig.project.midi_part(rig.clip).notes.clone();
     let tempo = &rig.project.state.tempo_map;
     let sample = |tick: u64| tick_to_sample(Tick(tick), tempo, SAMPLE_RATE);
-    (60..64)
-        .filter(|key| {
-            // The last note to start on a key cuts the ones before it.
-            notes
-                .values()
-                .filter(|note| note.pitch == *key && sample(note.start.0) < position)
-                .map(|note| (note.start.0, sample(note.start.0 + note.length.0)))
-                .max()
-                .is_some_and(|(_, end)| end >= position)
-        })
-        .collect()
+    let mut keys = BTreeMap::new();
+    for note in notes.values() {
+        let end = sample(note.start.0 + note.length.0);
+        if sample(note.start.0) < position && end >= position {
+            *keys.entry(note.pitch).or_default() += 1;
+        }
+    }
+    keys
 }
 
+/// The voices still sounding after `log`, as an instrument that matches notes by ID sees them.
+/// Panics when an ID comes back, or a note-off has no note-on with its key and ID.
+fn voices(log: &MidiLog) -> BTreeMap<i32, u8> {
+    let mut voices = BTreeMap::new();
+    for (at, event) in log.lock().unwrap().iter() {
+        match event {
+            Event::NoteOn { key, id, .. } => {
+                let old = voices.insert(id.get(), *key);
+                assert_eq!(old, None, "an ID came back at {at}");
+            }
+            Event::NoteOff { key, id, .. } => {
+                assert_eq!(voices.remove(&id.get()), Some(*key), "at {at}");
+            }
+            _ => {}
+        }
+    }
+    voices
+}
+
+/// A rig whose instrument is a plugin that takes note IDs, so that the setting on the device
+/// switches between the two modes.
+fn plugin_rig(notes: &[MidiNote]) -> MidiRig {
+    let mut rig = MidiRig::new(notes, &[]);
+    let device = rig.project.state.devices.get_mut(&rig.device).unwrap();
+    device.kind = DeviceKind::External(ExternalDevice {
+        format: PluginFormat::Clap,
+        plugin_id: "test".to_owned(),
+        plugin_name: "Test".to_owned(),
+        vendor: String::new(),
+        plugin_version: String::new(),
+        category: DeviceCategory::Generator,
+        bundle_hint: None,
+        state: PluginStateRef::default(),
+        params: Default::default(),
+        pinned_params: Vec::new(),
+        overlapping_notes: None,
+    });
+    let recorder = MidiRecorder {
+        keeps_ids: true,
+        note_support: NoteSupport::Ids,
+        ..MidiRecorder::new(&rig.log)
+    };
+    let node = PluginNode {
+        processor: Box::new(recorder),
+        generation: 1,
+        params: BTreeMap::new(),
+    };
+    rig.controller.offer_plugin_node(rig.device, node);
+    rig.sync();
+    rig
+}
+
+fn set_overlapping(rig: &mut MidiRig, allowed: bool) {
+    let device = rig.project.state.devices.get_mut(&rig.device).unwrap();
+    let DeviceKind::External(external) = &mut device.kind else {
+        panic!("the rig holds a plugin");
+    };
+    external.overlapping_notes = Some(allowed);
+    rig.sync();
+}
+
+/// Random notes that overlap, under random jumps, loops, edits, pauses and mode changes.
 #[test]
 fn the_device_always_holds_the_notes_under_the_playhead() {
     let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
-    let notes: Vec<_> = (0..12).map(|_| dice.note()).collect();
-    let mut rig = MidiRig::new(&notes, &[]);
+    let notes: Vec<_> = (0..24).map(|_| dice.note()).collect();
+    let mut rig = plugin_rig(&notes);
     rig.controller.play();
     let mut position = 0;
     let mut loop_range: Option<(u64, u64)> = None;
-    let mut notes_seen = 0;
+    let mut overlapping = false;
+    let mut overlaps_seen = [0, 0];
 
     for step in 0..20_000 {
         match dice.roll(24) {
@@ -1111,7 +1173,7 @@ fn the_device_always_holds_the_notes_under_the_playhead() {
             3 | 4 => {
                 let id = NoteId::new(rig.project.state.allocate_id());
                 let new_note = dice.note();
-                let notes = &mut rig.project.midi_clip(rig.clip).notes;
+                let notes = &mut rig.project.midi_part(rig.clip).notes;
                 let index = dice.roll(notes.len() as u64) as usize;
                 let removed = *notes.keys().nth(index).unwrap();
                 notes.remove(&removed);
@@ -1130,6 +1192,10 @@ fn the_device_always_holds_the_notes_under_the_playhead() {
                 rig.run(blocks);
                 rig.controller.play();
             }
+            7 => {
+                overlapping = !overlapping;
+                set_overlapping(&mut rig, overlapping);
+            }
             _ => {}
         }
         rig.run(1);
@@ -1146,15 +1212,31 @@ fn the_device_always_holds_the_notes_under_the_playhead() {
             position += frames;
             left -= frames;
         }
-        let expected = keys_at(&mut rig, position);
-        notes_seen += expected.len();
-        let held: Vec<_> = held_keys(&rig.log).into_iter().collect();
-        assert_eq!(held, expected, "step {step}, frame {position}");
-        // Keeps the log short: the held keys start the next one.
+        let mut expected = keys_at(&mut rig, position);
+        overlaps_seen[usize::from(overlapping)] += expected.values().filter(|&&n| n > 1).count();
+        // A held key has one voice however many notes hold it.
+        if !overlapping {
+            expected.values_mut().for_each(|count| *count = 1);
+        }
+        let sounding = voices(&rig.log);
+        let mut held = BTreeMap::new();
+        for key in sounding.values() {
+            *held.entry(*key).or_insert(0) += 1;
+        }
+        assert_eq!(
+            held, expected,
+            "step {step}, frame {position}, {overlapping}"
+        );
+        // Keeps the log short: the sounding voices start the next one.
         let mut log = rig.log.lock().unwrap();
-        *log = held.into_iter().map(|key| (0, on(key))).collect();
+        log.retain(|(_, event)| {
+            matches!(event, Event::NoteOn { id, .. } if sounding.contains_key(&id.get()))
+        });
     }
-    assert!(notes_seen > 1_000);
+    assert!(
+        overlaps_seen.iter().all(|&seen| seen > 500),
+        "{overlaps_seen:?}"
+    );
 }
 
 fn audition_of(track: TrackId, pitch: u8) -> Option<AuditionNote> {
@@ -1286,8 +1368,8 @@ fn an_audition_of_a_key_the_clip_holds_leaves_nothing_hung() {
     rig.controller.audition(audition_of(rig.track, 60));
     rig.run(1);
     rig.controller.audition(None);
-    // The clip still holds the key, so releasing the audition must not end it.
-    assert_eq!(rig.run(1), []);
+    // A stock instrument gives each its own voice, so the preview ends on its own.
+    assert_eq!(rig.run(1), [(2 * BLOCK_FRAMES, off(60))]);
 
     let ended = rig.run(30);
 
@@ -1364,4 +1446,88 @@ fn a_preview_plays_while_the_transport_is_stopped_and_stops_when_asked() {
     let faded = fill_left(&mut engine, 4);
     assert!(faded[2 * BLOCK..].iter().all(|sample| *sample == 0.0));
     assert!(!controller.transport().playing);
+}
+
+/// Sounds for a while after it was last fed, and `reset` does not stop it, like a plugin
+/// whose reverb outlives a reset.
+struct Reverb {
+    tail_blocks: u32,
+    remaining: u32,
+    /// How long each drained block takes.
+    drain_cost: Duration,
+}
+
+impl Reverb {
+    fn with(tail_blocks: u32, drain_cost: Duration) -> Self {
+        Self {
+            tail_blocks,
+            remaining: 0,
+            drain_cost,
+        }
+    }
+}
+
+impl AudioProcessor for Reverb {
+    fn prepare(&mut self, _config: ProcessConfig) {}
+    fn reset(&mut self) {}
+    fn is_ringing(&self) -> bool {
+        self.remaining > 0
+    }
+    fn drain(&mut self) {
+        thread::sleep(self.drain_cost);
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+    fn process(&mut self, _ctx: &mut ProcessContext, buffers: &mut AudioBuffers) {
+        if buffers.left.iter().any(|sample| *sample != 0.0) {
+            self.remaining = self.tail_blocks;
+        } else if self.remaining > 0 {
+            self.remaining -= 1;
+            buffers.left.fill(0.25);
+            buffers.right.fill(0.25);
+        }
+    }
+}
+
+/// An engine playing a short clip through a [`Reverb`], stopped in the middle of the clip and
+/// moved far past it.
+fn moved_past_a_ringing_reverb(
+    drain_cost: Duration,
+) -> (daw_audio::EngineController, daw_audio::AudioEngine) {
+    let mut project = TestProject::new();
+    let track = project.add_track(OutputTarget::Master);
+    project.add_device(track, gain_device());
+    project.place_audio(track, constant_audio(0.5, 4_000), 0, 160);
+    let (mut controller, mut engine) = start(&project, QueueSizes::default());
+    controller.set_processor_factory(move |_| Box::new(Reverb::with(100, drain_cost)));
+    controller.sync(&project.state, &project.assets).unwrap();
+    controller.play();
+    fill_left(&mut engine, 4);
+    controller.pause();
+    controller.seek_samples(48_000);
+    controller.play();
+    (controller, engine)
+}
+
+#[test]
+fn a_jump_does_not_carry_a_tail_that_reset_left_sounding() {
+    let (_controller, mut engine) = moved_past_a_ringing_reverb(Duration::ZERO);
+
+    let output = fill_left(&mut engine, 200);
+
+    let loudest = output.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    assert_eq!(loudest, 0.0);
+}
+
+#[test]
+fn playback_waits_while_a_long_tail_drains() {
+    // 100 blocks at 1 ms each is far more than one callback has.
+    let (mut controller, mut engine) = moved_past_a_ringing_reverb(Duration::from_millis(1));
+
+    let first = fill_left(&mut engine, 1);
+    assert_eq!(controller.transport().position_samples, 48_000);
+    assert!(first.iter().all(|sample| *sample == 0.0));
+
+    let rest = fill_left(&mut engine, 200);
+    assert!(rest.iter().all(|sample| *sample == 0.0));
+    assert!(controller.transport().position_samples > 48_000);
 }

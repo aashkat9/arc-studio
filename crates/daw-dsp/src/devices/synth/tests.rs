@@ -1,6 +1,7 @@
 use daw_model::{SynthParam, SynthWave};
 
 use super::*;
+use crate::PlayedNoteId;
 use crate::event::EventBuffer;
 use crate::process::test_context;
 
@@ -37,6 +38,7 @@ fn on(offset: u32, key: u8) -> Event {
         channel: 0,
         key,
         velocity: 127,
+        id: PlayedNoteId::FIRST,
     }
 }
 
@@ -45,6 +47,7 @@ fn off(offset: u32, key: u8) -> Event {
         offset,
         channel: 0,
         key,
+        id: PlayedNoteId::FIRST,
     }
 }
 
@@ -245,4 +248,66 @@ fn extreme_settings_stay_finite() {
     let out = render(&mut prepared(params), &events, 4_800, 512);
 
     assert!(out.iter().all(|sample| sample.is_finite()));
+}
+
+/// The same note under another ID, as a second note on its key arrives.
+fn second(event: Event) -> Event {
+    let other = PlayedNoteId::FIRST.next();
+    match event {
+        Event::NoteOn {
+            offset,
+            channel,
+            key,
+            velocity,
+            ..
+        } => Event::NoteOn {
+            offset,
+            channel,
+            key,
+            velocity,
+            id: other,
+        },
+        Event::NoteOff {
+            offset,
+            channel,
+            key,
+            ..
+        } => Event::NoteOff {
+            offset,
+            channel,
+            key,
+            id: other,
+        },
+        event => event,
+    }
+}
+
+fn loudest(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
+}
+
+#[test]
+fn two_notes_on_one_key_each_have_their_own_voice() {
+    let one = render(&mut prepared(sine_params()), &[on(0, 69)], 4_800, 512);
+    let events = [on(0, 69), second(on(0, 69)), second(off(2_400, 69))];
+
+    let two = render(&mut prepared(sine_params()), &events, 4_800, 512);
+
+    let ratio = loudest(&two[1_000..2_400]) / loudest(&one[1_000..2_400]);
+    assert!((ratio - 2.0).abs() < 0.01, "{ratio}");
+    // The second released, the first is left as it was.
+    for (after, alone) in two[3_000..].iter().zip(&one[3_000..]) {
+        assert!((after - alone).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_repeated_note_takes_over_the_voice_that_was_released() {
+    let events = [on(0, 69), off(1_000, 69), second(on(1_000, 69))];
+    let mut synth = prepared(sine_params());
+
+    render(&mut synth, &events, 2_000, 512);
+
+    let sounding = synth.voices.iter().filter(|voice| !voice.is_idle()).count();
+    assert_eq!(sounding, 1);
 }

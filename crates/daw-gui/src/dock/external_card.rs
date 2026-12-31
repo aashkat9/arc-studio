@@ -2,10 +2,10 @@
 //! its state as a file. Its header is the same as every other device's.
 
 use daw_model::{
-    DeviceId, DeviceInstance, EditorState, ExternalDevice, ExternalDeviceStatus, MAX_PINNED_PARAMS,
-    PluginInfo,
+    DeviceId, DeviceInstance, EditCommand, EditorState, ExternalDevice, ExternalDeviceStatus,
+    MAX_PINNED_PARAMS, NoteMode, NoteSupport, PluginInfo,
 };
-use iced::widget::{Space, button, column, container, row, text, tooltip};
+use iced::widget::{Space, button, column, container, row, text, toggler, tooltip};
 use iced::{Alignment, Color, Element, Length};
 
 use crate::app::{App, Message};
@@ -74,6 +74,44 @@ fn problem(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct OverlapSwitch {
+    on: bool,
+    can_toggle: bool,
+    /// Why it is on or off.
+    hint: &'static str,
+}
+
+/// `None` for a plugin that takes no notes.
+fn overlap_switch(support: NoteSupport, setting: Option<bool>) -> Option<OverlapSwitch> {
+    let hint = match (support, setting) {
+        (NoteSupport::None, _) => return None,
+        (NoteSupport::Midi, _) => "Takes plain MIDI only",
+        (_, Some(true)) => "On: your choice",
+        (NoteSupport::Overlapping, None) => "On: the plugin supports it",
+        (NoteSupport::Overlapping, Some(false)) => "Off: your choice",
+        (NoteSupport::Ids, _) => "Off: may leave notes hanging",
+    };
+    Some(OverlapSwitch {
+        on: support.mode(setting) == NoteMode::Layered,
+        can_toggle: support != NoteSupport::Midi,
+        hint,
+    })
+}
+
+fn overlap_view<'a>(device: DeviceId, switch: OverlapSwitch) -> Element<'a, Message> {
+    let set = move |allowed| {
+        Message::Edit(EditCommand::DeviceSetOverlappingNotes {
+            device,
+            allowed: Some(allowed),
+        })
+    };
+    let label = clipped(theme::body("Allow overlapping notes"));
+    let toggle = toggler(switch.on).on_toggle_maybe(switch.can_toggle.then_some(set));
+    let line = row![label, toggle].spacing(GAP).align_y(Alignment::Center);
+    column![line, theme::small(switch.hint)].spacing(2).into()
+}
+
 /// Whether the installed version of the plugin no longer has this parameter. Without a scan
 /// entry to compare with, it is taken to be there.
 fn is_gone(info: Option<&PluginInfo>, param: u32) -> bool {
@@ -99,10 +137,21 @@ pub(super) fn body<'a>(
     };
     let format = theme::small(external.format.to_string());
     let mut top = row![vendor, format].spacing(GAP).align_y(Alignment::Center);
-    if let Some(ExternalDeviceStatus::Loaded { editor, .. }) = status {
+    let mut overlap = None;
+    if let Some(ExternalDeviceStatus::Loaded {
+        editor,
+        note_support,
+        ..
+    }) = status
+    {
         top = top.push(editor_button(device.id, *editor));
+        overlap = overlap_switch(*note_support, external.overlapping_notes);
     }
-    column![top, content].spacing(GAP).into()
+    let mut body = column![top, content].spacing(GAP);
+    if let Some(switch) = overlap {
+        body = body.push(overlap_view(device.id, switch));
+    }
+    body.into()
 }
 
 /// The buttons for the plugin's state as a file, kept at the bottom of the card.
@@ -274,6 +323,44 @@ mod tests {
     }
 
     #[test]
+    fn the_overlap_switch_says_why_it_is_on_or_off() {
+        let row = |support, setting| overlap_switch(support, setting);
+        let free = |on, hint| {
+            Some(OverlapSwitch {
+                on,
+                can_toggle: true,
+                hint,
+            })
+        };
+
+        assert_eq!(row(NoteSupport::None, None), None);
+        assert_eq!(
+            row(NoteSupport::Midi, Some(true)),
+            Some(OverlapSwitch {
+                on: false,
+                can_toggle: false,
+                hint: "Takes plain MIDI only",
+            })
+        );
+        assert_eq!(
+            row(NoteSupport::Overlapping, None),
+            free(true, "On: the plugin supports it")
+        );
+        assert_eq!(
+            row(NoteSupport::Overlapping, Some(false)),
+            free(false, "Off: your choice")
+        );
+        assert_eq!(
+            row(NoteSupport::Ids, None),
+            free(false, "Off: may leave notes hanging")
+        );
+        assert_eq!(
+            row(NoteSupport::Ids, Some(true)),
+            free(true, "On: your choice")
+        );
+    }
+
+    #[test]
     fn every_status_has_a_message_and_action() {
         let title = |status| {
             problem(Some(&status), true, "id").map(|problem| (problem.title, problem.action))
@@ -286,6 +373,7 @@ mod tests {
         assert_eq!(
             title(ExternalDeviceStatus::Loaded {
                 latency_samples: 0,
+                note_support: NoteSupport::None,
                 editor: EditorState::Closed,
             }),
             None

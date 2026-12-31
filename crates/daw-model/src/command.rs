@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AudioOutputSettings, AuditionNote, ClipId, DeviceId, DeviceKind, DeviceTarget, MonitorMode,
-    NoteId, OutputTarget, ParamId, PlacementId, Tick, TickRange, TrackId, TrackInput, TrackKind,
+    NoteId, OutputTarget, ParamId, PartNumber, PlacementId, Tick, TickRange, TrackId, TrackInput,
+    TrackKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,6 +222,9 @@ pub enum EditCommand {
     MidiImport {
         /// The file to read.
         path: PathBuf,
+        /// The part of the new clip the file fills.
+        #[serde(default)]
+        part: PartNumber,
     },
     /// Changes how long a MIDI clip is. Notes past the end are kept but do not play, and
     /// placements of the clip are not moved.
@@ -242,6 +246,9 @@ pub enum EditCommand {
     MidiNoteAdd {
         /// The clip.
         clip: ClipId,
+        /// The part it goes in.
+        #[serde(default)]
+        part: PartNumber,
         /// Ticks after the clip's start.
         start: Tick,
         /// How long it sounds, in ticks.
@@ -260,6 +267,9 @@ pub enum EditCommand {
         clip: ClipId,
         /// The note.
         note: NoteId,
+        #[serde(default)]
+        /// A part to move it to.
+        part: Option<PartNumber>,
         #[serde(default)]
         /// A new start.
         start: Option<Tick>,
@@ -287,6 +297,9 @@ pub enum EditCommand {
     MidiControllerSet {
         /// The clip.
         clip: ClipId,
+        /// The part it goes in.
+        #[serde(default)]
+        part: PartNumber,
         /// Ticks after the clip's start.
         tick: Tick,
         #[serde(default)]
@@ -301,6 +314,9 @@ pub enum EditCommand {
     MidiControllerRemove {
         /// The clip.
         clip: ClipId,
+        /// The part it is in.
+        #[serde(default)]
+        part: PartNumber,
         /// Where the point is.
         tick: Tick,
         #[serde(default)]
@@ -415,6 +431,13 @@ pub enum EditCommand {
         device: DeviceId,
         /// Whether the signal skips it.
         bypassed: bool,
+    },
+    /// Whether a plugin is given two notes on one key at once.
+    DeviceSetOverlappingNotes {
+        /// The device, which holds a plugin.
+        device: DeviceId,
+        /// `None` to go by what the plugin says.
+        allowed: Option<bool>,
     },
     /// Renames a device.
     DeviceRename {
@@ -636,6 +659,22 @@ mod tests {
             let json = serde_json::to_value(&action).unwrap();
             assert_eq!(json["cmd"], action.name());
         }
+    }
+
+    #[test]
+    fn a_note_command_without_a_part_means_part_one() {
+        let command: EditCommand = serde_json::from_str(
+            r#"{"cmd":"midi_note_add","clip":1,"start":0,"length":1,"pitch":60,"velocity":1}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            command,
+            EditCommand::MidiNoteAdd {
+                part: PartNumber::FIRST,
+                ..
+            }
+        ));
     }
 
     #[test]

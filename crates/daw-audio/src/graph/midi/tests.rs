@@ -1,10 +1,13 @@
+use std::collections::BTreeSet;
+
 use daw_dsp::{Event, EventBuffer};
 use daw_model::{MidiClip, Placement, ProjectState, Tick, TrackId};
 
-use super::schedule::{ControllerPoint, MidiSchedule, NoteEdge};
+use super::schedule::{ControllerPoint, MidiSchedule, NoteEdge, NoteRef};
 use super::*;
 use daw_model::{
-    Clip, ClipId, MidiController, MidiNote, NoteId, OutputTarget, PlacementId, TickRange, Track,
+    Clip, ClipId, MidiController, MidiNote, MidiPart, NoteId, NoteMode, OutputTarget, PartNumber,
+    PlacementId, TickRange, Track,
 };
 
 /// At 120 BPM and 48 kHz one tick is 25 frames.
@@ -57,8 +60,14 @@ fn place(
         Clip::Midi(MidiClip {
             grown_from: None,
             length: Tick(1_000),
-            notes,
-            controllers: controllers.to_vec(),
+            parts: std::iter::once((
+                PartNumber::FIRST,
+                MidiPart {
+                    notes,
+                    controllers: controllers.to_vec(),
+                },
+            ))
+            .collect(),
         }),
     );
     let placement = PlacementId::new(state.allocate_id());
@@ -170,12 +179,12 @@ fn a_tempo_change_inside_a_clip_moves_the_notes_after_it() {
 }
 
 #[test]
-fn a_later_note_cuts_an_earlier_one_on_the_same_key() {
+fn notes_on_one_key_keep_their_own_ends() {
     let (mut state, track) = project();
     let notes = [
         note(0, 100, 60, 1),
         note(40, 20, 60, 2),
-        // Two that start together, on another key.
+        // Two that start together: the louder one first.
         note(0, 10, 61, 3),
         note(0, 30, 61, 4),
     ];
@@ -188,10 +197,12 @@ fn a_later_note_cuts_an_earlier_one_on_the_same_key() {
         [
             (0, 60, 1),
             (0, 61, 4),
+            (0, 61, 3),
+            (10, 61, 0),
             (30, 61, 0),
-            (40, 60, 0),
             (40, 60, 2),
             (60, 60, 0),
+            (100, 60, 0),
         ]
     );
 }
@@ -254,6 +265,11 @@ fn a_full_buffer_never_loses_a_release() {
         for key in 0..128 {
             for (at, starts) in [(0, Some(100)), (10, None)] {
                 notes.push(NoteEdge {
+                    note: NoteRef {
+                        placement: PlacementId::new(0),
+                        pass: 0,
+                        note: NoteId::new(u64::from(channel) * 128 + u64::from(key)),
+                    },
                     at,
                     channel,
                     key,
@@ -308,4 +324,332 @@ fn a_full_buffer_never_loses_a_release() {
         assert_eq!(player.pedals_down.iter().count(), 0);
         assert!(player.take_dropped() > 0);
     }
+}
+
+#[test]
+fn only_part_one_plays() {
+    let (mut state, track) = project();
+    place(&mut state, track, &[note(0, 100, 60, 9)], &[], 0..1_000, 0);
+    let second = "2".parse().unwrap();
+    for clip in state.clips.clone().keys() {
+        let Some(Clip::Midi(midi)) = state.clips.get_mut(clip) else {
+            continue;
+        };
+        midi.edit_part(second, |part| {
+            part.notes.insert(NoteId::new(99), note(0, 100, 72, 9));
+            part.controllers.push(cc(0, 7, 100));
+        });
+    }
+
+    let (schedule, _) = MidiSchedule::build(&state, track);
+
+    assert_eq!(edges(&schedule), [(0, 60, 9), (100, 60, 0)]);
+    assert!(schedule.controllers.is_empty());
+}
+
+/// The voices a plugin that matches notes by ID would still be sounding.
+#[derive(Default)]
+struct Voices(BTreeSet<(u8, u8, i32)>);
+
+impl Voices {
+    fn hear(&mut self, events: &EventBuffer) {
+        for event in events.as_slice() {
+            match *event {
+                Event::NoteOn {
+                    channel, key, id, ..
+                } => assert!(self.0.insert((channel, key, id.get())), "an ID came back"),
+                Event::NoteOff {
+                    channel, key, id, ..
+                } => assert!(
+                    self.0.remove(&(channel, key, id.get())),
+                    "no note-on has this ID"
+                ),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn play_block(
+    player: &mut MidiPlayer,
+    schedule: &MidiSchedule,
+    position: u64,
+    voices: &mut Voices,
+) {
+    let mut events = EventBuffer::new(64);
+    let span = BlockSpan {
+        position,
+        frames: (10 * TICK) as usize,
+        delay: 0,
+    };
+    player.play(schedule, span, &mut events);
+    voices.hear(&events);
+}
+
+/// A schedule holding key 60 from tick 0 to `end`.
+fn held_60(end: u64) -> MidiSchedule {
+    let (mut state, track) = project();
+    place(&mut state, track, &[note(0, end, 60, 9)], &[], 0..1_000, 0);
+    MidiSchedule::build(&state, track).0
+}
+
+#[test]
+fn every_note_off_has_its_note_ons_id_across_loops_jumps_and_edits() {
+    let (mut state, track) = project();
+    let notes = [note(0, 600, 60, 9), note(500, 500, 62, 9)];
+    place(&mut state, track, &notes, &[], 0..3_000, 0);
+    let looped = MidiSchedule::build(&state, track).0;
+    let edited = held_60(20);
+    let mut player = MidiPlayer::default();
+    let mut voices = Voices::default();
+
+    for block in 0..150 {
+        play_block(&mut player, &looped, block * 10 * TICK, &mut voices);
+    }
+    // A jump back into a note, then a new schedule without it.
+    play_block(&mut player, &looped, 100 * TICK, &mut voices);
+    player.mark_schedule_changed();
+    play_block(&mut player, &edited, 110 * TICK, &mut voices);
+    let mut events = EventBuffer::new(64);
+    player.silence(&mut events);
+    voices.hear(&events);
+
+    assert_eq!(voices.0, BTreeSet::new());
+    assert_eq!(player.held, 0);
+}
+
+#[test]
+fn a_key_shared_by_preview_and_clip_ends_whichever_lets_go_first() {
+    let schedule = held_60(20);
+    let preview = Some((1u128 << 60, 100));
+
+    // Preview first, then the clip; and the clip first, then the preview.
+    for preview_released_at in [10 * TICK, 30 * TICK] {
+        let mut player = MidiPlayer::default();
+        let mut voices = Voices::default();
+        for block in 0..5 {
+            let position = block * 10 * TICK;
+            let held = position < preview_released_at;
+            player.set_audition(preview.filter(|_| held));
+            play_block(&mut player, &schedule, position, &mut voices);
+        }
+
+        assert_eq!(voices.0, BTreeSet::new(), "{preview_released_at}");
+        assert_eq!(player.held, 0);
+    }
+}
+
+#[test]
+fn previewing_a_waiting_key_again_ends_the_old_voice_first() {
+    let schedule = held_60(40);
+    let preview = Some((1u128 << 60, 100));
+    let mut player = MidiPlayer::default();
+    let mut voices = Voices::default();
+
+    for (block, wanted) in [preview, None, preview, None].into_iter().enumerate() {
+        player.set_audition(wanted);
+        play_block(
+            &mut player,
+            &schedule,
+            block as u64 * 10 * TICK,
+            &mut voices,
+        );
+        // The clip's voice, and the one preview voice there may be.
+        assert!(voices.0.len() <= 2, "{:?}", voices.0);
+    }
+    play_block(&mut player, &schedule, 40 * TICK, &mut voices);
+
+    assert_eq!(voices.0, BTreeSet::new());
+    assert_eq!(player.held, 0);
+}
+
+/// What one block sent about notes: `(tick, ID, velocity)`, with velocity 0 for an end.
+fn block(player: &mut MidiPlayer, schedule: &MidiSchedule, tick: u64) -> Vec<(u64, i32, u8)> {
+    let mut events = EventBuffer::new(64);
+    let span = BlockSpan {
+        position: tick * TICK,
+        frames: (10 * TICK) as usize,
+        delay: 0,
+    };
+    player.play(schedule, span, &mut events);
+    note_events(&events, tick)
+}
+
+fn note_events(events: &EventBuffer, tick: u64) -> Vec<(u64, i32, u8)> {
+    events
+        .as_slice()
+        .iter()
+        .filter_map(|event| {
+            let (offset, id, velocity) = match *event {
+                Event::NoteOn {
+                    offset,
+                    id,
+                    velocity,
+                    ..
+                } => (offset, id, velocity),
+                Event::NoteOff { offset, id, .. } => (offset, id, 0),
+                _ => return None,
+            };
+            Some((tick + u64::from(offset) / TICK, id.get(), velocity))
+        })
+        .collect()
+}
+
+/// Every block of 10 ticks from 0 to `end`.
+fn run(player: &mut MidiPlayer, schedule: &MidiSchedule, end: u64) -> Vec<(u64, i32, u8)> {
+    (0..end)
+        .step_by(10)
+        .flat_map(|tick| block(player, schedule, tick))
+        .collect()
+}
+
+fn schedule_of(notes: &[MidiNote]) -> MidiSchedule {
+    let (mut state, track) = project();
+    place(&mut state, track, notes, &[], 0..1_000, 0);
+    MidiSchedule::build(&state, track).0
+}
+
+fn player(mode: NoteMode) -> MidiPlayer {
+    let mut player = MidiPlayer::default();
+    player.set_mode(mode);
+    player
+}
+
+#[test]
+fn a_held_key_is_struck_again_and_released_by_its_last_holder() {
+    // The second starts later, and ends first.
+    let schedule = schedule_of(&[note(0, 100, 60, 1), note(20, 20, 60, 2)]);
+
+    let sent = run(&mut player(NoteMode::Held), &schedule, 120);
+
+    assert_eq!(sent, [(0, 1, 1), (20, 1, 0), (20, 2, 2), (100, 2, 0)]);
+}
+
+#[test]
+fn notes_that_start_together_strike_a_held_key_once_at_the_loudest() {
+    let schedule = schedule_of(&[note(0, 20, 60, 3), note(0, 40, 60, 9)]);
+
+    let sent = run(&mut player(NoteMode::Held), &schedule, 60);
+
+    assert_eq!(sent, [(0, 1, 9), (40, 1, 0)]);
+}
+
+#[test]
+fn a_note_that_ends_where_another_starts_is_released_first() {
+    let schedule = schedule_of(&[note(0, 20, 60, 1), note(20, 20, 60, 2)]);
+
+    for mode in [NoteMode::Held, NoteMode::Layered] {
+        let sent = run(&mut player(mode), &schedule, 60);
+
+        assert_eq!(sent, [(0, 1, 1), (20, 1, 0), (20, 2, 2), (40, 2, 0)]);
+    }
+}
+
+#[test]
+fn layered_notes_on_one_key_both_ring() {
+    let schedule = schedule_of(&[note(0, 100, 60, 1), note(20, 20, 60, 2)]);
+
+    let sent = run(&mut player(NoteMode::Layered), &schedule, 120);
+
+    assert_eq!(sent, [(0, 1, 1), (20, 2, 2), (40, 2, 0), (100, 1, 0)]);
+}
+
+#[test]
+fn deleting_either_of_two_notes_on_a_held_key_keeps_it_down() {
+    let both = [note(0, 100, 60, 1), note(20, 100, 60, 2)];
+    for kept in both {
+        let mut player = player(NoteMode::Held);
+        run(&mut player, &schedule_of(&both), 40);
+        let edited = schedule_of(&[kept]);
+
+        player.mark_schedule_changed();
+        let sent = block(&mut player, &edited, 40);
+
+        assert_eq!(sent, [], "{kept:?}");
+        assert_eq!(player.held, 1);
+    }
+}
+
+#[test]
+fn splitting_a_clip_restarts_nothing() {
+    let (mut state, track) = project();
+    place(&mut state, track, &[note(0, 100, 60, 9)], &[], 0..1_000, 0);
+    let whole = MidiSchedule::build(&state, track).0;
+    // The note now comes from another placement.
+    let (mut moved, track) = project();
+    moved.allocate_id();
+    place(&mut moved, track, &[note(0, 100, 60, 9)], &[], 0..1_000, 0);
+    let renamed = MidiSchedule::build(&moved, track).0;
+    assert_ne!(renamed.notes, whole.notes);
+
+    for mode in [NoteMode::Held, NoteMode::Layered] {
+        let mut player = player(mode);
+        run(&mut player, &whole, 20);
+
+        player.mark_schedule_changed();
+        let mut sent = block(&mut player, &renamed, 20);
+        assert_eq!(sent, [], "{mode:?}");
+
+        for tick in (30..120).step_by(10) {
+            sent.extend(block(&mut player, &renamed, tick));
+        }
+        assert_eq!(sent, [(100, 1, 0)], "{mode:?}");
+    }
+}
+
+#[test]
+fn a_previewed_key_the_clip_holds_is_struck_again_or_layered() {
+    let schedule = schedule_of(&[note(10, 40, 60, 9)]);
+    let preview = Some((1u128 << 60, 100));
+    let play = |mode, pressed: u64, released: u64| {
+        let mut player = player(mode);
+        let mut sent = Vec::new();
+        for tick in (0..80).step_by(10) {
+            player.set_audition(preview.filter(|_| (pressed..released).contains(&tick)));
+            sent.extend(block(&mut player, &schedule, tick));
+        }
+        assert_eq!(player.held, 0);
+        sent
+    };
+
+    // The preview first, let go while the clip's note sounds.
+    assert_eq!(
+        play(NoteMode::Held, 0, 30),
+        [(0, 1, 100), (10, 1, 0), (10, 2, 9), (50, 2, 0)]
+    );
+    assert_eq!(
+        play(NoteMode::Layered, 0, 30),
+        [(0, 1, 100), (10, 2, 9), (30, 1, 0), (50, 2, 0)]
+    );
+    // The clip first, let go while the preview sounds.
+    assert_eq!(
+        play(NoteMode::Held, 20, 70),
+        [(10, 1, 9), (20, 1, 0), (20, 2, 100), (70, 2, 0)]
+    );
+    assert_eq!(
+        play(NoteMode::Layered, 20, 70),
+        [(10, 1, 9), (20, 2, 100), (50, 1, 0), (70, 2, 0)]
+    );
+}
+
+#[test]
+fn a_mode_change_releases_everything_and_starts_it_again() {
+    let schedule = schedule_of(&[note(0, 100, 60, 1), note(20, 100, 60, 2)]);
+    let mut player = player(NoteMode::Layered);
+    player.set_audition(Some((1u128 << 72, 100)));
+    run(&mut player, &schedule, 30);
+
+    player.set_mode(NoteMode::Held);
+    let sent = block(&mut player, &schedule, 30);
+
+    let ended: Vec<i32> = sent.iter().filter(|e| e.2 == 0).map(|e| e.1).collect();
+    let started: Vec<u8> = sent.iter().filter(|e| e.2 > 0).map(|e| e.2).collect();
+    assert_eq!(ended.len(), 3, "{sent:?}");
+    // The preview, and one note for the key, at the loudest.
+    assert_eq!(started, [100, 2], "{sent:?}");
+    let mut events = EventBuffer::new(64);
+    player.set_audition(None);
+    player.silence(&mut events);
+    assert_eq!(note_events(&events, 40).len(), 2);
+    assert_eq!(player.held, 0);
 }

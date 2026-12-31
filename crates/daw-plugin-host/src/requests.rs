@@ -27,6 +27,8 @@ pub(crate) struct MainRequests {
     next_timer_id: Cell<u32>,
     fds: RefCell<Vec<WatchedFd>>,
     dirty: Cell<bool>,
+    /// The plugin's answer about overlapping notes may differ now.
+    note_support_changed: Cell<bool>,
     /// When to read the values that the plugin says it changed.
     rescan_due: Cell<Option<Instant>>,
     /// Whether it may now show the same values as other text.
@@ -84,6 +86,14 @@ impl MainRequests {
     /// Whether the plugin marked its state dirty since this was last asked.
     pub(crate) fn take_dirty(&self) -> bool {
         self.dirty.take()
+    }
+
+    pub(crate) fn change_note_support(&self) {
+        self.note_support_changed.set(true);
+    }
+
+    pub(crate) fn take_note_support_changed(&self) -> bool {
+        self.note_support_changed.take()
     }
 
     pub(crate) fn request_rescan(&self) {

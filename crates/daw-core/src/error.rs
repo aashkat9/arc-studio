@@ -85,16 +85,17 @@ pub enum CoreError {
         /// What went wrong.
         source: rusqlite::Error,
     },
-    #[error(
-        "this project was saved in format {found}; this version of the app opens only format {supported}"
-    )]
-    /// The project data has another layout than this build reads.
+    #[error("{}", unsupported_schema(*.found, *.supported))]
+    /// The project data has a layout this build cannot read.
     UnsupportedSchema {
         /// The version in the file.
         found: u64,
         /// The newest version this build reads.
         supported: u32,
     },
+    #[error("the original project could not be copied first, so nothing was written: {0}")]
+    /// A project from an older version is copied before its first write, and that failed.
+    KeepOriginal(#[source] Box<CoreError>),
     #[error("the project is locked by {}", describe_holder(.0))]
     /// Another process has the project open.
     Locked(Option<LockInfo>),
@@ -351,6 +352,20 @@ pub enum CoreError {
         /// The plugin's name.
         plugin: String,
     },
+}
+
+/// Says what to do about a format outside the range this build reads.
+fn unsupported_schema(found: u64, supported: u32) -> String {
+    let app = daw_model::brand::APP_NAME;
+    if found > u64::from(supported) {
+        format!(
+            "this project was saved by a newer version of {app} (format {found}); update {app} to open it"
+        )
+    } else {
+        format!(
+            "this project is in format {found}, from before the first release; open and save it with the build that made it, or start a new project"
+        )
+    }
 }
 
 fn describe_holder(holder: &Option<LockInfo>) -> String {

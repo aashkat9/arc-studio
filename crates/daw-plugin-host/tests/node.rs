@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_dsp::{
-    AudioBuffers, AudioProcessor, Event, EventBuffer, ProcessConfig, ProcessContext, TransportInfo,
+    AudioBuffers, AudioProcessor, Event, EventBuffer, PlayedNoteId, ProcessConfig, ProcessContext,
+    TransportInfo,
 };
-use daw_model::{DeviceCategory, DeviceId, ParamId, Tick, TimeSignature};
+use daw_model::{DeviceCategory, DeviceId, NoteSupport, ParamId, Tick, TimeSignature};
 use daw_plugin_host::{NodeHealth, NodeRequest, PluginAudioNode, PluginHost, PluginHostError};
-use daw_test_plugins::{CLAP, Fault, TestPlugins, both_formats};
+use daw_test_plugins::{CLAP, Fault, TestPlugins, VST3, both_formats};
 use tempfile::TempDir;
 
 #[global_allocator]
@@ -188,6 +189,7 @@ fn sounds_at_its_frame(plugins: &TestPlugins, stem: &str) {
             channel: 0,
             key: 69,
             velocity: 127,
+            id: PlayedNoteId::FIRST,
         })
         .unwrap();
 
@@ -262,6 +264,25 @@ fn a_flush_applies_parameter_changes_without_processing(plugins: &TestPlugins) {
     );
 }
 
+fn a_node_rings_until_its_plugin_has_been_quiet_for_a_second(plugins: &TestPlugins) {
+    let bundle = bundle(plugins, "test");
+    let (mut node, _) = create(gain(plugins, &bundle, plugins.gain)).unwrap();
+    process(&mut node, 0.0, &silence());
+    assert!(!node.is_ringing(), "silence in, nothing to use up");
+
+    process(&mut node, 0.5, &silence());
+    node.reset();
+    assert!(node.is_ringing(), "it was just heard");
+
+    // A second of audio is 94 blocks of 512.
+    let mut blocks = 0;
+    while node.is_ringing() && blocks < 1_000 {
+        assert_no_alloc(|| node.drain());
+        blocks += 1;
+    }
+    assert_eq!(blocks, 94);
+}
+
 both_formats!(
     processing_a_node_does_not_allocate,
     saved_values_reach_the_plugin_before_activation,
@@ -272,4 +293,53 @@ both_formats!(
     a_flood_of_output_events_does_not_allocate,
     dropping_a_node_destroys_the_instance,
     a_flush_applies_parameter_changes_without_processing,
+    a_node_rings_until_its_plugin_has_been_quiet_for_a_second,
 );
+
+#[test]
+fn a_plugin_says_how_it_takes_overlapping_notes() {
+    for (plugins, stem, plugin_id, expected) in [
+        (&CLAP, "test", CLAP.synth, NoteSupport::Ids),
+        (&CLAP, "overlap", CLAP.synth, NoteSupport::Overlapping),
+        (&CLAP, "midionly", CLAP.synth, NoteSupport::Midi),
+        (&CLAP, "test", CLAP.gain, NoteSupport::None),
+        (&VST3, "test", VST3.synth, NoteSupport::Ids),
+        (&VST3, "test", VST3.gain, NoteSupport::None),
+    ] {
+        let bundle = bundle(plugins, stem);
+        let (node, _) = create(request(plugins, &bundle, plugin_id)).unwrap();
+        assert_eq!(node.note_support(), expected, "{stem} {plugin_id}");
+    }
+}
+
+#[test]
+fn the_overlapping_variant_ends_each_note_of_one_key_by_its_id() {
+    let bundle = bundle(&CLAP, "overlap");
+    let (mut node, _) = create(request(&CLAP, &bundle, CLAP.synth)).unwrap();
+    let second = PlayedNoteId::FIRST.next();
+    let note_on = |id| Event::NoteOn {
+        offset: 0,
+        channel: 0,
+        key: 69,
+        velocity: 127,
+        id,
+    };
+    let note_off = |id| Event::NoteOff {
+        offset: 0,
+        channel: 0,
+        key: 69,
+        id,
+    };
+    let mut events = EventBuffer::new(2);
+    events.push(note_on(PlayedNoteId::FIRST)).unwrap();
+    events.push(note_on(second)).unwrap();
+    assert_eq!(process(&mut node, 0.0, &events).left[0], 0.5);
+
+    events.clear();
+    events.push(note_off(PlayedNoteId::FIRST)).unwrap();
+    process(&mut node, 0.0, &events);
+
+    let left = process(&mut node, 0.0, &silence()).left;
+    let peak = left.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    assert!((0.2..=0.25).contains(&peak), "{peak}");
+}

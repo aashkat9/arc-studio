@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use daw_model::{DeviceId, DeviceKind, ProjectState, StockDevice};
+use daw_model::{DeviceId, DeviceKind, NoteMode, NoteSupport, ProjectState, StockDevice};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MirrorSlot {
@@ -19,6 +19,8 @@ pub(crate) struct PluginValues {
     pub(crate) generation: u64,
     /// Parameter values the node has, by parameter ID.
     pub(crate) params: BTreeMap<u32, f64>,
+    /// What the plugin says it can do with notes.
+    pub(crate) note_support: NoteSupport,
 }
 
 /// The third-party devices that have a node, in the pool or ready for it.
@@ -58,4 +60,16 @@ pub(super) fn stored_values(state: &ProjectState, device: DeviceId) -> Option<BT
 pub(crate) struct Mirror {
     pub(crate) slots: BTreeMap<DeviceId, MirrorSlot>,
     pub(crate) pool_size: usize,
+}
+
+/// How overlapping notes reach the processor of `device`.
+pub(super) fn note_mode(state: &ProjectState, id: DeviceId, device: &PoolDevice) -> NoteMode {
+    let PoolDevice::Plugin(values) = device else {
+        return NoteSupport::Overlapping.mode(None);
+    };
+    let setting = match state.devices.get(&id).map(|device| &device.kind) {
+        Some(DeviceKind::External(external)) => external.overlapping_notes,
+        _ => None,
+    };
+    values.note_support.mode(setting)
 }

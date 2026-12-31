@@ -7,7 +7,7 @@ use crate::project::file::{AutosaveId, ProjectFile, ensure_parent_dir};
 use crate::project::lock::{ProcessKind, ProjectLock, loading_marker};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Session {
     /// Closes the session without saving and takes out of the project file the audio its
@@ -57,6 +57,12 @@ impl Session {
         Ok(())
     }
 
+    /// Where the original of a project from an older version was kept before the first write
+    /// to it. Given once, so ask after anything that can write: an import, a save, an autosave.
+    pub fn take_kept_original(&mut self) -> Option<PathBuf> {
+        self.project.take_kept_original()
+    }
+
     /// Copies the project file, audio included, to `new_file`, writes the current state there
     /// and carries on editing the copy. The old file keeps the project as it was last saved and
     /// its lock is released.
@@ -84,7 +90,13 @@ impl Session {
         self.file = new_file.to_path_buf();
         // The work now lives in the copy, so the old file must not offer it as unsaved work.
         // Best effort: the save itself has already succeeded.
-        if let Err(error) = old_project.discard_autosaves() {
+        // A file from an older version stays exactly as that version left it.
+        let discarded = match old_project.old_format() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => old_project.discard_autosaves(),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = discarded {
             tracing::warn!(%error, "the old file still offers its autosaves");
         }
         // While the old file's lock is still held.

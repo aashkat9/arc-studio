@@ -20,6 +20,7 @@ pub(super) enum Phase {
     Active {
         health: NodeHealth,
         latency_samples: u32,
+        note_support: daw_model::NoteSupport,
     },
     /// Waiting for the old node to be dropped.
     Restarting,

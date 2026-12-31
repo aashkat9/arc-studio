@@ -11,3 +11,4 @@
 *.figcraft binary
 *.peaks binary
 .claude/* linguist-generated
+*.arc binary

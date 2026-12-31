@@ -16,7 +16,7 @@ use daw_core::{
     OpenReport, ProcessKind, RenderOptions, Session, export_midi, read_project,
     render_mixdown_cancellable,
 };
-use daw_model::brand::{CLI_NAME, PROJECT_EXTENSION};
+use daw_model::brand::{APP_NAME, CLI_NAME, PROJECT_EXTENSION};
 use daw_model::{ClipId, EditCommand};
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
@@ -185,7 +185,7 @@ fn export_midi_clip(project: &Path, clip: ClipId, out: &Path) -> Result<()> {
 fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
     let mut session = open_session(project)?;
     let applied = session.apply(command)?;
-    session.save()?;
+    save(&mut session)?;
     if let Some(id) = applied.created {
         println!("{id}");
     }
@@ -195,12 +195,14 @@ fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
 fn run_batch(project: &Path, script: &Path) -> Result<()> {
     let mut session = open_session(project)?;
     if let Err(error) = batch::run(&mut session, script) {
+        // An import may have brought an older project up to date before the script failed.
+        report_kept_original(&mut session);
         if let Err(cleanup) = session.discard_unsaved_imports() {
             eprintln!("warning: the imported audio stays in the project file: {cleanup}");
         }
         return Err(error);
     }
-    session.save()?;
+    save(&mut session)?;
     Ok(())
 }
 
@@ -208,6 +210,7 @@ fn recover(project: &Path, discard: bool) -> Result<()> {
     let (mut session, report) = open_with_report(project)?;
     if discard {
         session.discard_recovery()?;
+        report_kept_original(&mut session);
         println!("pending autosaves set aside");
         return Ok(());
     }
@@ -217,14 +220,31 @@ fn recover(project: &Path, discard: bool) -> Result<()> {
     }
     if let Some(autosave) = report.recovery {
         session.recover(autosave)?;
-        session.save()?;
+        save(&mut session)?;
         println!("recovered {autosave}");
     }
     if takes > 0 {
         let added = session.recover_takes()?;
         println!("recovered {added} take(s)");
+        report_kept_original(&mut session);
     }
     Ok(())
+}
+
+fn save(session: &mut Session) -> Result<()> {
+    session.save()?;
+    report_kept_original(session);
+    Ok(())
+}
+
+/// Says where an older project's original was kept, if this command's writing made a copy.
+fn report_kept_original(session: &mut Session) {
+    if let Some(path) = session.take_kept_original() {
+        eprintln!(
+            "kept the original, from an older version of {APP_NAME}, as {}",
+            path.display()
+        );
+    }
 }
 
 /// Opens the project for an edit. Refuses while an autosave is waiting to be recovered,

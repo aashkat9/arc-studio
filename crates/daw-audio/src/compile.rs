@@ -14,8 +14,8 @@ use std::sync::Arc;
 use daw_dsp::{AudioProcessor, ProcessConfig, create_processor};
 use daw_model::{DeviceId, ProjectState, StockDevice, TrackId};
 
-use self::mirror::stored_values;
 pub(crate) use self::mirror::{Mirror, PluginValues, Plugins, PoolDevice};
+use self::mirror::{note_mode, stored_values};
 use self::mix::{build_nodes, set_audibility, set_faders, set_inputs};
 use self::pdc::plan_delays;
 use self::regions::set_regions;
@@ -84,11 +84,12 @@ fn compile_graph(
 ) -> Result<Graph, EngineError> {
     // A ready node was activated with the values the project has now.
     let plugins: Plugins = nodes
-        .keys()
-        .filter_map(|id| {
+        .iter()
+        .filter_map(|(id, node)| {
             let values = PluginValues {
                 generation: 0,
                 params: stored_values(state, *id)?,
+                note_support: node.note_support(),
             };
             Some((*id, values))
         })
@@ -215,7 +216,12 @@ pub(crate) fn plan_swap(
 
     let grown = (pool_size > mirror.pool_size).then(|| ProcessorPool::vacant(pool_size));
     let removed = std::mem::take(&mut slots.removed);
-    let packet = build_packet(schedule, slots, grown);
+    let mut packet = build_packet(schedule, slots, grown);
+    packet.note_modes = next_mirror
+        .slots
+        .iter()
+        .map(|(&id, slot)| (slot.slot, note_mode(state, id, &slot.device)))
+        .collect();
 
     Ok(Planned {
         packet: Box::new(packet),

@@ -69,6 +69,8 @@ Leave these alone:
 | `.claude/scripts/check-version-input-test.fish` | Test fixtures with made-up versions |
 | `README.md`, "Releases after ..." line | Says which release first had checksums |
 | `.claude/rules/project-rules.md` | Explains the changelog rule |
+| `README.md`, "Projects saved by ..." line | Says which releases wrote the older project format |
+| `docs/architecture.md` | Says which releases wrote the older project format |
 | Older sections of `CHANGELOG.md` | History |
 
 ## 3. Changelog

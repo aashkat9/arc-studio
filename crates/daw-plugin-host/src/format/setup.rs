@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use daw_model::{DeviceCategory, DeviceId, PluginStateRef};
+use daw_model::{DeviceCategory, DeviceId, NoteSupport, PluginStateRef};
 
 use crate::format::Processor;
 
@@ -34,6 +34,7 @@ pub(crate) struct Activation {
     pub(crate) processor: Processor,
     pub(crate) latency: u32,
     pub(crate) receives_midi: bool,
+    pub(crate) note_support: NoteSupport,
     /// Whether the plugin replaces the block it processes.
     pub(crate) has_output: bool,
 }

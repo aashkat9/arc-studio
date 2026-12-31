@@ -9,7 +9,9 @@
 //! down to -6 dB from a timer, `selfedit.clap` flips a value no parameter shows once its gain
 //! is set to -12 dB, `hangsave.clap` never finishes saving its state, and `fd.clap` turns its
 //! gain down to -6 dB once a file descriptor it asked to have watched can be read.
-//! In `both.clap` the gain says it is an instrument as well as an effect.
+//! In `both.clap` the gain says it is an instrument as well as an effect. The synth of
+//! `overlap.clap` tells notes on one key apart by their IDs and says so, until controller 119
+//! is set below 64.
 //!
 //! `crashprocess.clap` aborts in the first block it is given. `burn.clap` keeps the CPU busy
 //! for half a second in every block.
@@ -47,6 +49,9 @@ use clack_extensions::params::{
 use clack_extensions::state::{HostState, PluginState, PluginStateImpl};
 use clack_extensions::tail::PluginTail;
 use clack_extensions::timer::{HostTimer, PluginTimer, PluginTimerImpl, TimerId};
+use clack_extensions::voice_info::{
+    HostVoiceInfo, PluginVoiceInfo, PluginVoiceInfoImpl, VoiceInfo, VoiceInfoFlags,
+};
 use clack_plugin::entry::prelude::*;
 use clack_plugin::events::io::{InputEvents, OutputEvents};
 use clack_plugin::events::spaces::CoreEventSpace;
@@ -164,6 +169,7 @@ enum Fault {
     SlowCreate,
     CrashProcess,
     Burn,
+    Overlap,
 }
 
 impl Fault {
@@ -209,6 +215,7 @@ impl Entry for TestEntry {
             Some("slowcreate") => fault = Fault::SlowCreate,
             Some("crashprocess") => fault = Fault::CrashProcess,
             Some("burn") => fault = Fault::Burn,
+            Some("overlap") => fault = Fault::Overlap,
             #[cfg(unix)]
             Some("spawner") => leave_a_process(bundle)?,
             _ => {}
@@ -353,6 +360,9 @@ pub struct Shared {
     latency: AtomicU32,
     active_latency: AtomicU32,
     inverted: AtomicBool,
+    /// What the synth of `overlap.clap` answers, and whether the host has to hear of it.
+    overlapping: AtomicBool,
+    overlapping_changed: AtomicBool,
     editor: EditorShared,
 }
 
@@ -365,6 +375,8 @@ impl Shared {
             latency: AtomicU32::new(64),
             active_latency: AtomicU32::new(64),
             inverted: AtomicBool::new(false),
+            overlapping: AtomicBool::new(fault == Fault::Overlap),
+            overlapping_changed: AtomicBool::new(false),
         }
     }
 
@@ -414,7 +426,33 @@ impl Drop for MainThread<'_> {
     }
 }
 
-impl<'a> PluginMainThread<'a, Shared> for MainThread<'a> {}
+impl<'a> PluginMainThread<'a, Shared> for MainThread<'a> {
+    fn on_main_thread(&self) {
+        if self
+            .shared
+            .overlapping_changed
+            .swap(false, Ordering::Relaxed)
+            && let Some(voice_info) = self.host.shared().get_extension::<HostVoiceInfo>()
+        {
+            voice_info.changed(&self.host);
+        }
+    }
+}
+
+impl PluginVoiceInfoImpl for MainThread<'_> {
+    fn get(&self) -> Option<VoiceInfo> {
+        let flags = if self.shared.overlapping.load(Ordering::Relaxed) {
+            VoiceInfoFlags::SUPPORTS_OVERLAPPING_NOTES
+        } else {
+            VoiceInfoFlags::empty()
+        };
+        Some(VoiceInfo {
+            voice_count: 128,
+            voice_capacity: 128,
+            flags,
+        })
+    }
+}
 
 struct Gain;
 
@@ -442,11 +480,14 @@ impl Plugin for Gain {
 struct Synth;
 
 impl Plugin for Synth {
-    type AudioProcessor<'a> = SynthProcessor;
+    type AudioProcessor<'a> = SynthProcessor<'a>;
     type Shared<'a> = Shared;
     type MainThread<'a> = MainThread<'a>;
 
-    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&Shared>) {
+    fn declare_extensions(builder: &mut PluginExtensions<Self>, shared: Option<&Shared>) {
+        if shared.is_some_and(|shared| shared.fault == Fault::Overlap) {
+            builder.register::<PluginVoiceInfo>();
+        }
         builder
             .register::<PluginAudioPorts>()
             .register::<PluginNotePorts>()

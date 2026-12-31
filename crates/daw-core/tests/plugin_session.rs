@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use daw_core::{CoreError, ProcessKind, Session, render_mixdown};
 use daw_model::{
     DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice, ExternalParam,
-    MAX_PINNED_PARAMS, ParamError, ParamId, PluginParamInfo, PluginStateRef, TrackId, TrackKind,
+    MAX_PINNED_PARAMS, ParamError, ParamId, PartNumber, PluginParamInfo, PluginStateRef, TrackId,
+    TrackKind,
 };
 use daw_test_plugins::{TestPlugins, both_formats};
 use rusqlite::Connection;
@@ -44,6 +45,7 @@ fn plugin(plugins: &TestPlugins, category: DeviceCategory) -> DeviceKind {
             .map(|id| (id, param(id)))
             .collect(),
         pinned_params: Vec::new(),
+        overlapping_notes: None,
     })
 }
 
@@ -106,6 +108,15 @@ fn pin(session: &mut Session, device: DeviceId, id: u32) -> Result<(), CoreError
         param: ParamId::Plugin(id),
     };
     session.apply(command).map(drop)
+}
+
+fn allow_overlap(
+    session: &mut Session,
+    device: DeviceId,
+    allowed: Option<bool>,
+) -> Result<(), CoreError> {
+    let command = EditCommand::DeviceSetOverlappingNotes { device, allowed };
+    session.apply(command).map(|_| ())
 }
 
 fn stored_states(file: &Path) -> i64 {
@@ -192,6 +203,28 @@ fn refused_plugin_commands_change_nothing(plugins: &'static TestPlugins) {
         pin(&mut session, stock, 0),
         Err(CoreError::NotAPlugin(_))
     ));
+    assert!(matches!(
+        allow_overlap(&mut session, stock, Some(true)),
+        Err(CoreError::NotAPlugin(_))
+    ));
+}
+
+fn the_overlapping_notes_setting_survives_saving_and_is_undone(plugins: &'static TestPlugins) {
+    let dir = TempDir::new().unwrap();
+    let (mut session, file) = new_session(&dir);
+    let device = insert_effect(plugins, &mut session);
+    assert_eq!(external(&session, device).overlapping_notes, None);
+
+    allow_overlap(&mut session, device, Some(false)).unwrap();
+    session.save().unwrap();
+    drop(session);
+    let mut session = open(&file);
+    assert_eq!(external(&session, device).overlapping_notes, Some(false));
+
+    allow_overlap(&mut session, device, None).unwrap();
+    assert_eq!(external(&session, device).overlapping_notes, None);
+    session.undo().unwrap();
+    assert_eq!(external(&session, device).overlapping_notes, Some(false));
 }
 
 fn a_plugin_generator_follows_the_instrument_track_rules(plugins: &'static TestPlugins) {
@@ -348,6 +381,7 @@ fn a_plugin_generator_is_silent(plugins: &'static TestPlugins) {
         .unwrap();
     session
         .apply(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
             clip,
             start: daw_model::Tick(0),
             length,
@@ -394,4 +428,5 @@ both_formats!(
     a_damaged_row_is_repaired_by_the_next_save,
     an_export_leaves_plugins_out_and_says_so,
     a_plugin_generator_is_silent,
+    the_overlapping_notes_setting_survives_saving_and_is_undone,
 );

@@ -9,8 +9,8 @@ use common::project_path;
 use daw_core::{ProcessKind, RenderOptions, RenderReport, Session, render_mixdown_cancellable};
 use daw_model::{
     ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice,
-    ExternalParam, OutputTarget, PluginCatalog, PluginInfo, PluginParamInfo, PluginRole,
-    PluginStateRef, Tick, TrackId, TrackKind,
+    ExternalParam, OutputTarget, PartNumber, PluginCatalog, PluginInfo, PluginParamInfo,
+    PluginRole, PluginStateRef, Tick, TrackId, TrackKind,
 };
 use daw_test_plugins::{CLAP, Fault, TestPlugins, VST3, both_formats};
 use tempfile::TempDir;
@@ -151,6 +151,7 @@ fn plugin(plugins: &TestPlugins, plugin_id: &str, values: &[(u32, f64)]) -> Devi
             .map(|&(id, value)| (id, param(id, value)))
             .collect(),
         pinned_params: Vec::new(),
+        overlapping_notes: None,
     })
 }
 
@@ -243,6 +244,7 @@ fn a_synth_note_is_heard_and_its_release_is_not_cut(plugins: &'static TestPlugin
     setup
         .session
         .apply(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
             clip,
             start: Tick(0),
             length: Tick(960),
@@ -399,3 +401,48 @@ both_formats!(
     a_nan_plugin_leaves_a_finite_file_and_a_warning,
     a_render_with_plugins_off_says_which_it_left_out,
 );
+
+#[test]
+fn a_render_gives_overlapping_notes_to_a_plugin_that_tells_them_apart() {
+    // The synth of `overlap.clap` says it can; the user can still say no.
+    for (allowed, voices) in [(None, 2.0), (Some(false), 1.0)] {
+        let mut setup = setup(&CLAP, None);
+        setup.bundle = CLAP.install(setup.dir.path(), "overlap").unwrap();
+        let track = setup.add_track(TrackKind::Instrument);
+        let device = plugin(&CLAP, CLAP.synth, &[]);
+        let device = DeviceId::new(setup.created(EditCommand::GeneratorReplace { track, device }));
+        setup
+            .session
+            .apply(EditCommand::DeviceSetOverlappingNotes { device, allowed })
+            .unwrap();
+        let clip = ClipId::new(setup.created(EditCommand::MidiClipAdd { length: Tick(960) }));
+        setup.created(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
+            clip,
+            start: Tick(0),
+            length: Tick(960),
+            pitch: 69,
+            velocity: 127,
+            channel: 0,
+        });
+        // A quarter of a second later, a whole number of the note's cycles.
+        for start in [Tick(0), Tick(480)] {
+            setup.created(EditCommand::PlacementAdd {
+                clip,
+                track,
+                start,
+                end: None,
+            });
+        }
+
+        let left = setup.render().1;
+
+        // From after the release of the note that a held key is struck again over.
+        let peak = left[13_000..24_000]
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        // The centre of the pan law takes 3 dB.
+        let voice = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((peak - voice * voices).abs() < 0.01, "{allowed:?}: {peak}");
+    }
+}

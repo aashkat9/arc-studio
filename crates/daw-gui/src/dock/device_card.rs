@@ -1,21 +1,17 @@
 //! The shell of a device's card: a header over the device's own controls. A generator's wears
-//! its track's color and a keyboard edge, with a button to change it. An effect's is rose,
+//! its track's color, which also runs down its left edge, with a button to change it. An effect's is rose,
 //! with a remove button, and is dragged by its header.
 
 use daw_model::{
     DeviceCategory, DeviceInstance, DeviceKind, DeviceTarget, EditCommand, ProjectState,
     StockDevice,
 };
-use iced::widget::canvas::{self, Canvas, Geometry, Path};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
     Space, button, center, column, container, float, mouse_area, row, scrollable, stack,
     text_input, tooltip,
 };
-use iced::{
-    Alignment, Color, Element, Length, Point, Rectangle, Renderer, Shadow, Size, Theme, Vector,
-    mouse,
-};
+use iced::{Alignment, Color, Element, Length, Renderer, Shadow, Theme, Vector, mouse};
 
 use crate::app::{App, Message};
 use crate::layout;
@@ -42,8 +38,6 @@ const OFF_TINT: f32 = 0.36;
 /// How far the Change button is darkened from the header, so its light icon reads on every
 /// track color.
 const CHANGE_SHADE: f32 = 0.6;
-const KEY_PITCH: f32 = 20.0;
-const KEY_WIDTH: f32 = 6.0;
 
 pub fn view<'a>(
     app: &'a App,
@@ -98,18 +92,26 @@ pub fn view<'a>(
         controls = controls.push(container(footer).padding(inset));
     }
     let width = card_width(device);
-    let content = match device.category() {
-        DeviceCategory::Generator => column![
-            generator_header(app, state, device, accent),
-            row![key_strip(accent, KEY_PITCH), controls],
-        ]
-        .into(),
-        DeviceCategory::Effect => effect_content(app, device, controls.into()),
+    let mut radius = iced::border::Radius::from(layout::CARD_RADIUS);
+    let (content, fill) = match device.category() {
+        // The card is the header's color, and the dark body sits on it, in from the left.
+        DeviceCategory::Generator => {
+            // Rounded more than the body over it, or its color shows around that corner.
+            radius.bottom_right += 2.0;
+            let body = container(controls).style(theme::rounded(theme::PANEL, layout::CARD_RADIUS));
+            let edge = Space::new().width(layout::GENERATOR_EDGE_WIDTH);
+            let content = column![
+                generator_header(app, state, device, accent),
+                row![edge, body],
+            ];
+            (content.into(), generator_colors(device, accent).0)
+        }
+        DeviceCategory::Effect => (effect_content(app, device, controls.into()), theme::PANEL),
     };
     let card = container::<Message, Theme, Renderer>(content)
         .width(width)
         .height(height)
-        .style(theme::rounded(theme::PANEL, layout::CARD_RADIUS));
+        .style(theme::rounded(fill, radius));
 
     // Pressing anywhere that is not a control selects the card.
     let card = mouse_area(card).on_press(Message::Dock(DockMessage::SelectDevice(device.id)));
@@ -197,17 +199,22 @@ pub(crate) fn mix(color: Color, base: Color, share: f32) -> Color {
     )
 }
 
+/// The generator's header color, faded while it is off, and the ink on it.
+fn generator_colors(device: &DeviceInstance, accent: Color) -> (Color, Color) {
+    if device.bypassed {
+        (mix(accent, theme::PANEL, OFF_TINT), theme::TEXT)
+    } else {
+        (accent, theme::TEXT_ON_COLOR)
+    }
+}
+
 fn generator_header<'a>(
     app: &'a App,
     state: &'a ProjectState,
     device: &'a DeviceInstance,
     accent: Color,
 ) -> Element<'a, Message> {
-    let (background, ink) = if device.bypassed {
-        (mix(accent, theme::PANEL, OFF_TINT), theme::TEXT)
-    } else {
-        (accent, theme::TEXT_ON_COLOR)
-    };
+    let (background, ink) = generator_colors(device, accent);
     let tag = container(theme::small("Generator").color(ink))
         .padding([1, 7])
         .style(theme::rounded(
@@ -324,46 +331,6 @@ fn name<'a>(
             .interaction(mouse::Interaction::Grab);
     }
     area.into()
-}
-
-/// The keyboard edge down the left of a generator's card and inspector row.
-struct Keys {
-    color: Color,
-    pitch: f32,
-}
-
-impl canvas::Program<Message> for Keys {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill(&Path::rectangle(Point::ORIGIN, bounds.size()), self.color);
-        // A note is half as tall as the step to the next one.
-        let note_height = self.pitch / 2.0;
-        let mut y = note_height;
-        while y + note_height < bounds.height {
-            frame.fill(
-                &Path::rectangle(Point::new(0.0, y), Size::new(KEY_WIDTH, note_height)),
-                theme::TEXT_ON_COLOR,
-            );
-            y += self.pitch;
-        }
-        vec![frame.into_geometry()]
-    }
-}
-
-pub(crate) fn key_strip<'a>(color: Color, pitch: f32) -> Element<'a, Message> {
-    Canvas::new(Keys { color, pitch })
-        .width(layout::KEY_STRIP_WIDTH)
-        .height(Length::Fill)
-        .into()
 }
 
 /// A toggle that fills the width it is given: raised while on, flat while off.

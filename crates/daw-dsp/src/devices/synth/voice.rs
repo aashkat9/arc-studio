@@ -1,5 +1,6 @@
 //! One note of the synth: two oscillators into the low-pass, then the loudness envelope.
 
+use crate::PlayedNoteId;
 use daw_model::{SynthParams, SynthWave};
 
 use super::envelope::{Envelope, EnvelopeSettings, Stage};
@@ -71,6 +72,8 @@ pub(super) struct Controls {
 pub(super) struct Voice {
     pub(super) channel: u8,
     pub(super) key: u8,
+    /// Which note it plays. Only that note's note-off releases it.
+    pub(super) id: PlayedNoteId,
     pub(super) key_down: bool,
     /// Released while the sustain pedal was down.
     pub(super) sustained: bool,
@@ -91,6 +94,7 @@ impl Default for Voice {
         Self {
             channel: 0,
             key: 0,
+            id: PlayedNoteId::FIRST,
             key_down: false,
             sustained: false,
             started: 0,
@@ -125,6 +129,7 @@ impl Voice {
         &mut self,
         channel: u8,
         key: u8,
+        id: PlayedNoteId,
         velocity: u8,
         started: u64,
         glide_frames: u32,
@@ -141,6 +146,7 @@ impl Voice {
         }
         self.channel = channel;
         self.key = key;
+        self.id = id;
         self.key_down = true;
         self.sustained = false;
         self.started = started;

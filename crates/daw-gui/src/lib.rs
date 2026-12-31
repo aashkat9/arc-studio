@@ -20,6 +20,7 @@ pub mod logging;
 mod menu_bar;
 mod menus;
 mod meter_ballistics;
+mod older_project;
 pub mod piano_roll_math;
 pub mod prefs;
 mod save;

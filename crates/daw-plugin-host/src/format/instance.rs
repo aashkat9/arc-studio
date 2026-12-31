@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use daw_dsp::ProcessConfig;
+use daw_model::NoteSupport;
 
 use crate::PluginHostError;
 use crate::clap::instance::ClapInstance;
@@ -47,6 +48,14 @@ impl Backend {
         match self {
             Self::Clap(instance) => instance.activate(config, params),
             Self::Vst3(instance) => instance.activate(config, params),
+        }
+    }
+
+    /// Only for an active plugin.
+    pub(crate) fn note_support(&mut self) -> NoteSupport {
+        match self {
+            Self::Clap(instance) => instance.note_support(),
+            Self::Vst3(instance) => instance.note_support(),
         }
     }
 

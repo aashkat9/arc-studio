@@ -4,8 +4,8 @@ mod common;
 
 use daw_core::{CoreError, EntityKind, ProcessKind, Session};
 use daw_model::{
-    ClipId, EditCommand, MidiClip, MidiController, MidiNote, NoteId, OutputTarget, PlacementId,
-    Tick, TrackId, TrackKind,
+    ClipId, EditCommand, MidiClip, MidiController, MidiNote, NoteId, OutputTarget, PartNumber,
+    PlacementId, Tick, TrackId, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -47,6 +47,7 @@ fn add_clip(session: &mut Session, length: u64) -> ClipId {
 
 fn note_add(clip: ClipId, start: u64, length: u64, pitch: u8, velocity: u8) -> EditCommand {
     EditCommand::MidiNoteAdd {
+        part: PartNumber::FIRST,
         clip,
         start: Tick(start),
         length: Tick(length),
@@ -62,6 +63,7 @@ fn add_note(session: &mut Session, clip: ClipId) -> NoteId {
 
 fn note_set(clip: ClipId, note: NoteId, pitch: Option<u8>, start: Option<u64>) -> EditCommand {
     EditCommand::MidiNoteSet {
+        part: None,
         clip,
         note,
         start: start.map(Tick),
@@ -74,6 +76,7 @@ fn note_set(clip: ClipId, note: NoteId, pitch: Option<u8>, start: Option<u64>) -
 
 fn controller_set(clip: ClipId, tick: u64, value: u8) -> EditCommand {
     EditCommand::MidiControllerSet {
+        part: PartNumber::FIRST,
         clip,
         tick: Tick(tick),
         channel: 0,
@@ -120,7 +123,7 @@ fn notes_are_added_changed_removed_and_undone() {
         .unwrap();
 
     assert_eq!(
-        midi(&session, clip).notes[&note],
+        midi(&session, clip).part(PartNumber::FIRST).notes[&note],
         MidiNote {
             start: Tick(960),
             length: Tick(480),
@@ -132,9 +135,17 @@ fn notes_are_added_changed_removed_and_undone() {
     session
         .apply(EditCommand::MidiNoteRemove { clip, note })
         .unwrap();
-    assert!(midi(&session, clip).notes.is_empty());
+    assert!(
+        midi(&session, clip)
+            .part(PartNumber::FIRST)
+            .notes
+            .is_empty()
+    );
     assert!(session.undo().unwrap());
-    assert_eq!(midi(&session, clip).notes[&note].pitch, 72);
+    assert_eq!(
+        midi(&session, clip).part(PartNumber::FIRST).notes[&note].pitch,
+        72
+    );
 }
 
 #[test]
@@ -171,6 +182,7 @@ fn a_bad_value_is_refused_and_changes_nothing() {
         note_add(clip, u64::MAX, 2, 60, 100),
         note_set(clip, note, Some(200), None),
         EditCommand::MidiNoteSet {
+            part: None,
             clip,
             note,
             start: None,
@@ -217,7 +229,10 @@ fn a_failed_live_edit_changes_nothing() {
         .unwrap();
     session.commit_transaction().unwrap();
 
-    assert_eq!(midi(&session, clip).notes[&note].pitch, 61);
+    assert_eq!(
+        midi(&session, clip).part(PartNumber::FIRST).notes[&note].pitch,
+        61
+    );
     assert!(session.undo().unwrap());
     assert_eq!(session.state(), &before);
 }
@@ -250,6 +265,7 @@ fn missing_things_and_wrong_clip_kinds_are_reported() {
         })
     ));
     let controller = session.apply(EditCommand::MidiControllerRemove {
+        part: PartNumber::FIRST,
         clip,
         tick: Tick(0),
         channel: 0,
@@ -276,6 +292,7 @@ fn a_controller_point_replaces_its_key_and_stays_sorted() {
     }
 
     let points: Vec<(u64, u8)> = midi(&session, clip)
+        .part(PartNumber::FIRST)
         .controllers
         .iter()
         .map(|point: &MidiController| (point.tick.0, point.value))
@@ -283,13 +300,20 @@ fn a_controller_point_replaces_its_key_and_stays_sorted() {
     assert_eq!(points, [(0, 2), (960, 3)]);
     session
         .apply(EditCommand::MidiControllerRemove {
+            part: PartNumber::FIRST,
             clip,
             tick: Tick(0),
             channel: 0,
             controller: 64,
         })
         .unwrap();
-    assert_eq!(midi(&session, clip).controllers.len(), 1);
+    assert_eq!(
+        midi(&session, clip)
+            .part(PartNumber::FIRST)
+            .controllers
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -405,7 +429,7 @@ fn shortening_a_clip_keeps_the_notes_past_its_end() {
         })
         .unwrap();
 
-    assert_eq!(midi(&session, clip).notes.len(), 1);
+    assert_eq!(midi(&session, clip).part(PartNumber::FIRST).notes.len(), 1);
 }
 
 #[test]
@@ -417,7 +441,7 @@ fn a_hand_edited_note_is_refused_on_open() {
     session.save().unwrap();
     drop(session);
     common::edit_project_json(&project_path(&dir, "demo.arc"), |project| {
-        project["clips"][clip.to_string()]["midi"]["notes"][note.to_string()]["pitch"] =
+        project["clips"][clip.to_string()]["midi"]["parts"]["1"]["notes"][note.to_string()]["pitch"] =
             serde_json::json!(200);
     });
 
@@ -442,13 +466,16 @@ fn a_live_note_add_returns_its_id_and_live_edits_are_one_undo_step() {
         .apply_live(note_add(clip, 960, 480, 64, 90))
         .unwrap();
     let note = NoteId::new(added.created.unwrap());
-    assert_eq!(midi(&session, clip).notes[&note].pitch, 64);
+    assert_eq!(
+        midi(&session, clip).part(PartNumber::FIRST).notes[&note].pitch,
+        64
+    );
     session
         .apply_live(EditCommand::MidiNoteRemove { clip, note: kept })
         .unwrap();
     session.commit_transaction().unwrap();
 
-    assert_eq!(midi(&session, clip).notes.len(), 1);
+    assert_eq!(midi(&session, clip).part(PartNumber::FIRST).notes.len(), 1);
     assert!(session.undo().unwrap());
     assert_eq!(session.state(), &before);
 }
@@ -482,4 +509,88 @@ fn a_live_note_add_to_a_wrong_clip_changes_nothing_not_even_the_id_counter() {
     assert!(not_a_note.is_err());
     assert_eq!(session.state(), &before);
     session.commit_transaction().unwrap();
+}
+
+#[test]
+fn two_parts_hold_the_same_controller_point_and_moving_a_note_keeps_its_id() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let clip = add_clip(&mut session, 3_840);
+    let second: PartNumber = "2".parse().unwrap();
+    let note = add_note(&mut session, clip);
+    session.apply(controller_set(clip, 0, 127)).unwrap();
+    session
+        .apply(EditCommand::MidiControllerSet {
+            part: second,
+            clip,
+            tick: Tick(0),
+            channel: 0,
+            controller: 64,
+            value: 10,
+        })
+        .unwrap();
+    let before = session.state().clone();
+    assert_eq!(
+        midi(&session, clip).part(PartNumber::FIRST).controllers[0].value,
+        127
+    );
+    assert_eq!(midi(&session, clip).part(second).controllers[0].value, 10);
+
+    let move_to = |part| EditCommand::MidiNoteSet {
+        part: Some(part),
+        clip,
+        note,
+        start: None,
+        length: None,
+        pitch: None,
+        velocity: None,
+        channel: None,
+    };
+    session.apply(move_to(second)).unwrap();
+
+    assert_eq!(midi(&session, clip).find_note(note).unwrap().0, second);
+    assert!(
+        midi(&session, clip)
+            .part(PartNumber::FIRST)
+            .notes
+            .is_empty()
+    );
+    assert!(session.undo().unwrap());
+    assert_eq!(session.state(), &before);
+}
+
+#[test]
+fn a_part_goes_with_its_last_content_and_a_failed_edit_leaves_none() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let clip = add_clip(&mut session, 3_840);
+    let second: PartNumber = "2".parse().unwrap();
+    let note_in_second = |pitch| EditCommand::MidiNoteAdd {
+        part: second,
+        clip,
+        start: Tick(0),
+        length: Tick(480),
+        pitch,
+        velocity: 100,
+        channel: 0,
+    };
+
+    session.begin_transaction("Draw").unwrap();
+    assert!(session.apply_live(note_in_second(200)).is_err());
+    assert!(midi(&session, clip).parts.is_empty());
+    let note = NoteId::new(
+        session
+            .apply_live(note_in_second(60))
+            .unwrap()
+            .created
+            .unwrap(),
+    );
+    session.commit_transaction().unwrap();
+    session
+        .apply(EditCommand::MidiNoteRemove { clip, note })
+        .unwrap();
+
+    assert!(midi(&session, clip).parts.is_empty());
+    assert!(session.undo().unwrap());
+    assert_eq!(midi(&session, clip).part(second).notes.len(), 1);
 }

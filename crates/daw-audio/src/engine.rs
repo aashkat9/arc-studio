@@ -158,6 +158,7 @@ pub fn engine_pair_with_input(
         left: vec![0.0; MAX_CALLBACK_FRAMES],
         right: vec![0.0; MAX_CALLBACK_FRAMES],
         smoothed_load: 0.0,
+        draining: None,
     };
     let links = ControllerLinks {
         commands: command_producer,

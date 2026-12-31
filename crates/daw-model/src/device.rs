@@ -75,6 +75,49 @@ impl DeviceInstance {
     }
 }
 
+/// What an instrument can do with the notes it is sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteSupport {
+    /// It takes no notes.
+    #[default]
+    None,
+    /// Plain MIDI, which cannot say which of two notes on a key a note-off ends.
+    Midi,
+    /// Notes with IDs, without saying it can sound two on one key.
+    Ids,
+    /// Notes with IDs, two on one key included.
+    Overlapping,
+}
+
+/// How notes that overlap on one key reach an instrument.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoteMode {
+    /// Each note has its own ID and ends on its own.
+    Layered,
+    /// One ID per key, which is released when its last holder ends.
+    #[default]
+    Held,
+}
+
+impl NoteSupport {
+    /// The mode for an instrument with this support and the user's `setting`
+    /// ([`ExternalDevice::overlapping_notes`]).
+    #[must_use]
+    pub fn mode(self, setting: Option<bool>) -> NoteMode {
+        let layered = match self {
+            NoteSupport::Overlapping => setting != Some(false),
+            NoteSupport::Ids => setting == Some(true),
+            NoteSupport::None | NoteSupport::Midi => false,
+        };
+        if layered {
+            NoteMode::Layered
+        } else {
+            NoteMode::Held
+        }
+    }
+}
+
 /// A third-party plugin in a chain. It holds everything needed to show and edit the device
 /// while the plugin is not installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +144,9 @@ pub struct ExternalDevice {
     pub params: OrdMap<u32, ExternalParam>,
     /// Parameters shown as knobs on the card, in order.
     pub pinned_params: Vec<u32>,
+    /// Whether two notes may sound on one key at once. `None` does what the plugin says it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlapping_notes: Option<bool>,
 }
 
 /// The state a plugin starts from. A change to it is what makes a live plugin reload.
@@ -142,6 +188,7 @@ impl ExternalDevice {
             state: PluginStateRef::default(),
             params: OrdMap::new(),
             pinned_params: Vec::new(),
+            overlapping_notes: None,
         }
     }
 
@@ -595,6 +642,7 @@ mod tests {
             state: PluginStateRef::default(),
             params: params.into_iter().map(|p| (p.info.id, p)).collect(),
             pinned_params: Vec::new(),
+            overlapping_notes: None,
         }
     }
 

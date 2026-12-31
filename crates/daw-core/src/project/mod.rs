@@ -1,5 +1,6 @@
 //! The project on disk: its container file, what may be in it, and who may edit it.
 
+pub(crate) mod convert;
 pub(crate) mod file;
 pub(crate) mod format;
 pub(crate) mod lock;

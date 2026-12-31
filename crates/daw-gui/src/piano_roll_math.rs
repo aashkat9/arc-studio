@@ -4,7 +4,8 @@
 use std::collections::BTreeSet;
 
 use daw_model::{
-    MAX_TICK, MidiClip, MidiNote, NoteId, Tick, TimeSignatureMap, bar_beat_sixteenth, bar_start,
+    MAX_TICK, MidiClip, MidiNote, NoteId, PartNumber, Tick, TimeSignatureMap, bar_beat_sixteenth,
+    bar_start,
 };
 use iced::{Point, Size};
 
@@ -164,23 +165,27 @@ pub struct NoteHit {
 /// The note under `point`. Of two that overlap, the one drawn last.
 #[must_use]
 pub fn note_hit(clip: &MidiClip, axes: &RollAxes, point: Point) -> Option<NoteHit> {
-    clip.notes.iter().rev().find_map(|(id, note)| {
-        let (left, right, top, bottom) = axes.note_bounds(note);
-        let inside = point.x >= left && point.x < right && point.y >= top && point.y < bottom;
-        if !inside {
-            return None;
-        }
-        // A narrow note keeps a middle to grab it by.
-        let reach = EDGE_GRAB_PX.min((right - left) / 3.0);
-        let edge = if point.x - left <= reach {
-            Some(Edge::Start)
-        } else if right - point.x <= reach {
-            Some(Edge::End)
-        } else {
-            None
-        };
-        Some(NoteHit { note: *id, edge })
-    })
+    clip.part(PartNumber::FIRST)
+        .notes
+        .iter()
+        .rev()
+        .find_map(|(id, note)| {
+            let (left, right, top, bottom) = axes.note_bounds(note);
+            let inside = point.x >= left && point.x < right && point.y >= top && point.y < bottom;
+            if !inside {
+                return None;
+            }
+            // A narrow note keeps a middle to grab it by.
+            let reach = EDGE_GRAB_PX.min((right - left) / 3.0);
+            let edge = if point.x - left <= reach {
+                Some(Edge::Start)
+            } else if right - point.x <= reach {
+                Some(Edge::End)
+            } else {
+                None
+            };
+            Some(NoteHit { note: *id, edge })
+        })
 }
 
 /// Whether the line from `from` to `to` goes through the rectangle.
@@ -211,7 +216,8 @@ fn segment_crosses(
 /// The notes a pointer moving from `from` to `to` crosses, so that a fast stroke skips none.
 #[must_use]
 pub fn notes_on_path(clip: &MidiClip, axes: &RollAxes, from: Point, to: Point) -> Vec<NoteId> {
-    clip.notes
+    clip.part(PartNumber::FIRST)
+        .notes
         .iter()
         .filter(|(_, note)| segment_crosses(from, to, axes.note_bounds(note)))
         .map(|(id, _)| *id)
@@ -221,7 +227,8 @@ pub fn notes_on_path(clip: &MidiClip, axes: &RollAxes, from: Point, to: Point) -
 /// The notes that overlap the box between corners `a` and `b`.
 #[must_use]
 pub fn notes_in_box(clip: &MidiClip, axes: &RollAxes, a: Point, b: Point) -> BTreeSet<NoteId> {
-    clip.notes
+    clip.part(PartNumber::FIRST)
+        .notes
         .iter()
         .filter(|(_, note)| {
             let (left, right, top, bottom) = axes.note_bounds(note);
@@ -251,8 +258,9 @@ pub fn velocity_targets(
     let lone = selection
         .first()
         .filter(|_| !only_selected)
-        .and_then(|id| Some((*id, clip.notes.get(id)?.start)));
-    clip.notes
+        .and_then(|id| Some((*id, clip.part(PartNumber::FIRST).notes.get(id)?.start)));
+    clip.part(PartNumber::FIRST)
+        .notes
         .iter()
         .filter(|(id, _)| !only_selected || selection.contains(id))
         .filter(|(id, note)| lone.is_none_or(|(one, start)| **id == one || note.start != start))
@@ -405,6 +413,7 @@ mod tests {
     use daw_model::{PPQN, TimeSignature};
 
     use super::*;
+    use daw_model::MidiPart;
 
     fn axes(origin: i64) -> RollAxes {
         RollAxes {
@@ -433,12 +442,18 @@ mod tests {
         MidiClip {
             grown_from: None,
             length: Tick(3_840),
-            notes: notes
-                .iter()
-                .enumerate()
-                .map(|(i, note)| (NoteId::new(i as u64 + 1), *note))
-                .collect(),
-            controllers: Vec::new(),
+            parts: std::iter::once((
+                PartNumber::FIRST,
+                MidiPart {
+                    notes: notes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, note)| (NoteId::new(i as u64 + 1), *note))
+                        .collect(),
+                    controllers: Vec::new(),
+                },
+            ))
+            .collect(),
         }
     }
 
@@ -459,8 +474,7 @@ mod tests {
         let mut clip = MidiClip {
             grown_from: None,
             length: Tick(4 * PPQN),
-            notes: Default::default(),
-            controllers: Vec::new(),
+            parts: Default::default(),
         };
         // Two notes stacked at the start, one a beat later.
         for (id, start, pitch) in [(1, 0, 60), (2, 0, 64), (3, PPQN, 67)] {
@@ -471,7 +485,9 @@ mod tests {
                 velocity: 100,
                 channel: 0,
             };
-            clip.notes.insert(NoteId::new(id), note);
+            clip.edit_part(PartNumber::FIRST, |part| {
+                part.notes.insert(NoteId::new(id), note);
+            });
         }
         let axes = RollAxes {
             viewport: Viewport {

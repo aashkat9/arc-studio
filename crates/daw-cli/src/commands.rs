@@ -9,8 +9,8 @@ use daw_core::catalog_plugin;
 use daw_model::{
     ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind, DeviceTarget,
     DrumKit, EditCommand, ExternalDevice, GainParams, MonitorMode, NoteId, OutputTarget, ParamId,
-    ParametricEqParams, PlacementId, PluginFormat, StockDevice, SynthParams, Tick, TrackId,
-    TrackInput, TrackKind,
+    ParametricEqParams, PartNumber, PlacementId, PluginFormat, StockDevice, SynthParams, Tick,
+    TrackId, TrackInput, TrackKind,
 };
 
 /// The environment variable that names the project file. A test checks it matches
@@ -283,6 +283,10 @@ pub enum ClipCommands {
     /// Make a MIDI clip from a .mid file. Prints the clip ID
     ImportMidi {
         file: PathBuf,
+        /// The part of the new clip the file fills. Parts count from 1, and a track's
+        /// instrument plays part 1
+        #[arg(long, default_value_t)]
+        part: PartNumber,
     },
     /// Make an empty MIDI clip. Prints the clip ID
     AddMidi {
@@ -328,6 +332,10 @@ pub enum NoteCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long, default_value_t = 0)]
         channel: u8,
+        /// The part the note goes in. Parts count from 1, and a track's instrument plays
+        /// part 1, so the others are silent
+        #[arg(long, default_value_t)]
+        part: PartNumber,
     },
     /// Change a note. A setting left out keeps its value. `inspect --json` shows the note IDs
     Set {
@@ -348,6 +356,10 @@ pub enum NoteCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long)]
         channel: Option<u8>,
+        /// Move it to this part, keeping its ID. Parts count from 1, and a track's
+        /// instrument plays part 1
+        #[arg(long)]
+        part: Option<PartNumber>,
     },
     Remove {
         clip: ClipId,
@@ -369,6 +381,10 @@ pub enum CcCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long, default_value_t = 0)]
         channel: u8,
+        /// The part the point is in. Parts count from 1, and a track's instrument plays
+        /// part 1
+        #[arg(long, default_value_t)]
+        part: PartNumber,
     },
     /// Remove a controller point
     Remove {
@@ -379,6 +395,10 @@ pub enum CcCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long, default_value_t = 0)]
         channel: u8,
+        /// The part the point is in. Parts count from 1, and a track's instrument plays
+        /// part 1
+        #[arg(long, default_value_t)]
+        part: PartNumber,
     },
 }
 
@@ -494,6 +514,13 @@ pub enum FormatChoice {
     Vst3,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum OverlapChoice {
+    On,
+    Off,
+    Auto,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommands {
     /// Add an effect to a track's chain, or to the master. Prints the device ID
@@ -531,6 +558,11 @@ pub enum DeviceCommands {
     Bypass {
         device: DeviceId,
         bypassed: bool,
+    },
+    /// Whether a plugin is given two notes on one key at once. `auto` goes by what it says
+    Overlap {
+        device: DeviceId,
+        allow: OverlapChoice,
     },
     Rename {
         device: DeviceId,
@@ -777,7 +809,7 @@ impl ClipCommands {
     fn into_edit_command(self) -> EditCommand {
         match self {
             ClipCommands::Import { file } => EditCommand::ClipImport { path: file },
-            ClipCommands::ImportMidi { file } => EditCommand::MidiImport { path: file },
+            ClipCommands::ImportMidi { file, part } => EditCommand::MidiImport { path: file, part },
             ClipCommands::AddMidi { length } => EditCommand::MidiClipAdd { length },
             ClipCommands::SetLength { clip, length } => {
                 EditCommand::MidiClipSetLength { clip, length }
@@ -807,8 +839,10 @@ impl NoteCommands {
                 pitch,
                 velocity,
                 channel,
+                part,
             } => EditCommand::MidiNoteAdd {
                 clip,
+                part,
                 start,
                 length,
                 pitch,
@@ -823,9 +857,11 @@ impl NoteCommands {
                 pitch,
                 velocity,
                 channel,
+                part,
             } => EditCommand::MidiNoteSet {
                 clip,
                 note,
+                part,
                 start,
                 length,
                 pitch,
@@ -846,8 +882,10 @@ impl CcCommands {
                 controller,
                 value,
                 channel,
+                part,
             } => EditCommand::MidiControllerSet {
                 clip,
+                part,
                 tick,
                 channel,
                 controller,
@@ -858,8 +896,10 @@ impl CcCommands {
                 tick,
                 controller,
                 channel,
+                part,
             } => EditCommand::MidiControllerRemove {
                 clip,
+                part,
                 tick,
                 channel,
                 controller,
@@ -943,6 +983,14 @@ impl DeviceCommands {
             DeviceCommands::Bypass { device, bypassed } => {
                 EditCommand::DeviceSetBypass { device, bypassed }
             }
+            DeviceCommands::Overlap { device, allow } => EditCommand::DeviceSetOverlappingNotes {
+                device,
+                allowed: match allow {
+                    OverlapChoice::On => Some(true),
+                    OverlapChoice::Off => Some(false),
+                    OverlapChoice::Auto => None,
+                },
+            },
             DeviceCommands::Rename { device, name } => EditCommand::DeviceRename { device, name },
             DeviceCommands::Set {
                 device,

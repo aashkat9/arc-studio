@@ -70,16 +70,19 @@ impl Vst3NodeProcessor {
                     channel,
                     key,
                     velocity,
+                    id,
                 } if notes == Notes::Send => {
                     let velocity = f32::from(velocity) / 127.0;
-                    self.processor.note_on(offset, channel, key, velocity);
+                    self.processor
+                        .note_on(offset, channel, key, velocity, id.get());
                 }
                 Event::NoteOff {
                     offset,
                     channel,
                     key,
+                    id,
                 } if notes == Notes::Send => {
-                    self.processor.note_off(offset, channel, key);
+                    self.processor.note_off(offset, channel, key, id.get());
                 }
                 Event::MidiCc {
                     offset,
@@ -183,6 +186,7 @@ fn vst3_transport(transport: &TransportInfo, sample_rate: f64) -> Transport {
 
 #[cfg(test)]
 mod tests {
+    use daw_dsp::PlayedNoteId;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -276,6 +280,7 @@ mod tests {
         offset: 0,
         channel: 0,
         key: 60,
+        id: PlayedNoteId::FIRST,
     };
 
     #[test]
@@ -335,6 +340,7 @@ mod tests {
                 channel: 0,
                 key: 60,
                 velocity: 100,
+                id: PlayedNoteId::FIRST,
             },
             NOTE_OFF,
             Event::MidiCc {

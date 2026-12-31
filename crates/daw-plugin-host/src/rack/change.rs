@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use daw_model::{DeviceId, EditorState, PluginStateRef};
+use daw_model::{DeviceId, EditorState, NoteSupport, PluginStateRef};
 
 use crate::node::PluginAudioNode;
 
@@ -14,6 +14,7 @@ pub enum RackState {
     Loading,
     Loaded {
         latency_samples: u32,
+        note_support: NoteSupport,
         editor: EditorState,
     },
     Failed {
@@ -53,6 +54,11 @@ pub enum RackChange {
         device: DeviceId,
         name: String,
         reason: String,
+    },
+    /// The device's plugin now takes overlapping notes differently.
+    NoteSupport {
+        device: DeviceId,
+        support: NoteSupport,
     },
     /// A plugin says its state changed.
     Dirty,

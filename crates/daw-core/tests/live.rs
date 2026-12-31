@@ -7,8 +7,8 @@ use daw_audio::{AudioEngine, AudioStatusEvent, InputFeed, offline_config, simula
 use daw_core::{ActionResult, CoreError, EngineHandle, ProcessKind, Session};
 use daw_model::{
     AudioEvent, AudioOutputSettings, AuditionNote, ClipId, DeviceId, DeviceKind, DeviceTarget,
-    EditCommand, GainParam, GainParams, OutputTarget, ParamId, RuntimeAction, StockDevice, Tick,
-    TrackId, TrackInput, TrackKind,
+    EditCommand, GainParam, GainParams, OutputTarget, ParamId, PartNumber, RuntimeAction,
+    StockDevice, Tick, TrackId, TrackInput, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -608,6 +608,7 @@ fn replacing_the_generator_leaves_no_hung_note() {
     ));
     rig.session
         .apply(EditCommand::MidiNoteAdd {
+            part: PartNumber::FIRST,
             clip,
             start: Tick(0),
             length: Tick(9_600),

@@ -15,6 +15,7 @@ use clack_extensions::state::{HostState, HostStateImpl};
 use clack_extensions::tail::{HostTail, HostTailImpl};
 use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, TimerId};
+use clack_extensions::voice_info::{HostVoiceInfo, HostVoiceInfoImpl};
 use clack_host::prelude::*;
 
 #[cfg(target_os = "linux")]
@@ -38,7 +39,8 @@ impl HostHandlers for ArcHost {
             .register::<HostState>()
             .register::<HostTail>()
             .register::<HostThreadCheck>()
-            .register::<HostTimer>();
+            .register::<HostTimer>()
+            .register::<HostVoiceInfo>();
         #[cfg(target_os = "linux")]
         builder.register::<HostPosixFd>();
     }
@@ -178,6 +180,12 @@ impl HostParamsImplMainThread for ClapMain {
 impl HostStateImpl for ClapMain {
     fn mark_dirty(&self) {
         self.0.mark_dirty();
+    }
+}
+
+impl HostVoiceInfoImpl for ClapMain {
+    fn changed(&self) {
+        self.0.change_note_support();
     }
 }
 

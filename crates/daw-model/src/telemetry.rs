@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceId, Tick, TrackId};
+use crate::{DeviceId, NoteSupport, Tick, TrackId};
 
 /// Frames per sound card buffer when nothing else is asked for.
 pub const DEFAULT_BUFFER_FRAMES: u32 = 128;
@@ -144,6 +144,8 @@ pub enum ExternalDeviceStatus {
     Loaded {
         /// Frames by which its output trails its input.
         latency_samples: u32,
+        /// How it takes notes that overlap on one key.
+        note_support: NoteSupport,
         /// Its own editor.
         editor: EditorState,
     },

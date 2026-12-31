@@ -1,9 +1,13 @@
 //! Sends a schedule to one device on the audio thread.
 
-use daw_dsp::{Event, EventBuffer};
+use daw_dsp::{Event, EventBuffer, PlayedNoteId};
+use daw_model::NoteMode;
 
-use super::schedule::{ControllerPoint, MidiSchedule};
+use super::schedule::{ControllerPoint, MidiSchedule, NoteRef};
 use super::{HOLD_PEDALS, PEDAL_DOWN};
+
+/// Notes a device can hold at once, live keys included (design doc §11.3).
+const MAX_HOLDERS: usize = 512;
 
 /// One bit for every key of every channel, or every controller of every channel.
 #[derive(Debug, Clone, Copy, Default)]
@@ -57,25 +61,82 @@ pub(crate) struct BlockSpan {
     pub(crate) delay: u64,
 }
 
-/// Sends a [`MidiSchedule`] to one device. Holds no heap memory.
-#[derive(Debug, Default)]
+/// What keeps a note down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Clip(NoteRef),
+    /// A previewed or typed key.
+    Live,
+}
+
+/// One thing holding a note. In [`NoteMode::Held`] the holders of one key share an ID.
+#[derive(Debug, Clone, Copy)]
+struct Holder {
+    source: Source,
+    channel: u8,
+    key: u8,
+    id: PlayedNoteId,
+    /// The graph time of the note-on, so that notes starting together share one.
+    struck: u64,
+    /// Whether a new schedule still has this note.
+    kept: bool,
+}
+
+/// A note of the schedule that covers the start of a block.
+#[derive(Debug, Clone, Copy)]
+struct Covering {
+    note: NoteRef,
+    channel: u8,
+    key: u8,
+    velocity: u8,
+    /// Whether a holder stands for it.
+    taken: bool,
+}
+
+/// Sends a [`MidiSchedule`] to one device. Allocates only when it is built.
+#[derive(Debug)]
 pub(crate) struct MidiPlayer {
-    sounding: KeySet,
+    mode: NoteMode,
+    holders: Vec<Holder>,
+    /// Scratch for [`MidiPlayer::chase_notes`].
+    covering: Vec<Covering>,
+    next_id: PlayedNoteId,
     /// The hold pedals that are down.
     pub(super) pedals_down: KeySet,
-    /// Sounding notes plus pedals that are down. Every event buffer keeps this many places
+    /// Sounding IDs plus pedals that are down. Every event buffer keeps this many places
     /// free, so releasing them can never fail.
     pub(super) held: usize,
     /// The keys, one bit each, and the velocity asked to sound from outside the clips.
     audition_wanted: Option<(u128, u8)>,
-    /// The audition keys the device holds. They are kept apart from `sounding`, which a jump or
-    /// a silent block releases.
-    audition_sounding: u128,
+    /// The audition keys that have a holder.
+    audition_holding: u128,
+    /// Makes the next block release the live keys, and start them again.
+    restart_live: bool,
     /// Where the next block starts if playback runs on without a jump.
     next_position: Option<u64>,
     schedule_changed: bool,
-    /// Notes and controller changes that did not fit in a block.
+    /// Notes and controller changes that did not fit in a block or in the list of holders.
     dropped: u64,
+}
+
+impl Default for MidiPlayer {
+    /// Allocates, so build it on the control thread.
+    fn default() -> Self {
+        Self {
+            mode: NoteMode::default(),
+            holders: Vec::with_capacity(MAX_HOLDERS),
+            covering: Vec::with_capacity(MAX_HOLDERS),
+            next_id: PlayedNoteId::FIRST,
+            pedals_down: KeySet::default(),
+            held: 0,
+            audition_wanted: None,
+            audition_holding: 0,
+            restart_live: false,
+            next_position: None,
+            schedule_changed: false,
+            dropped: 0,
+        }
+    }
 }
 
 impl MidiPlayer {
@@ -84,11 +145,20 @@ impl MidiPlayer {
         self.schedule_changed = true;
     }
 
+    /// Changes how overlapping notes reach the device. The next block releases everything it
+    /// holds and starts again, as after a jump.
+    pub(crate) fn set_mode(&mut self, mode: NoteMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.forget_position();
+        }
+    }
+
     /// Makes the next block release what is held and start again from its position. The
     /// processor was reset, so an auditioned note starts again too.
     pub(crate) fn forget_position(&mut self) {
         self.next_position = None;
-        self.held -= std::mem::take(&mut self.audition_sounding).count_ones() as usize;
+        self.restart_live = true;
     }
 
     /// Sets the notes to sound outside the clips, as `(keys, velocity)`. The next block sends
@@ -103,8 +173,8 @@ impl MidiPlayer {
     }
 
     /// Adds the events of one block to `events`. After a jump, or the first time, it releases
-    /// what is held, then starts the notes and sets the controllers that apply at the new
-    /// position.
+    /// what the clips hold, then starts the notes and sets the controllers that apply at the
+    /// new position.
     pub(crate) fn play(
         &mut self,
         schedule: &MidiSchedule,
@@ -113,11 +183,14 @@ impl MidiPlayer {
     ) {
         let jumped = self.next_position != Some(span.position);
         if jumped {
-            self.release_all(events);
+            self.release_clips(events);
         }
         let catch_up = jumped || self.schedule_changed;
         self.schedule_changed = false;
         self.next_position = Some(span.position + span.frames as u64);
+
+        // Live keys sit at the first frame, so they go before anything later in the block.
+        self.play_audition(span.position, events);
 
         // Controllers go first, so that a note starts with the values set at the same frame.
         if catch_up {
@@ -134,7 +207,7 @@ impl MidiPlayer {
         }
 
         if catch_up {
-            self.chase_notes(schedule, span, events);
+            self.chase_notes(schedule, span, !jumped, events);
         }
         let first = schedule
             .notes
@@ -143,64 +216,58 @@ impl MidiPlayer {
             let Some(offset) = span.offset_of(edge.at) else {
                 break;
             };
+            let source = Source::Clip(edge.note);
             match edge.starts {
                 Some(velocity) => {
-                    self.start_note(offset, edge.channel, edge.key, velocity, events);
+                    // A new schedule can start a note again that is still held.
+                    self.end_source(offset, source, events);
+                    let now = span.position + u64::from(offset);
+                    let key = (edge.channel, edge.key);
+                    self.start(now, offset, source, key, velocity, events);
                 }
-                None => self.end_note(offset, edge.channel, edge.key, events),
+                None => self.end_source(offset, source, events),
             }
         }
-        self.play_audition(events);
     }
 
-    /// Releases every held note and pedal at the start of the block, for a block in which the
-    /// clips do not play.
+    /// Releases every note and pedal of the clips at the start of the block, for a block in
+    /// which they do not play.
     pub(crate) fn silence(&mut self, events: &mut EventBuffer) {
-        self.release_all(events);
+        self.release_clips(events);
         self.next_position = None;
-        self.play_audition(events);
+        self.play_audition(u64::MAX, events);
     }
 
     /// Makes the auditioned keys the ones asked for, on channel 0.
-    fn play_audition(&mut self, events: &mut EventBuffer) {
+    fn play_audition(&mut self, now: u64, events: &mut EventBuffer) {
+        if std::mem::take(&mut self.restart_live) {
+            self.end_where(0, |holder| holder.source == Source::Live, events);
+            self.audition_holding = 0;
+        }
         let (wanted, velocity) = self.audition_wanted.unwrap_or_default();
+        if wanted == self.audition_holding {
+            return;
+        }
         for key in 0..128u8 {
             let bit = 1u128 << key;
-            if self.audition_sounding & bit != 0 && wanted & bit == 0 {
-                self.audition_sounding &= !bit;
-                if self.sounding.contains(0, key) {
-                    // The clip holds the key too, and ends it in its own time.
-                    self.held -= 1;
-                } else {
-                    let off = Event::NoteOff {
-                        offset: 0,
-                        channel: 0,
-                        key,
-                    };
-                    self.release(off, events);
-                }
-            } else if self.audition_sounding & bit == 0 && wanted & bit != 0 {
-                let on = Event::NoteOn {
-                    offset: 0,
-                    channel: 0,
-                    key,
-                    velocity,
-                };
-                if self.push_if_room(on, 1, events) {
-                    self.audition_sounding |= bit;
-                    self.held += 1;
-                }
+            if self.audition_holding & bit != 0 && wanted & bit == 0 {
+                self.audition_holding &= !bit;
+                let released = |holder: &Holder| holder.source == Source::Live && holder.key == key;
+                self.end_where(0, released, events);
+            } else if self.audition_holding & bit == 0
+                && wanted & bit != 0
+                && self.start(now, 0, Source::Live, (0, key), velocity, events)
+            {
+                self.audition_holding |= bit;
             }
         }
     }
 
-    fn release_all(&mut self, events: &mut EventBuffer) {
+    fn release_clips(&mut self, events: &mut EventBuffer) {
         if self.held == 0 {
             return;
         }
-        for (channel, key) in self.sounding.iter() {
-            self.end_note(0, channel, key, events);
-        }
+        self.end_where(0, |holder| holder.source != Source::Live, events);
         for (channel, pedal) in self.pedals_down.iter() {
             self.lift_pedal(0, channel, pedal, 0, events);
         }
@@ -233,67 +300,220 @@ impl MidiPlayer {
         }
     }
 
-    /// Makes the held notes the ones that cover the start of the block.
-    fn chase_notes(&mut self, schedule: &MidiSchedule, span: BlockSpan, events: &mut EventBuffer) {
+    /// Makes the clips' held notes the ones that cover the start of the block. After an edit, a
+    /// held note stays down when the schedule still has a note for it: the same one, or else
+    /// another on its key.
+    fn chase_notes(
+        &mut self,
+        schedule: &MidiSchedule,
+        span: BlockSpan,
+        edited: bool,
+        events: &mut EventBuffer,
+    ) {
+        self.collect_covering(schedule, span);
+        for holder in &mut self.holders {
+            holder.kept = holder.source == Source::Live;
+        }
+        // The same note first, so that no other takes it.
+        self.keep_holders(|holder, note| holder.source == Source::Clip(note.note));
+        // Then any note on the key, so that splitting a clip restarts nothing.
+        self.keep_holders(|_, _| true);
+        self.end_where(0, |holder| !holder.kept, events);
+
+        // The loudest first: of the notes struck together it sets the velocity.
+        self.covering
+            .sort_unstable_by_key(|note| std::cmp::Reverse(note.velocity));
+        for index in 0..self.covering.len() {
+            let note = self.covering[index];
+            if note.taken {
+                continue;
+            }
+            let source = Source::Clip(note.note);
+            let key = (note.channel, note.key);
+            // A key that still sounds after an edit is not struck again.
+            if edited && self.mode == NoteMode::Held && self.join(source, key) {
+                continue;
+            }
+            // A drum hit started late would be a hit at the wrong time.
+            if !schedule.one_shot {
+                self.start(span.position, 0, source, key, note.velocity, events);
+            }
+        }
+    }
+
+    /// Lists the notes of the schedule that cover the start of the block.
+    fn collect_covering(&mut self, schedule: &MidiSchedule, span: BlockSpan) {
         // Notes that end exactly here no longer cover it.
         let before = schedule.notes.partition_point(|edge| {
             let at = edge.at + span.delay;
             at < span.position || (at == span.position && edge.starts.is_none())
         });
-        let mut seen = KeySet::default();
-        for edge in schedule.notes[..before].iter().rev() {
-            if !seen.insert(edge.channel, edge.key) {
-                continue;
-            }
-            let is_sounding = self.sounding.contains(edge.channel, edge.key);
+        self.covering.clear();
+        for edge in &schedule.notes[..before] {
             match edge.starts {
-                Some(velocity) if !is_sounding && !schedule.one_shot => {
-                    self.start_note(0, edge.channel, edge.key, velocity, events);
+                Some(velocity) if self.covering.len() < MAX_HOLDERS => {
+                    self.covering.push(Covering {
+                        note: edge.note,
+                        channel: edge.channel,
+                        key: edge.key,
+                        velocity,
+                        taken: false,
+                    });
                 }
-                Some(_) => {}
-                None => self.end_note(0, edge.channel, edge.key, events),
-            }
-        }
-        for (channel, key) in self.sounding.iter() {
-            if !seen.contains(channel, key) {
-                self.end_note(0, channel, key, events);
+                Some(_) => self.dropped += 1,
+                None => {
+                    let ended = self.covering.iter().position(|note| note.note == edge.note);
+                    if let Some(index) = ended {
+                        self.covering.swap_remove(index);
+                    }
+                }
             }
         }
     }
 
-    fn start_note(
+    /// Gives each clip holder that is not kept yet a covering note on its key that `matches`.
+    fn keep_holders(&mut self, matches: impl Fn(&Holder, &Covering) -> bool) {
+        for holder in self.holders.iter_mut().filter(|holder| !holder.kept) {
+            let found = self.covering.iter_mut().find(|note| {
+                !note.taken
+                    && (note.channel, note.key) == (holder.channel, holder.key)
+                    && matches(holder, note)
+            });
+            if let Some(note) = found {
+                note.taken = true;
+                holder.source = Source::Clip(note.note);
+                holder.kept = true;
+            }
+        }
+    }
+
+    /// Adds a holder to a key that already sounds, without striking it. Returns whether the key
+    /// did.
+    fn join(&mut self, source: Source, (channel, key): (u8, u8)) -> bool {
+        let Some(mut holder) = self.holder_on(channel, key) else {
+            return false;
+        };
+        if self.holders.len() < MAX_HOLDERS {
+            holder.source = source;
+            self.holders.push(holder);
+        } else {
+            self.dropped += 1;
+        }
+        true
+    }
+
+    fn holder_on(&self, channel: u8, key: u8) -> Option<Holder> {
+        self.holders
+            .iter()
+            .find(|holder| (holder.channel, holder.key) == (channel, key))
+            .copied()
+    }
+
+    /// Starts `source` holding a key. Returns whether it holds it now.
+    fn start(
         &mut self,
+        now: u64,
         offset: u32,
-        channel: u8,
-        key: u8,
+        source: Source,
+        (channel, key): (u8, u8),
         velocity: u8,
         events: &mut EventBuffer,
-    ) {
-        // A new schedule can start a key again that is still held.
-        self.end_note(offset, channel, key, events);
-        let event = Event::NoteOn {
+    ) -> bool {
+        if self.holders.len() == MAX_HOLDERS {
+            self.dropped += 1;
+            return false;
+        }
+        let sounding = match self.mode {
+            NoteMode::Held => self.holder_on(channel, key),
+            NoteMode::Layered => None,
+        };
+        if let Some(mut holder) = sounding
+            && holder.struck == now
+        {
+            holder.source = source;
+            self.holders.push(holder);
+            return true;
+        }
+
+        let id = self.next_id;
+        let on = Event::NoteOn {
             offset,
             channel,
             key,
             velocity,
+            id,
         };
-        if self.push_if_room(event, 1, events) {
-            self.sounding.insert(channel, key);
-            self.held += 1;
+        match sounding {
+            Some(old) => {
+                // Struck again: the release and the new note both need a place.
+                if events.free_places() <= self.held + 1 {
+                    self.dropped += 1;
+                    return false;
+                }
+                let off = Event::NoteOff {
+                    offset,
+                    channel,
+                    key,
+                    id: old.id,
+                };
+                self.release(off, events);
+                if !self.push_if_room(on, 1, events) {
+                    return false;
+                }
+                for holder in self.holders.iter_mut().filter(|held| held.id == old.id) {
+                    holder.id = id;
+                    holder.struck = now;
+                }
+            }
+            None => {
+                if !self.push_if_room(on, 1, events) {
+                    return false;
+                }
+            }
+        }
+        self.next_id = id.next();
+        self.held += 1;
+        self.holders.push(Holder {
+            source,
+            channel,
+            key,
+            id,
+            struck: now,
+            kept: true,
+        });
+        true
+    }
+
+    /// Ends the note of `source`, if the device holds it.
+    fn end_source(&mut self, offset: u32, source: Source, events: &mut EventBuffer) {
+        if let Some(index) = self.holders.iter().position(|held| held.source == source) {
+            self.end_holder(offset, index, events);
         }
     }
 
-    /// Ends a note if the device holds it.
-    fn end_note(&mut self, offset: u32, channel: u8, key: u8, events: &mut EventBuffer) {
-        if !self.sounding.contains(channel, key) {
+    fn end_where(&mut self, offset: u32, ends: impl Fn(&Holder) -> bool, events: &mut EventBuffer) {
+        let mut index = 0;
+        while index < self.holders.len() {
+            if ends(&self.holders[index]) {
+                self.end_holder(offset, index, events);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Takes a holder away, and releases its note when it was the last one.
+    fn end_holder(&mut self, offset: u32, index: usize, events: &mut EventBuffer) {
+        let holder = self.holders.remove(index);
+        if self.holders.iter().any(|held| held.id == holder.id) {
             return;
         }
-        self.sounding.remove(channel, key);
         self.release(
             Event::NoteOff {
                 offset,
-                channel,
-                key,
+                channel: holder.channel,
+                key: holder.key,
+                id: holder.id,
             },
             events,
         );

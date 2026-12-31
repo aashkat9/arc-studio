@@ -7,6 +7,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 mod user;
+pub(crate) use user::create_numbered;
 
 pub(crate) use sample::check_length;
 

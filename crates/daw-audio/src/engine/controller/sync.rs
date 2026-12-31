@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use daw_dsp::{AudioProcessor, create_processor};
-use daw_model::{DeviceId, ParamId, ProjectState, StockDevice, TempoMap, TrackId, set_param};
+use daw_model::{
+    DeviceId, NoteSupport, ParamId, ProjectState, StockDevice, TempoMap, TrackId, set_param,
+};
 use rtrb::{Consumer, RingBuffer};
 
 use super::{EngineController, PluginNode};
@@ -25,6 +27,8 @@ pub(super) struct PluginNodes {
     /// Plugins whose node the next sync takes out.
     withdrawn: BTreeSet<DeviceId>,
     pub(super) custom_factory: Option<BoxedFactory>,
+    /// What plugins said about notes after their node was made.
+    note_support: BTreeMap<DeviceId, NoteSupport>,
 }
 
 /// What the last sync that was queued produced: the control side's picture of the engine.
@@ -61,7 +65,16 @@ impl EngineController {
     /// [`EngineController::sync`].
     pub fn offer_plugin_node(&mut self, device: DeviceId, node: PluginNode) {
         self.nodes.withdrawn.remove(&device);
+        // The new node is asked again.
+        self.nodes.note_support.remove(&device);
         self.nodes.offered.insert(device, node);
+    }
+
+    /// A plugin changed what it says it can do with notes. The next
+    /// [`EngineController::maintain`] makes the engine follow.
+    pub fn note_plugin_support(&mut self, device: DeviceId, support: NoteSupport) {
+        self.nodes.note_support.insert(device, support);
+        self.needs_resync = true;
     }
 
     /// Takes a third-party device's node out with the next [`EngineController::sync`]. It is
@@ -88,8 +101,14 @@ impl EngineController {
             let values = PluginValues {
                 generation: node.generation,
                 params: node.params.clone(),
+                note_support: node.processor.note_support(),
             };
             plugins.insert(*device, values);
+        }
+        for (device, support) in &self.nodes.note_support {
+            if let Some(values) = plugins.get_mut(device) {
+                values.note_support = *support;
+            }
         }
         plugins
     }
@@ -176,6 +195,8 @@ impl EngineController {
         // What is left was offered for a device the project no longer has.
         self.nodes.offered.clear();
         self.nodes.withdrawn.clear();
+        // The mirror holds them now.
+        self.nodes.note_support.clear();
 
         for device in removed {
             self.spectra.remove(device);

@@ -4,16 +4,18 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use common::{SAMPLE_RATE, TestProject, cc, note};
-use daw_audio::{compile, offline_config};
+use daw_audio::{PluginNode, QueueSizes, compile, engine_pair, offline_config};
 use daw_dsp::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext, create_processor};
 use daw_model::{
-    DrumParam, EQ_BAND_COUNT, EqParam, GainParam, GainParams, OutputTarget, ParamId,
-    ParametricEqParams, StockDevice, SynthParam, SynthParams,
+    DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DrumParam, EQ_BAND_COUNT, EqParam,
+    ExternalDevice, GainParam, GainParams, NoteSupport, OutputTarget, ParamId, ParametricEqParams,
+    PluginFormat, PluginStateRef, StockDevice, SynthParam, SynthParams,
 };
 use daw_test_plugins::{TestPlugins, both_formats};
 
@@ -410,6 +412,7 @@ fn a_graph_with_plugin_nodes_does_not_allocate(plugins: &TestPlugins) {
             state: PluginStateRef::default(),
             params: Default::default(),
             pinned_params: Vec::new(),
+            overlapping_notes: None,
         };
         project.state.devices.insert(
             id,
@@ -468,6 +471,8 @@ fn auditioning_does_not_allocate() {
     let mut project = TestProject::new();
     let track = project.add_track(OutputTarget::Master);
     project.add_device(track, StockDevice::Synth(SynthParams::default()));
+    // The clip holds the previewed key for the whole test.
+    project.place_midi(track, &[note(0, 7_680, 60)], &[], 0, 7_680);
     let (mut controller, mut engine) =
         engine_pair(offline_config(SAMPLE_RATE), 44_100, QueueSizes::default()).unwrap();
     controller.sync(&project.state, &project.assets).unwrap();
@@ -483,6 +488,11 @@ fn auditioning_does_not_allocate() {
             })),
             50 | 300 => controller.audition(None),
             150 => controller.play(),
+            240 => controller.audition(Some(AuditionNote {
+                track,
+                pitch: 60,
+                velocity: 100,
+            })),
             220 => {
                 project.add_track(OutputTarget::Master);
                 controller.sync(&project.state, &project.assets).unwrap();
@@ -527,6 +537,7 @@ fn flushing_and_swapping_plugins_does_not_allocate(plugins: &TestPlugins) {
         state: PluginStateRef::default(),
         params: Default::default(),
         pinned_params: Vec::new(),
+        overlapping_notes: None,
     };
     project.state.devices.insert(
         device,
@@ -588,3 +599,96 @@ both_formats!(
     a_graph_with_plugin_nodes_does_not_allocate,
     flushing_and_swapping_plugins_does_not_allocate,
 );
+
+/// Takes notes and makes no sound, as an instrument that matches notes by ID.
+struct NoteSink;
+
+impl AudioProcessor for NoteSink {
+    fn prepare(&mut self, _config: ProcessConfig) {}
+
+    fn reset(&mut self) {}
+
+    fn receives_midi(&self) -> bool {
+        true
+    }
+
+    fn note_support(&self) -> NoteSupport {
+        NoteSupport::Ids
+    }
+
+    fn process(&mut self, _ctx: &mut ProcessContext, _buffers: &mut AudioBuffers) {}
+}
+
+/// More overlapping notes than the list holds, live keys on top, and both mode changes while
+/// they sound.
+#[test]
+fn a_full_note_list_and_a_mode_change_do_not_allocate() {
+    let mut project = TestProject::new();
+    let track = project.add_track(OutputTarget::Master);
+    let device = DeviceId::new(project.state.allocate_id());
+    let external = ExternalDevice {
+        format: PluginFormat::Clap,
+        plugin_id: "test".to_owned(),
+        plugin_name: "Test".to_owned(),
+        vendor: String::new(),
+        plugin_version: String::new(),
+        category: DeviceCategory::Generator,
+        bundle_hint: None,
+        state: PluginStateRef::default(),
+        params: Default::default(),
+        pinned_params: Vec::new(),
+        overlapping_notes: Some(true),
+    };
+    project.state.devices.insert(
+        device,
+        DeviceInstance {
+            id: device,
+            name: "plugin".to_owned(),
+            bypassed: false,
+            kind: DeviceKind::External(external),
+        },
+    );
+    let chain = &mut project.state.tracks.get_mut(&track).unwrap().device_chain;
+    chain.push(device);
+    let notes: Vec<_> = (0..600)
+        .map(|i| note(i, 2_000, (i % 4) as u8 + 60))
+        .collect();
+    project.place_midi(track, &notes, &[cc(0, 64, 127)], 0, 7_680);
+
+    let (mut controller, mut engine) = engine_pair(
+        offline_config(SAMPLE_RATE),
+        SAMPLE_RATE,
+        QueueSizes::default(),
+    )
+    .unwrap();
+    let node = PluginNode {
+        processor: Box::new(NoteSink),
+        generation: 1,
+        params: BTreeMap::new(),
+    };
+    controller.offer_plugin_node(device, node);
+    controller.sync(&project.state, &project.assets).unwrap();
+    controller.play();
+    let mut output = vec![0.0_f32; BLOCK_FRAMES * 2];
+
+    for call in 0..400_usize {
+        match call {
+            50 => controller.hold_keys(track, 0b111 << 60, 100),
+            100 | 300 => controller.hold_keys(track, 0, 100),
+            150 | 250 => {
+                let kind = &mut project.state.devices.get_mut(&device).unwrap().kind;
+                let DeviceKind::External(external) = kind else {
+                    unreachable!("the device is a plugin");
+                };
+                external.overlapping_notes = Some(call == 250);
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
+            200 => controller.hold_keys(track, 0b1 << 62, 100),
+            _ => {}
+        }
+        controller
+            .maintain(&project.state, &project.assets)
+            .unwrap();
+        assert_no_alloc(|| engine.fill(&mut output, 2));
+    }
+}

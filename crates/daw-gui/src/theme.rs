@@ -139,6 +139,7 @@ pub enum Icon {
     FolderPlus,
     FilePlus,
     FolderInput,
+    Info,
 }
 
 impl Icon {
@@ -163,6 +164,7 @@ impl Icon {
             Icon::PanelLeft => '\u{e12a}',
             Icon::PanelRight => '\u{e431}',
             Icon::Check => '\u{e06c}',
+            Icon::Info => '\u{e0f9}',
             Icon::ChevronLeft => '\u{e06e}',
             Icon::ChevronRight => '\u{e06f}',
             Icon::ChevronDown => '\u{e06d}',
@@ -210,12 +212,16 @@ pub fn card(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
 }
 
 /// A box with a fixed corner radius and no outline.
-pub fn rounded(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+pub fn rounded(
+    color: Color,
+    radius: impl Into<border::Radius>,
+) -> impl Fn(&Theme) -> container::Style {
+    let radius = radius.into();
     move |_| container::Style {
         background: Some(Background::Color(color)),
         text_color: Some(TEXT),
         border: Border {
-            radius: radius.into(),
+            radius,
             ..Border::default()
         },
         ..container::Style::default()

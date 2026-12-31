@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.1.1). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.2.0). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -41,7 +41,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 
 What's done and what's planned is in the [roadmap](docs/roadmap.md).
 
-Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one.
+Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 and 0.1.1 open in newer builds, which keep a copy of the original before first changing the file.
 
 ## Install
 
@@ -95,6 +95,7 @@ arc -p MySong.arc device set 4 drum.36.gain_db -3  # also pan, tune_semitones, c
 arc -p MySong.arc clip import take.wav  # add audio
 arc -p MySong.arc clip import-midi riff.mid  # add MIDI notes
 arc -p MySong.arc note add 3 0 480 60   # add a note to MIDI clip 3
+arc -p MySong.arc note add 3 0 480 48 --part 2  # in part 2; a track's instrument plays part 1
 arc -p MySong.arc render --out mix.wav  # render the mix
 arc -p MySong.arc play                  # play through the sound card
 arc -p MySong.arc play --no-plugins     # play without loading any plugin
@@ -108,6 +109,7 @@ arc -p MySong.arc device insert 1 --clap <plugin-id>  # add a plugin effect
 arc -p MySong.arc device set 5 plugin.0 0.5             # set a plugin parameter
 arc -p MySong.arc device params 5                     # list a device's parameters
 arc -p MySong.arc device state import 5 preset.bin    # load a plugin state file
+arc -p MySong.arc device overlap 5 on    # two notes on one key at once: on, off or auto
 arc -p MySong.arc render --out mix.wav --no-plugins   # render without loading any plugin
 ```
 

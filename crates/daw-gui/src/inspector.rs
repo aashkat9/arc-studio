@@ -6,7 +6,7 @@ use std::fmt;
 use daw_core::{bus_sources, routing_targets, sends_from};
 use daw_model::{
     Clip, ClipId, DeviceCategory, DeviceInstance, DeviceTarget, EditCommand, MonitorMode,
-    OutputTarget, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
+    OutputTarget, PartNumber, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
     bar_beat_sixteenth,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -16,7 +16,7 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::app::{App, Message, MeterKey};
-use crate::dock::device_card::{key_strip, mix};
+use crate::dock::device_card::mix;
 use crate::dock::{DockMessage, clamped_scroll, generator_of, slot_edge};
 use crate::layout;
 use crate::theme::{self, Icon};
@@ -612,7 +612,6 @@ const CHAIN_ROW_GAP: f32 = 4.0;
 const CHAIN_MAX_HEIGHT: f32 = 5.5 * SLOT_HEIGHT + 5.0 * CHAIN_ROW_GAP;
 const CHAIN_FADE: f32 = 24.0;
 const GENERATOR_ROW_HEIGHT: f32 = 24.0;
-const GENERATOR_ROW_KEY_PITCH: f32 = 8.0;
 
 pub fn chain_list_id() -> iced::widget::Id {
     iced::widget::Id::new("inspector-chain")
@@ -700,7 +699,7 @@ fn generator_row<'a>(
         .center(12)
         .style(theme::rounded(theme::TEXT_ON_COLOR, 6.0));
     let content = row![
-        key_strip(color, GENERATOR_ROW_KEY_PITCH),
+        Space::new().width(layout::GENERATOR_EDGE_WIDTH),
         theme::icon(Icon::Piano).color(ink),
         name,
         well,
@@ -833,7 +832,10 @@ fn clip_properties<'a>(state: &ProjectState, clip_id: ClipId, clip: &Clip) -> El
         }
         Clip::Midi(midi) => column![
             property_row("Length", value(format!("{} ticks", midi.length))),
-            property_row("Notes", value(midi.notes.len().to_string())),
+            property_row(
+                "Notes",
+                value(midi.part(PartNumber::FIRST).notes.len().to_string())
+            ),
         ]
         .into(),
         Clip::Empty(empty) => property_row(
