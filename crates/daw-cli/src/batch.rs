@@ -3,6 +3,7 @@
 //! A string value starting with `$` is an alias bound by an earlier entry. To store text that
 //! starts with `$`, double it: `"$$cash"` is stored as `"$cash"`.
 
+use crate::device::dropped_mixer_warning;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -42,7 +43,11 @@ fn run_entry(session: &mut Session, aliases: &mut Aliases, mut entry: Value) -> 
 
     substitute_aliases(&mut entry, aliases)?;
     let command: EditCommand = serde_json::from_value(entry)?;
+    let dropped = dropped_mixer_warning(session.state(), &command);
     let applied = session.apply(command)?;
+    if let Some(warning) = dropped {
+        eprintln!("warning: {warning}");
+    }
 
     match (bind, applied.created) {
         (Some(name), Some(id)) => {

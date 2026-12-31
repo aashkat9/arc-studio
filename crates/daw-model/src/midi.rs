@@ -95,6 +95,12 @@ pub struct PartNumber(NonZeroU16);
 impl PartNumber {
     /// Part 1.
     pub const FIRST: Self = Self(NonZeroU16::MIN);
+
+    /// The part after this one, or `None` after the last.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
 }
 
 impl Default for PartNumber {
@@ -191,6 +197,10 @@ impl MidiNote {
 pub struct AuditionNote {
     /// The instrument track that plays it.
     pub track: TrackId,
+    /// The part it stands for: the instruments that play this part sound it. Part 1 when left
+    /// out.
+    #[serde(default)]
+    pub part: PartNumber,
     /// The MIDI key, 0 to 127.
     pub pitch: u8,
     /// How hard the key is struck, 1 to 127.

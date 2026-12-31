@@ -846,7 +846,7 @@ mod drum_tests {
     #[test]
     fn a_kit_survives_a_tagged_command() {
         let command = EditCommand::GeneratorReplace {
-            track: crate::TrackId::new(1),
+            target: crate::DeviceTarget::Track(crate::TrackId::new(1)),
             device: DeviceKind::Stock(kit()),
         };
         let json = serde_json::to_string(&command).unwrap();

@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use daw_model::{
-    AuditionNote, ClipId, EditCommand, MidiClip, MidiNote, NoteId, PartNumber, PlacementId,
+    AuditionNote, ClipId, EditCommand, MidiNote, MidiPart, NoteId, PartNumber, PlacementId,
     RuntimeAction, Tick, TrackId, loops,
 };
 
-use super::{PianoRollMessage, grid_height, max_scroll_y, shown_clip};
+use super::{PianoRollMessage, first_part, grid_height, max_scroll_y, shown_clip};
 use crate::app::{App, ClipFade, ClipFadeKind};
 use crate::dock::DockTab;
 use crate::piano_roll_math::{grown_end, moved_notes, resized_notes, snap_clip_tick};
@@ -141,10 +141,10 @@ impl App {
         true
     }
 
-    /// The shown clip and its ID.
-    fn edited_clip(&self) -> Option<(ClipId, &MidiClip)> {
+    /// The ID of the shown clip, and the part of it being edited.
+    fn edited_part(&self) -> Option<(ClipId, &MidiPart)> {
         let shown = shown_clip(self)?;
-        Some((shown.clip_id, shown.clip))
+        Some((shown.clip_id, shown.contents()))
     }
 
     /// One edit of the open press. The first one opens the undo step, under `label`.
@@ -159,6 +159,7 @@ impl App {
             return;
         };
         let (placement, track, clip) = (shown.placement, shown.track, shown.clip_id);
+        let part = shown.part;
         let loop_end = shown.looped().then_some(shown.clip.length.0);
         let note = MidiNote {
             start: Tick(tick),
@@ -171,7 +172,7 @@ impl App {
             Some(end) => within(note, end),
             None => note,
         };
-        let Some(created) = self.roll_edit("Draw note", add_command(clip, &note)) else {
+        let Some(created) = self.roll_edit("Draw note", add_command(clip, part, &note)) else {
             return;
         };
         let id = NoteId::new(created);
@@ -194,7 +195,7 @@ impl App {
             return;
         };
         let (placement, track) = (shown.placement, shown.track);
-        let Some(note) = shown.clip.part(PartNumber::FIRST).notes.get(&id).copied() else {
+        let Some(note) = shown.contents().notes.get(&id).copied() else {
             return;
         };
         let mut selected = self.view.piano_roll.selected.clone();
@@ -203,7 +204,7 @@ impl App {
         }
         let originals: Vec<(NoteId, MidiNote)> = selected
             .iter()
-            .filter_map(|id| Some((*id, *shown.clip.part(PartNumber::FIRST).notes.get(id)?)))
+            .filter_map(|id| Some((*id, *shown.contents().notes.get(id)?)))
             .collect();
         let held_edge = match edge {
             Some(Edge::End) => note.start.0 + note.length.0,
@@ -273,7 +274,7 @@ impl App {
             };
             let changed: Vec<(NoteId, MidiNote)> = next
                 .iter()
-                .filter(|(id, note)| shown.clip.part(PartNumber::FIRST).notes.get(id) != Some(note))
+                .filter(|(id, note)| shown.contents().notes.get(id) != Some(note))
                 .copied()
                 .collect();
             for (id, note) in changed {
@@ -301,8 +302,12 @@ impl App {
     fn copy_and_drag(&mut self, clip: ClipId, drag: &mut NoteDrag, next: &[(NoteId, MidiNote)]) {
         let mut originals = Vec::with_capacity(next.len());
         let mut grabbed = drag.grabbed;
+        let Some(part) = shown_clip(self).map(|shown| shown.part) else {
+            return;
+        };
         for ((source, original), (_, wanted)) in drag.originals.iter().zip(next) {
-            let Some(created) = self.roll_edit("Duplicate notes", add_command(clip, wanted)) else {
+            let Some(created) = self.roll_edit("Duplicate notes", add_command(clip, part, wanted))
+            else {
                 continue;
             };
             let copy = NoteId::new(created);
@@ -320,17 +325,17 @@ impl App {
     }
 
     fn erase_notes(&mut self, notes: &[NoteId]) {
-        let Some((clip, midi)) = self.edited_clip() else {
+        let Some((clip, part)) = self.edited_part() else {
             return;
         };
         let present: Vec<NoteId> = notes
             .iter()
-            .filter(|id| midi.part(PartNumber::FIRST).notes.contains_key(*id))
+            .filter(|id| part.notes.contains_key(*id))
             .copied()
             .collect();
         let erased: Vec<(NoteId, MidiNote)> = present
             .iter()
-            .filter_map(|id| Some((*id, *midi.part(PartNumber::FIRST).notes.get(id)?)))
+            .filter_map(|id| Some((*id, *part.notes.get(id)?)))
             .collect();
         for (id, note) in erased {
             self.roll_edit(
@@ -345,12 +350,12 @@ impl App {
     }
 
     fn set_velocity(&mut self, notes: &[NoteId], velocity: u8) {
-        let Some((clip, midi)) = self.edited_clip() else {
+        let Some((clip, part)) = self.edited_part() else {
             return;
         };
         let changed: Vec<(NoteId, MidiNote)> = notes
             .iter()
-            .filter_map(|id| Some((*id, *midi.part(PartNumber::FIRST).notes.get(id)?)))
+            .filter_map(|id| Some((*id, *part.notes.get(id)?)))
             .filter(|(_, note)| note.velocity != velocity)
             .collect();
         self.view.piano_roll.next_velocity = velocity;
@@ -381,10 +386,11 @@ impl App {
             return;
         }
         let origin = range.start.0.cast_signed() - offset.cast_signed();
+        let part = clip.part(first_part(state, placement.track));
         let dragged = drag
             .originals
             .iter()
-            .filter_map(|(id, _)| clip.part(PartNumber::FIRST).notes.get(id));
+            .filter_map(|(id, _)| part.notes.get(id));
         let visible_end = (offset + range.length()).min(clip.length.0);
         let Some(end) = grown_end(
             &state.time_signatures,
@@ -481,9 +487,14 @@ impl App {
     }
 
     pub(crate) fn audition(&mut self, track: TrackId, pitch: u8, velocity: u8) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let part = first_part(session.state(), track);
         self.view.piano_roll.audition = Some(pitch);
         self.send_audition(Some(AuditionNote {
             track,
+            part,
             pitch,
             velocity,
         }));
@@ -515,10 +526,10 @@ fn within(note: MidiNote, end: u64) -> MidiNote {
     }
 }
 
-fn add_command(clip: ClipId, note: &MidiNote) -> EditCommand {
+fn add_command(clip: ClipId, part: PartNumber, note: &MidiNote) -> EditCommand {
     EditCommand::MidiNoteAdd {
         clip,
-        part: PartNumber::FIRST,
+        part,
         start: note.start,
         length: note.length,
         pitch: note.pitch,
@@ -547,7 +558,7 @@ mod tests {
 
     use super::*;
     use crate::app::Message;
-    use crate::app::tests::app_with_project;
+    use crate::app::tests::{app_with_project, edit, wrap};
     use crate::dialogs::{Dialog, NewProjectForm};
     use crate::dock::{DockMessage, DockTab};
     use crate::timeline_math::Snap;
@@ -1036,5 +1047,63 @@ mod tests {
 
         assert_eq!(notes(&app, clip), [(BEAT, BEAT, 60, 100)]);
         assert!(app.gesture.is_none());
+    }
+
+    #[test]
+    fn the_roll_edits_the_part_of_the_first_instrument_only() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain) = wrap(&mut app);
+        let track = app.view.selected_track.unwrap();
+        let two: PartNumber = "2".parse().unwrap();
+        let part = Some(two);
+        edit(&mut app, EditCommand::ChainSetPart { chain, part });
+        let tick = Tick(0);
+        send(&mut app, Message::PencilClick { track, tick });
+        let clip = shown_clip(&app).unwrap().clip_id;
+        let other = MidiNote {
+            start: Tick(0),
+            length: Tick(BEAT),
+            pitch: 60,
+            velocity: 90,
+            channel: 0,
+        };
+        edit(&mut app, add_command(clip, PartNumber::FIRST, &other));
+        let note_of = |app: &App, number| -> Vec<(u64, u8, u8)> {
+            let state = app.session.as_ref().unwrap().state();
+            let midi = state.clips[&clip].as_midi().unwrap();
+            let notes = midi.part(number).notes.values();
+            notes
+                .map(|note| (note.start.0, note.pitch, note.velocity))
+                .collect()
+        };
+
+        draw(&mut app, 0, 60);
+        assert_eq!(note_of(&app, two), [(0, 60, 100)]);
+        let shown = shown_clip(&app).unwrap();
+        let drawn = *shown.contents().notes.keys().next().unwrap();
+
+        grab(&mut app, drawn, None, 0, false);
+        drag_to(&mut app, BEAT, 64);
+        roll(&mut app, PianoRollMessage::Released);
+        roll(
+            &mut app,
+            PianoRollMessage::SetVelocity {
+                notes: vec![drawn],
+                velocity: 40,
+            },
+        );
+        roll(&mut app, PianoRollMessage::Released);
+        assert_eq!(note_of(&app, two), [(BEAT, 64, 40)]);
+
+        grab(&mut app, drawn, None, BEAT, true);
+        drag_to(&mut app, 2 * BEAT, 64);
+        roll(&mut app, PianoRollMessage::Released);
+        assert_eq!(note_of(&app, two).len(), 2);
+
+        roll(&mut app, PianoRollMessage::Erase(vec![drawn]));
+        roll(&mut app, PianoRollMessage::Released);
+        assert_eq!(note_of(&app, two), [(2 * BEAT, 64, 40)]);
+        assert_eq!(note_of(&app, PartNumber::FIRST), [(0, 60, 90)]);
     }
 }

@@ -28,6 +28,11 @@ pub fn kind_color(kind: TrackKind) -> Color {
     }
 }
 
+/// The color of an instrument by its place on the track, counted from 0.
+pub fn instrument_color(place: usize) -> Color {
+    INSTRUMENT_PALETTE[place % INSTRUMENT_PALETTE.len()]
+}
+
 /// Every track's color. A bus is grey; the others cycle their own kind's palette in row order.
 pub fn track_colors(state: &ProjectState) -> HashMap<TrackId, Color> {
     let outputs = state

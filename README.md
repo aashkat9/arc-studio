@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.2.0). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.2.1). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -41,7 +41,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 
 What's done and what's planned is in the [roadmap](docs/roadmap.md).
 
-Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 and 0.1.1 open in newer builds, which keep a copy of the original before first changing the file.
+Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 to 0.2.0 open in newer builds, which keep a copy of the original before first changing the file.
 
 ## Install
 
@@ -95,7 +95,10 @@ arc -p MySong.arc device set 4 drum.36.gain_db -3  # also pan, tune_semitones, c
 arc -p MySong.arc clip import take.wav  # add audio
 arc -p MySong.arc clip import-midi riff.mid  # add MIDI notes
 arc -p MySong.arc note add 3 0 480 60   # add a note to MIDI clip 3
-arc -p MySong.arc note add 3 0 480 48 --part 2  # in part 2; a track's instrument plays part 1
+arc -p MySong.arc note add 3 0 480 48 --part 2  # in part 2; a plain instrument plays part 1
+arc -p MySong.arc container wrap 2      # put instrument 2 in a container, so the track can hold more
+arc -p MySong.arc chain add 5 drum-kit --part 2  # a second instrument in container 5, for part 2
+arc -p MySong.arc export-midi 3 riff.mid --track 1  # one .mid track per part, named after track 1's instruments
 arc -p MySong.arc render --out mix.wav  # render the mix
 arc -p MySong.arc play                  # play through the sound card
 arc -p MySong.arc play --no-plugins     # play without loading any plugin

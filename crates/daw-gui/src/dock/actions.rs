@@ -18,7 +18,7 @@ use crate::widgets::effect_slot::SLOT_HEIGHT;
 
 use super::{
     DockMessage, DockTab, GeneratorPicker, PluginPopup, card_width, device_row_id,
-    device_row_scroll, generator_of, rename_device_id,
+    device_row_scroll, generator_of, rename_device_id, replaceable_generator,
 };
 
 /// The device chain of `target`, or `None` when that track no longer exists.
@@ -29,6 +29,10 @@ pub(crate) fn chain_of(state: &ProjectState, target: DeviceTarget) -> Option<&[D
             .get(&track)
             .map(|found| found.device_chain.as_slice()),
         DeviceTarget::Master => Some(state.master.device_chain.as_slice()),
+        DeviceTarget::Chain(chain) => state
+            .chains
+            .get(&chain)
+            .map(|found| found.devices.as_slice()),
     }
 }
 
@@ -356,6 +360,12 @@ impl App {
         let Some(DeviceTarget::Track(track)) = self.view.dock_target else {
             return Task::none();
         };
+        let can_change = self.session.as_ref().is_some_and(|session| {
+            replaceable_generator(session.state(), DeviceTarget::Track(track)).is_some()
+        });
+        if !can_change {
+            return Task::none();
+        }
         self.view.dock_tab = DockTab::Devices;
         self.view.dock_collapsed = false;
         let choice = self.generator_in_use(track).unwrap_or_default();
@@ -425,7 +435,10 @@ impl App {
     }
 
     pub(crate) fn replace_generator(&mut self, track: TrackId, device: DeviceKind) {
-        let applied = self.apply_edit(EditCommand::GeneratorReplace { track, device });
+        let applied = self.apply_edit(EditCommand::GeneratorReplace {
+            target: DeviceTarget::Track(track),
+            device,
+        });
         if let Some(created) = applied.and_then(|applied| applied.created) {
             self.view.selected_device = Some(DeviceId::new(created));
         }
@@ -475,6 +488,7 @@ impl App {
         self.apply_edit(EditCommand::DeviceMove {
             device: slot.device,
             index,
+            target: None,
         });
     }
 
@@ -569,6 +583,7 @@ impl App {
             self.apply_edit(EditCommand::DeviceMove {
                 device: drag.device,
                 index,
+                target: None,
             });
         }
     }

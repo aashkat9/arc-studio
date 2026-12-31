@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use daw_model::{DeviceKind, DrumKit, MidiNote, PartNumber, StockDevice, Tick, TickRange};
+use daw_model::{
+    DeviceKind, DrumKit, MidiNote, ProjectState, StockDevice, Tick, TickRange, TrackId,
+};
 use iced::widget::canvas::{self, Path, Stroke, Text};
 use iced::{Color, Point, Rectangle, Size, Vector};
 
@@ -91,6 +93,20 @@ fn small_text(content: String, position: Point, color: Color) -> Text {
         size: 10.0.into(),
         font: theme::BODY_FONT,
         ..Text::default()
+    }
+}
+
+/// The Drum Kit that is the first instrument of `track`, in containers or not, if it is one.
+fn drum_kit(state: &ProjectState, track: TrackId) -> Option<&DrumKit> {
+    let mut chain = &state.tracks.get(&track)?.device_chain;
+    loop {
+        match &state.devices.get(chain.first()?)?.kind {
+            DeviceKind::Container(container) => {
+                chain = &state.chains.get(container.chains.first()?)?.devices;
+            }
+            DeviceKind::Stock(StockDevice::DrumKit(kit)) => return Some(kit),
+            DeviceKind::Stock(_) | DeviceKind::External(_) => return None,
+        }
     }
 }
 
@@ -260,23 +276,14 @@ impl PianoRoll<'_> {
         }
     }
 
-    /// The Drum Kit that plays the shown track, if one does.
-    fn drum_kit(&self) -> Option<&DrumKit> {
-        let state = self.app.session.as_ref()?.state();
-        let generator = state.tracks.get(&self.shown.track)?.device_chain.first()?;
-        match &state.devices.get(generator)?.kind {
-            DeviceKind::Stock(StockDevice::DrumKit(kit)) => Some(kit),
-            _ => None,
-        }
-    }
-
     fn draw_keyboard(&self, frame: &mut canvas::Frame, axes: &RollAxes) {
         let keys = Rectangle {
             x: 0.0,
             width: KEYS_WIDTH,
             ..grid_area(axes.size)
         };
-        let kit = self.drum_kit();
+        let session = self.app.session.as_ref();
+        let kit = session.and_then(|session| drum_kit(session.state(), self.shown.track));
         frame.with_clip(keys, |frame| {
             for pitch in visible_pitches(axes) {
                 let y = axes.pitch_to_y(pitch);
@@ -328,38 +335,33 @@ impl PianoRoll<'_> {
                 if !shows_unplayed && axes.tick_to_x(played.end) < KEYS_WIDTH {
                     continue;
                 }
-                let notes =
-                    clip.clip
-                        .part(PartNumber::FIRST)
-                        .notes
-                        .iter()
-                        .filter_map(|(id, note)| {
-                            let end = note.start.0 + note.length.0;
-                            let heard = note.start.0 < played.end && end > played.start;
-                            if !heard && !shows_unplayed {
-                                return None;
-                            }
-                            let fill = if selected.contains(id) {
-                                theme::TEXT
-                            } else {
-                                color
-                            };
-                            let alpha = if !heard {
-                                OUTSIDE_NOTE_ALPHA
-                            } else if index > 0 {
-                                REPEAT_NOTE_ALPHA
-                            } else {
-                                1.0
-                            };
-                            // A note that runs past a repeat is cut where the clip starts again.
-                            let mut drawn = *note;
-                            if !shows_unplayed {
-                                let start = note.start.0.max(played.start);
-                                drawn.start = Tick(start);
-                                drawn.length = Tick(end.min(played.end) - start);
-                            }
-                            Some((drawn, Color { a: alpha, ..fill }))
-                        });
+                let notes = clip.contents().notes.iter().filter_map(|(id, note)| {
+                    let end = note.start.0 + note.length.0;
+                    let heard = note.start.0 < played.end && end > played.start;
+                    if !heard && !shows_unplayed {
+                        return None;
+                    }
+                    let fill = if selected.contains(id) {
+                        theme::TEXT
+                    } else {
+                        color
+                    };
+                    let alpha = if !heard {
+                        OUTSIDE_NOTE_ALPHA
+                    } else if index > 0 {
+                        REPEAT_NOTE_ALPHA
+                    } else {
+                        1.0
+                    };
+                    // A note that runs past a repeat is cut where the clip starts again.
+                    let mut drawn = *note;
+                    if !shows_unplayed {
+                        let start = note.start.0.max(played.start);
+                        drawn.start = Tick(start);
+                        drawn.length = Tick(end.min(played.end) - start);
+                    }
+                    Some((drawn, Color { a: alpha, ..fill }))
+                });
                 self.draw_note_blocks(frame, &axes, notes.clone());
                 self.draw_stems(frame, &axes, notes);
             }
@@ -547,9 +549,10 @@ impl PianoRoll<'_> {
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{AssetId, Pad, PadLayer};
+    use daw_model::{AssetId, DeviceTarget, EditCommand, Pad, PadLayer};
 
     use super::*;
+    use crate::app::tests::{app_with_project, edit, wrap};
 
     #[test]
     fn a_row_with_a_pad_takes_its_name_unless_it_is_too_short() {
@@ -576,5 +579,25 @@ mod tests {
         assert_eq!(pad_name(Some(&kit), 37, 14.0), None);
         assert_eq!(pad_name(Some(&kit), 36, 8.0), None);
         assert_eq!(pad_name(None, 36, 14.0), None);
+    }
+
+    #[test]
+    fn the_keys_name_the_pads_of_a_drum_kit_in_a_container() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain) = wrap(&mut app);
+        let track = app.view.selected_track.unwrap();
+        let found = |app: &crate::app::App| {
+            let state = app.session.as_ref().unwrap().state();
+            drum_kit(state, track).is_some()
+        };
+        assert!(!found(&app));
+
+        let replace = EditCommand::GeneratorReplace {
+            target: DeviceTarget::Chain(chain),
+            device: DeviceKind::Stock(StockDevice::DrumKit(DrumKit::default())),
+        };
+        edit(&mut app, replace);
+        assert!(found(&app));
     }
 }

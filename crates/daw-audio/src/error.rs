@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use daw_model::{AssetId, DeviceId, TrackId};
+use daw_model::{AssetId, ChainId, DeviceId, TrackId};
 
 use crate::DecodeError;
 
@@ -29,6 +29,9 @@ pub enum EngineError {
     #[error("track {0} is not in the audio graph")]
     /// The graph has no such track.
     UnknownTrack(TrackId),
+    #[error("chain {0} is not in the running graph")]
+    /// The chain is not in the running graph.
+    UnknownChain(ChainId),
     #[error("a mixer value must be a finite number")]
     /// A value was NaN or infinite.
     NotFinite,

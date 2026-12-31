@@ -4,13 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use daw_dsp::{DrumKitProcessor, PadAudio, ProcessConfig};
-use daw_model::{
-    DeviceId, DeviceKind, DrumKit, ParamId, ProjectState, StockDevice, TrackId, get_param,
-    param_descriptors,
-};
+use daw_model::{DeviceId, DrumKit, ParamId, StockDevice, get_param, param_descriptors};
 
 use super::ProcessorFactory;
-use super::mirror::{Mirror, MirrorSlot, PluginValues, Plugins, PoolDevice, stored_values};
+use super::mirror::{Mirror, MirrorSlot, Plugins, PoolDevice};
 use crate::error::EngineError;
 use crate::graph::{PoolSlot, Schedule, SwapPacket};
 use crate::media::AssetCache;
@@ -19,56 +16,8 @@ use crate::media::AssetCache;
 /// not regrow it every time.
 pub(super) const MIN_GROWN_POOL_SLOTS: usize = 16;
 
-/// The devices that run on each track and then the master, and every device that needs a
-/// processor.
-pub(super) type DeviceChains = (Vec<Vec<DeviceId>>, Wanted);
-
+/// Every device that needs a processor.
 pub(super) type Wanted = BTreeMap<DeviceId, PoolDevice>;
-
-pub(super) fn device_chains(
-    state: &ProjectState,
-    track_ids: &[TrackId],
-    plugins: &Plugins,
-) -> Result<DeviceChains, EngineError> {
-    let mut chains = Vec::with_capacity(track_ids.len() + 1);
-    let mut wanted = BTreeMap::new();
-    for chain in track_ids
-        .iter()
-        .map(|id| &state.tracks[id].device_chain)
-        .chain([&state.master.device_chain])
-    {
-        let mut devices = Vec::new();
-        for device_id in chain {
-            let device = state.devices.get(device_id).ok_or_else(|| {
-                EngineError::InvalidProject(format!("a chain uses missing device {device_id}"))
-            })?;
-            let pool_device = match &device.kind {
-                DeviceKind::Stock(stock) => PoolDevice::Stock(stock.clone()),
-                // Without a node it is left out of the chain, which stands in for it: an
-                // effect passes audio through and a generator is silent.
-                DeviceKind::External(_) => {
-                    let Some(node) = plugins.get(device_id) else {
-                        continue;
-                    };
-                    PoolDevice::Plugin(PluginValues {
-                        generation: node.generation,
-                        params: stored_values(state, *device_id).unwrap_or_default(),
-                        note_support: node.note_support,
-                    })
-                }
-            };
-            // A bypassed device keeps its processor in the pool, so it comes back with its
-            // filter memory and still takes parameter edits, but it is not in any chain.
-            wanted.insert(*device_id, pool_device);
-            if device.bypassed {
-                continue;
-            }
-            devices.push(*device_id);
-        }
-        chains.push(devices);
-    }
-    Ok((chains, wanted))
-}
 
 /// The pool size that holds every used slot. A pool that has to grow at least doubles.
 pub(super) fn grown_pool_size(used: &BTreeSet<usize>, current: usize) -> usize {

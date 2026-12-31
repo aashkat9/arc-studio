@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use daw_core::{check_kit, load_sample};
 use daw_model::{
-    DeviceId, DeviceKind, DrumKit, EditCommand, StockDevice, Tick, TrackId, TrackKind,
+    DeviceId, DeviceKind, DeviceTarget, DrumKit, EditCommand, StockDevice, Tick, TrackId, TrackKind,
 };
 use iced::widget::{Space, container, text};
 use iced::{Element, Padding, Point, Task};
@@ -393,7 +393,10 @@ impl App {
         let kit = DeviceKind::Stock(StockDevice::DrumKit(DrumKit::default()));
         let name = self.free_track_name(kit.default_name());
         if let Some(track) = self.add_track_of(TrackKind::Instrument, name) {
-            self.apply_edit(EditCommand::GeneratorReplace { track, device: kit });
+            self.apply_edit(EditCommand::GeneratorReplace {
+                target: DeviceTarget::Track(track),
+                device: kit,
+            });
             let device = self
                 .session
                 .as_ref()
@@ -481,7 +484,7 @@ mod tests {
             .add_track_of(TrackKind::Instrument, "Drums".to_owned())
             .unwrap();
         app.apply_edit(EditCommand::GeneratorReplace {
-            track,
+            target: DeviceTarget::Track(track),
             device: DeviceKind::Stock(StockDevice::DrumKit(DrumKit::default())),
         });
         (track, state(app).tracks[&track].device_chain[0])

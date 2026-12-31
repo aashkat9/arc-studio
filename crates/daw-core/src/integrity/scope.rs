@@ -1,7 +1,7 @@
 //! What an edit touched, so that only that is checked again.
 
 use crate::error::CoreError;
-use daw_model::{AssetId, ClipId, DeviceId, PlacementId, ProjectState, TrackId};
+use daw_model::{AssetId, ChainId, ClipId, DeviceId, PlacementId, ProjectState, TrackId};
 use imbl::OrdMap;
 use imbl::ordmap::DiffItem;
 
@@ -45,10 +45,12 @@ pub(super) struct Scope {
     pub(super) placements: Selection<PlacementId>,
     pub(super) tracks: Selection<TrackId>,
     pub(super) devices: Selection<DeviceId>,
+    pub(super) chains: Selection<ChainId>,
     /// `track_order` lists every track exactly once.
     pub(super) track_order: bool,
-    /// Every chain lists existing devices, and every device is in exactly one chain.
-    pub(super) chains: bool,
+    /// The walk down every device chain: each device and chain is in exactly one place, and
+    /// the rules of each chain hold.
+    pub(super) device_chains: bool,
     /// Sends, sidechains and the routing cycle check.
     pub(super) routing: bool,
 }
@@ -61,8 +63,9 @@ impl Scope {
             placements: Selection::All,
             tracks: Selection::All,
             devices: Selection::All,
+            chains: Selection::All,
             track_order: true,
-            chains: true,
+            device_chains: true,
             routing: true,
         }
     }
@@ -78,6 +81,11 @@ impl Scope {
         });
         let placements = RegistryChanges::between(&before.placements, &after.placements, |_, _| {});
         let devices = RegistryChanges::between(&before.devices, &after.devices, |_, _| {});
+        let mut chain_shape_changed = false;
+        let chains = RegistryChanges::between(&before.chains, &after.chains, |old, new| {
+            chain_shape_changed |= old.devices != new.devices || old.part != new.part;
+        });
+        let chains_added_or_removed = chains.membership_changed();
         let mut chain_edited = before.master.device_chain != after.master.device_chain;
         let mut output_edited = false;
         let mut kind_changed = false;
@@ -104,7 +112,10 @@ impl Scope {
             // A Drum Kit pad needs its asset.
             devices: pick(assets.removed, devices.touched),
             track_order: tracks_added_or_removed || before.track_order != after.track_order,
-            chains: chain_edited
+            chains: Selection::Only(chains.touched),
+            device_chains: chain_edited
+                || chain_shape_changed
+                || chains_added_or_removed
                 || kind_changed
                 || tracks_added_or_removed
                 || devices_added_or_removed

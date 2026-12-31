@@ -6,7 +6,7 @@ use std::fmt;
 use daw_core::{bus_sources, routing_targets, sends_from};
 use daw_model::{
     Clip, ClipId, DeviceCategory, DeviceInstance, DeviceTarget, EditCommand, MonitorMode,
-    OutputTarget, PartNumber, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
+    OutputTarget, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
     bar_beat_sixteenth,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -834,7 +834,13 @@ fn clip_properties<'a>(state: &ProjectState, clip_id: ClipId, clip: &Clip) -> El
             property_row("Length", value(format!("{} ticks", midi.length))),
             property_row(
                 "Notes",
-                value(midi.part(PartNumber::FIRST).notes.len().to_string())
+                value(
+                    midi.parts
+                        .values()
+                        .map(|part| part.notes.len())
+                        .sum::<usize>()
+                        .to_string()
+                )
             ),
         ]
         .into(),

@@ -1,26 +1,31 @@
 //! What each track plays: its audio clip regions and MIDI.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use daw_math::db_to_gain;
 use daw_model::{ProjectState, TrackId, frames_to_project_samples, tick_to_sample};
 
+use super::pieces::Pieces;
 use crate::error::EngineError;
-use crate::graph::{ClipRegion, MidiSchedule, Node};
+use crate::graph::{ClipRegion, MidiSchedule, Node, NodeOwner};
 use crate::media::AssetCache;
 use crate::media::stream::StreamRegion;
 
-/// Gives every track node its clip regions and MIDI. Returns where the last one ends.
+/// Gives the first piece of every track its clip regions, and all its pieces the MIDI of the
+/// parts they play. Returns where the last clip ends.
 pub(super) fn set_regions(
     state: &ProjectState,
     assets: &AssetCache,
     track_ids: &[TrackId],
+    pieces: &Pieces,
     in_latency: &[u32],
     nodes: &mut [Node],
     stream_regions: &mut Vec<StreamRegion>,
 ) -> Result<u64, EngineError> {
     let mut length_samples = 0;
-    for (node_index, track_id) in track_ids.iter().enumerate() {
+    for track_id in track_ids {
+        let node_index = pieces.first[&NodeOwner::Track(*track_id)];
         let (regions, end) = build_regions(
             state,
             assets,
@@ -34,9 +39,21 @@ pub(super) fn set_regions(
             .max()
             .unwrap_or(0);
         nodes[node_index].regions = regions;
-        let (midi, midi_end) = MidiSchedule::build(state, *track_id);
-        nodes[node_index].midi = midi;
-        length_samples = length_samples.max(end).max(midi_end);
+        length_samples = length_samples.max(end);
+    }
+
+    // Pieces of a track that play the same parts share one schedule.
+    let mut schedules = BTreeMap::new();
+    for (node, piece) in nodes.iter_mut().zip(&pieces.list) {
+        let Some(track) = piece.track else {
+            continue;
+        };
+        let midi = schedules.entry((track, &*piece.parts)).or_insert_with(|| {
+            let (midi, end) = MidiSchedule::build(state, track, &piece.parts);
+            length_samples = length_samples.max(end);
+            Arc::new(midi)
+        });
+        node.midi = Arc::clone(midi);
     }
     Ok(length_samples)
 }

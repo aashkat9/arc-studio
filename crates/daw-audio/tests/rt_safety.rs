@@ -483,6 +483,7 @@ fn auditioning_does_not_allocate() {
         match call {
             10 | 200 => controller.audition(Some(AuditionNote {
                 track,
+                part: Default::default(),
                 pitch: 60,
                 velocity: 100,
             })),
@@ -490,6 +491,7 @@ fn auditioning_does_not_allocate() {
             150 => controller.play(),
             240 => controller.audition(Some(AuditionNote {
                 track,
+                part: Default::default(),
                 pitch: 60,
                 velocity: 100,
             })),
@@ -673,8 +675,8 @@ fn a_full_note_list_and_a_mode_change_do_not_allocate() {
 
     for call in 0..400_usize {
         match call {
-            50 => controller.hold_keys(track, 0b111 << 60, 100),
-            100 | 300 => controller.hold_keys(track, 0, 100),
+            50 => controller.hold_keys(track, Default::default(), 0b111 << 60, 100),
+            100 | 300 => controller.hold_keys(track, Default::default(), 0, 100),
             150 | 250 => {
                 let kind = &mut project.state.devices.get_mut(&device).unwrap().kind;
                 let DeviceKind::External(external) = kind else {
@@ -683,7 +685,7 @@ fn a_full_note_list_and_a_mode_change_do_not_allocate() {
                 external.overlapping_notes = Some(call == 250);
                 controller.sync(&project.state, &project.assets).unwrap();
             }
-            200 => controller.hold_keys(track, 0b1 << 62, 100),
+            200 => controller.hold_keys(track, Default::default(), 0b1 << 62, 100),
             _ => {}
         }
         controller
@@ -691,4 +693,147 @@ fn a_full_note_list_and_a_mode_change_do_not_allocate() {
             .unwrap();
         assert_no_alloc(|| engine.fill(&mut output, 2));
     }
+}
+
+#[test]
+fn containers_play_and_change_without_allocating() {
+    use daw_audio::{QueueSizes, engine_pair};
+    use daw_model::{DeviceTarget, NoteId, PartNumber};
+
+    let gain = || StockDevice::Gain(GainParams::default());
+    let mut project = TestProject::new();
+    let bus = project.add_track(OutputTarget::Master);
+    let audio = project.add_track(OutputTarget::Bus(bus));
+    let keys = project.add_track(OutputTarget::Bus(bus));
+    project.add_send(audio, bus, true);
+    let on_audio = DeviceTarget::Track(audio);
+    for _ in 0..3 {
+        project.add_device(audio, gain());
+    }
+    project.add_device(keys, StockDevice::Synth(SynthParams::default()));
+    project.add_device(keys, gain());
+    project.add_device_to(DeviceTarget::Master, gain());
+    project.wrap(DeviceTarget::Master, 0..1);
+    let (layers, _) = project.wrap(DeviceTarget::Track(keys), 0..1);
+    let second = project.add_chain(layers);
+    let synth = StockDevice::Synth(SynthParams::default());
+    project.add_device_to(DeviceTarget::Chain(second), synth);
+    let second_part = "2".parse().unwrap();
+    project.chain(second).part = Some(second_part);
+    project.wrap(DeviceTarget::Chain(second), 0..1);
+    // A chain with latency, so the others get delay lines.
+    let (parallel, dry) = project.wrap(on_audio, 0..1);
+    let wet = project.add_chain(parallel);
+    let eq = StockDevice::ParametricEq(ParametricEqParams::default());
+    project.add_device_to(DeviceTarget::Chain(wet), eq);
+    let frames = BLOCK_FRAMES * BLOCKS;
+    project.place_audio(audio, sine(frames), 0, 100_000);
+    let notes: Vec<_> = (0..2_000)
+        .map(|i| note(i * 7, 50, (i % 128) as u8))
+        .collect();
+    let clip = project.place_midi(keys, &notes, &[], 0, 14_000);
+    let ids: Vec<_> = (0..500)
+        .map(|_| NoteId::new(project.state.allocate_id()))
+        .collect();
+    project.midi_clip(clip).edit_part(second_part, |part| {
+        let notes = (0..).map(|i| note(i * 28, 100, 40 + (i % 40) as u8));
+        part.notes.extend(ids.into_iter().zip(notes));
+    });
+
+    let (mut controller, mut engine) = engine_pair(
+        offline_config(SAMPLE_RATE),
+        SAMPLE_RATE,
+        QueueSizes::default(),
+    )
+    .unwrap();
+    controller.set_processor_factory(|device| match device {
+        StockDevice::ParametricEq(_) => Box::new(Late),
+        other => create_processor(other, None),
+    });
+    controller.sync(&project.state, &project.assets).unwrap();
+    controller.play();
+    let mut output = vec![0.0_f32; 256 * 2];
+    let mut wrapped = None;
+    let mut peak = 0.0_f32;
+
+    for call in 0..1_000_usize {
+        let changes_graph = match call % 100 {
+            10 => {
+                // The last device, so the track's fader moves to a new piece.
+                wrapped = Some(project.wrap(on_audio, 2..3));
+                true
+            }
+            20 => {
+                let (_, chain) = wrapped.unwrap();
+                project.wrap(DeviceTarget::Chain(chain), 0..1);
+                true
+            }
+            30 | 40 => {
+                project.state.devices.get_mut(&parallel).unwrap().bypassed ^= true;
+                true
+            }
+            50 | 60 => {
+                project.chain(second).mute ^= true;
+                true
+            }
+            // Both layers play one part, and then their own again.
+            65 | 68 => {
+                let own = project.chain(second).part == Some(second_part);
+                let part = if own { PartNumber::FIRST } else { second_part };
+                project.chain(second).part = Some(part);
+                true
+            }
+            70 => {
+                controller.set_chain_mixer(dry, -((call % 30) as f32), 0.5);
+                controller.set_track_mixer(audio, -3.0, 0.2);
+                false
+            }
+            80 => {
+                let (_, chain) = wrapped.unwrap();
+                let nested = project.chain(chain).devices[0];
+                project.unwrap(DeviceTarget::Chain(chain), nested);
+                true
+            }
+            90 => {
+                let (container, _) = wrapped.take().unwrap();
+                project.unwrap(on_audio, container);
+                true
+            }
+            95 => {
+                controller.hold_keys(keys, second_part, 1 << 60, 100);
+                false
+            }
+            99 => {
+                controller.hold_keys(keys, second_part, 0, 0);
+                false
+            }
+            _ => false,
+        };
+        if changes_graph {
+            controller.sync(&project.state, &project.assets).unwrap();
+        }
+        controller
+            .maintain(&project.state, &project.assets)
+            .unwrap();
+
+        assert_no_alloc(|| engine.fill(&mut output, 2));
+        peak = output.iter().fold(peak, |peak, sample| {
+            assert!(sample.is_finite());
+            peak.max(sample.abs())
+        });
+    }
+
+    assert!(peak > 0.0);
+}
+
+/// Reports latency, so the paths beside it are delayed.
+struct Late;
+
+impl AudioProcessor for Late {
+    fn prepare(&mut self, _config: ProcessConfig) {}
+    fn reset(&mut self) {}
+    fn latency_samples(&self) -> u32 {
+        300
+    }
+    fn process(&mut self, _ctx: &mut ProcessContext, _buffers: &mut AudioBuffers) {}
 }

@@ -1,7 +1,12 @@
 use std::fmt::Display;
 use std::io::{self, Write};
 
-use daw_model::{Clip, DeviceId, DeviceKind, Placement, ProjectState, TrackKind};
+use daw_model::{
+    Clip, DeviceCategory, DeviceId, DeviceKind, MidiClip, PartNumber, Placement, ProjectState,
+    TrackKind,
+};
+
+use crate::parts::without_instrument;
 
 /// A short human-readable summary. `daw inspect --json` prints everything.
 pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<()> {
@@ -60,19 +65,22 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
                 "  {id} asset {}  frames {}+{}, {} dB",
                 audio.asset, audio.source_start, audio.source_length, audio.gain_db
             )?,
-            Clip::Midi(midi) => writeln!(
-                out,
-                "  {id} midi  {} ticks, {} notes, {} controller points",
-                midi.length,
-                midi.parts
-                    .values()
-                    .map(|part| part.notes.len())
-                    .sum::<usize>(),
-                midi.parts
-                    .values()
-                    .map(|part| part.controllers.len())
-                    .sum::<usize>()
-            )?,
+            Clip::Midi(midi) => {
+                writeln!(
+                    out,
+                    "  {id} midi  {} ticks, {} notes, {} controller points",
+                    midi.length,
+                    midi.parts
+                        .values()
+                        .map(|part| part.notes.len())
+                        .sum::<usize>(),
+                    midi.parts
+                        .values()
+                        .map(|part| part.controllers.len())
+                        .sum::<usize>()
+                )?;
+                print_parts(out, midi)?;
+            }
             Clip::Empty(empty) => {
                 writeln!(out, "  {id} empty  {} samples", empty.length_samples)?;
             }
@@ -82,12 +90,13 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
     for (id, placement) in &state.placements {
         writeln!(
             out,
-            "  {id} clip {} on track {}  ticks {}..{}{}",
+            "  {id} clip {} on track {}  ticks {}..{}{}{}",
             placement.clip,
             placement.track,
             placement.range.start,
             placement.range.end,
-            offset_note(placement)
+            offset_note(placement),
+            silent_note(state, placement)
         )?;
     }
     writeln!(out, "sends        {}", state.routing.sends.len())?;
@@ -122,9 +131,62 @@ fn print_chain(
             let setting = if allowed { "on" } else { "off" };
             write!(out, " (overlapping notes {setting})")?;
         }
+        if let DeviceKind::Container(container) = &device.kind {
+            let category = match container.category {
+                DeviceCategory::Generator => "instrument",
+                DeviceCategory::Effect => "effect",
+            };
+            write!(out, " {category} container")?;
+        }
         writeln!(out, "{}", flag(device.bypassed, " (bypassed)"))?;
+        let DeviceKind::Container(container) = &device.kind else {
+            continue;
+        };
+        for chain_id in &container.chains {
+            let chain = &state.chains[chain_id];
+            write!(out, "{indent}  chain {chain_id} {:?}  ", chain.name)?;
+            if let Some(part) = chain.part {
+                write!(out, "part {part}, ")?;
+            }
+            writeln!(
+                out,
+                "{} dB, pan {}{}{}",
+                chain.gain_db,
+                chain.pan,
+                flag(chain.mute, ", muted"),
+                flag(chain.solo, ", solo")
+            )?;
+            print_chain(out, state, &format!("{indent}    "), &chain.devices)?;
+        }
     }
     Ok(())
+}
+
+/// One line for each part, for a clip that has more than part 1.
+fn print_parts(out: &mut impl Write, clip: &MidiClip) -> io::Result<()> {
+    if clip.parts.keys().all(|part| *part == PartNumber::FIRST) {
+        return Ok(());
+    }
+    for (number, part) in &clip.parts {
+        writeln!(
+            out,
+            "    part {number}  {} notes, {} controller points",
+            part.notes.len(),
+            part.controllers.len()
+        )?;
+    }
+    Ok(())
+}
+
+/// Names the parts of a placement's clip that nothing on its track plays.
+fn silent_note(state: &ProjectState, placement: &Placement) -> String {
+    let Some(Clip::Midi(clip)) = state.clips.get(&placement.clip) else {
+        return String::new();
+    };
+    without_instrument(state, placement.track, clip)
+        .iter()
+        .map(|part| format!(", no instrument for part {part}"))
+        .collect()
 }
 
 fn offset_note(placement: &Placement) -> String {

@@ -103,6 +103,7 @@ pub fn step(rows: &[Row], choice: InstrumentChoice, by: isize) -> InstrumentChoi
 /// The choice that stands for a generator already on a track.
 pub fn choice_of(kind: &DeviceKind) -> Option<InstrumentChoice> {
     match kind {
+        DeviceKind::Container(_) => None,
         DeviceKind::External(external) => {
             let id = external.plugin_id.clone();
             Some(InstrumentChoice::Plugin(external.format, id))

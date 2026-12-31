@@ -88,12 +88,14 @@ impl Session {
             RuntimeAction::AuditionNote { note: Some(note) } => note.check()?,
             RuntimeAction::HoldKeys {
                 track,
+                part,
                 pitches,
                 velocity,
             } => {
                 for &pitch in pitches {
                     AuditionNote {
                         track: *track,
+                        part: *part,
                         pitch,
                         velocity: *velocity,
                     }
@@ -116,13 +118,14 @@ impl Session {
             RuntimeAction::AuditionNote { note } => controller.audition(*note),
             RuntimeAction::HoldKeys {
                 track,
+                part,
                 pitches,
                 velocity,
             } => {
                 let keys = pitches
                     .iter()
                     .fold(0, |keys, pitch| keys | (1u128 << pitch));
-                controller.hold_keys(*track, keys, *velocity);
+                controller.hold_keys(*track, *part, keys, *velocity);
             }
             RuntimeAction::InspectState
             | RuntimeAction::RenderMixdown { .. }

@@ -3,7 +3,7 @@
 
 #![warn(missing_docs)]
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 /// At or below this level a signal counts as silence. It is also the fader floor.
 pub const SILENCE_DB: f32 = -100.0;
@@ -42,8 +42,22 @@ pub fn gain_to_db(gain: f32) -> f32 {
 /// -3 dB on each side. Values outside the range are limited to it.
 #[must_use]
 pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let (left, right) = constant_power(pan);
+    (left as f32, right as f32)
+}
+
+/// [`pan_gains`] raised by 3 dB: exactly 1.0 on both sides at the centre, and +3 dB on the near
+/// side when panned fully.
+#[must_use]
+pub fn chain_pan_gains(pan: f32) -> (f32, f32) {
+    // Raised before rounding to f32, so that the centre changes no sample.
+    let (left, right) = constant_power(pan);
+    ((left * SQRT_2) as f32, (right * SQRT_2) as f32)
+}
+
+fn constant_power(pan: f32) -> (f64, f64) {
     let angle = f64::midpoint(f64::from(pan.clamp(-1.0, 1.0)), 1.0) * FRAC_PI_2;
-    (angle.cos() as f32, angle.sin() as f32)
+    (angle.cos(), angle.sin())
 }
 
 /// The filter shapes of the parametric EQ.
@@ -199,6 +213,14 @@ mod tests {
             (actual - expected).abs() <= tolerance,
             "expected {expected} ± {tolerance}, got {actual}"
         );
+    }
+
+    #[test]
+    fn a_chain_pan_leaves_the_centre_alone_and_raises_the_near_side() {
+        assert_eq!(chain_pan_gains(0.0), (1.0, 1.0));
+        let (left, right) = chain_pan_gains(-1.0);
+        assert!((gain_to_db(left) - 3.01).abs() < 0.01, "{left}");
+        assert!(right.abs() < 1e-6, "{right}");
     }
 
     #[test]

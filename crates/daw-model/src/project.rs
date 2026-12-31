@@ -8,13 +8,14 @@ use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetId, ClipId, DeviceId, DeviceInstance, MidiClip, ModelError, PlacementId, TempoMap,
-    TickRange, TimeSignature, TimeSignatureMap, TrackId,
+    AssetId, Chain, ChainId, ClipId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind,
+    MidiClip, ModelError, PartNumber, PlacementId, TempoMap, TickRange, TimeSignature,
+    TimeSignatureMap, TrackId,
 };
 
 /// Version written to `project.json`. `daw-core` opens only this version, so bump it whenever
 /// an older file would no longer be valid.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// The sample rate of a new project, in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -51,6 +52,8 @@ pub struct ProjectState {
     pub placements: OrdMap<PlacementId, Placement>,
     /// The devices in every chain.
     pub devices: OrdMap<DeviceId, DeviceInstance>,
+    /// The chains of every container.
+    pub chains: OrdMap<ChainId, Chain>,
     /// The tracks by ID.
     pub tracks: OrdMap<TrackId, Track>,
     /// Display order of `tracks`.
@@ -82,6 +85,7 @@ impl ProjectState {
             clips: OrdMap::new(),
             placements: OrdMap::new(),
             devices: OrdMap::new(),
+            chains: OrdMap::new(),
             tracks: OrdMap::new(),
             track_order: Vec::new(),
             master: MasterTrack::default(),
@@ -100,6 +104,36 @@ impl ProjectState {
             .checked_add(1)
             .expect("the 64-bit id space is never exhausted");
         id
+    }
+
+    /// The parts the instruments of `track` play, in the order of its chains, each once. A
+    /// plain instrument plays part 1, and an audio track plays none. Mute, solo and bypass make
+    /// no difference: they silence the sound, not the notes.
+    #[must_use]
+    pub fn parts_played(&self, track: TrackId) -> Vec<PartNumber> {
+        let Some(track) = self.tracks.get(&track) else {
+            return Vec::new();
+        };
+        if track.kind != TrackKind::Instrument {
+            return Vec::new();
+        }
+        let first = track.device_chain.first();
+        let instrument = first.and_then(|id| self.devices.get(id));
+        let container = match instrument.map(|device| &device.kind) {
+            Some(DeviceKind::Container(found)) if found.category == DeviceCategory::Generator => {
+                found
+            }
+            _ => return vec![PartNumber::FIRST],
+        };
+        let mut parts = Vec::new();
+        for chain in &container.chains {
+            if let Some(part) = self.chains.get(chain).and_then(|chain| chain.part)
+                && !parts.contains(&part)
+            {
+                parts.push(part);
+            }
+        }
+        parts
     }
 }
 
@@ -368,15 +402,20 @@ pub enum DeviceTarget {
     Track(TrackId),
     /// The master's chain.
     Master,
+    /// One chain of a container.
+    Chain(ChainId),
 }
 
 impl FromStr for DeviceTarget {
     type Err = std::num::ParseIntError;
 
-    /// `master`, or a track ID.
+    /// `master`, `chain:` and a chain ID, or a track ID.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text == "master" {
             return Ok(DeviceTarget::Master);
+        }
+        if let Some(chain) = text.strip_prefix("chain:") {
+            return chain.parse().map(DeviceTarget::Chain);
         }
         text.parse().map(DeviceTarget::Track)
     }
@@ -439,7 +478,45 @@ mod tests {
             );
         }
     }
-    use crate::{DeviceKind, GainParams, StockDevice, Tick};
+    use crate::{GainParams, StockDevice, Tick};
+
+    #[test]
+    fn a_track_plays_the_parts_of_its_chains() {
+        let mut state = ProjectState::new(DEFAULT_SAMPLE_RATE, DEFAULT_BPM).unwrap();
+        let track_id = TrackId::new(state.allocate_id());
+        let mut track = Track::new("Keys".to_owned(), OutputTarget::Master);
+        state.tracks.insert(track_id, track.clone());
+        assert_eq!(state.parts_played(track_id), []);
+
+        track.kind = TrackKind::Instrument;
+        state.tracks.insert(track_id, track.clone());
+        assert_eq!(state.parts_played(track_id), [PartNumber::FIRST]);
+
+        let part = |number: &str| number.parse::<PartNumber>().unwrap();
+        let chains = ["3", "1", "3"].map(|number| {
+            let id = ChainId::new(state.allocate_id());
+            let mut chain = Chain::new("chain".to_owned());
+            chain.part = Some(part(number));
+            chain.mute = true;
+            state.chains.insert(id, chain);
+            id
+        });
+        let container = DeviceId::new(state.allocate_id());
+        let kind = DeviceKind::Container(crate::Container {
+            category: DeviceCategory::Generator,
+            chains: chains.to_vec(),
+        });
+        let instance = DeviceInstance {
+            id: container,
+            name: "container".to_owned(),
+            bypassed: false,
+            kind,
+        };
+        state.devices.insert(container, instance);
+        track.device_chain = vec![container];
+        state.tracks.insert(track_id, track);
+        assert_eq!(state.parts_played(track_id), [part("3"), part("1")]);
+    }
 
     #[test]
     fn each_kind_accepts_its_own_clips() {

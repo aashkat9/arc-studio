@@ -5,6 +5,7 @@
 # only real folders, and would add the links.
 /.claude/plans
 /.claude/plan_impl_notes
+/.claude/reviews
 /docs/design
 /docs/design_docs
 /docs/MVP

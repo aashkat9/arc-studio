@@ -74,7 +74,7 @@ fn a_crash_while_loading_disables_the_device_next_time(plugins: &'static TestPlu
     };
     let track = TrackId::new(session.apply(add).unwrap().created.unwrap());
     let generator = EditCommand::GeneratorReplace {
-        track,
+        target: DeviceTarget::Track(track),
         device: test_plugin(plugins, plugins.synth),
     };
     session.apply(generator).unwrap();

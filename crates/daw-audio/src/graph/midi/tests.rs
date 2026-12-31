@@ -22,6 +22,11 @@ fn project() -> (ProjectState, TrackId) {
     (state, track)
 }
 
+fn parts(numbers: &[u16]) -> BTreeSet<PartNumber> {
+    let numbers = numbers.iter().map(|number| number.to_string());
+    numbers.map(|number| number.parse().unwrap()).collect()
+}
+
 fn note(start: u64, length: u64, pitch: u8, velocity: u8) -> MidiNote {
     MidiNote {
         start: Tick(start),
@@ -107,7 +112,7 @@ fn notes_are_cut_to_the_part_of_the_clip_that_plays() {
     ];
     place(&mut state, track, &notes, &[], 1_000..1_200, 100);
 
-    let (schedule, end) = MidiSchedule::build(&state, track);
+    let (schedule, end) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     assert_eq!(end, 1_200 * TICK);
     assert_eq!(
@@ -129,7 +134,7 @@ fn a_clip_shorter_than_its_placement_loops() {
     let notes = [note(0, 100, 60, 1), note(900, 500, 61, 2)];
     place(&mut state, track, &notes, &[], 0..2_500, 0);
 
-    let (schedule, end) = MidiSchedule::build(&state, track);
+    let (schedule, end) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     assert_eq!(end, 2_500 * TICK);
     // A note is cut where the clip starts again.
@@ -155,7 +160,7 @@ fn a_hold_pedal_is_lifted_only_where_a_looped_placement_ends() {
     let (mut state, track) = project();
     place(&mut state, track, &[], &[cc(500, 64, 127)], 0..2_000, 0);
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     let points: Vec<(u64, u8)> = schedule
         .controllers
@@ -171,7 +176,7 @@ fn a_tempo_change_inside_a_clip_moves_the_notes_after_it() {
     state.tempo_map.set(Tick(100), 60.0).unwrap();
     place(&mut state, track, &[note(50, 100, 60, 9)], &[], 0..1_000, 0);
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     // Ticks last twice as long from tick 100 on.
     let times: Vec<u64> = schedule.notes.iter().map(|edge| edge.at).collect();
@@ -190,7 +195,7 @@ fn notes_on_one_key_keep_their_own_ends() {
     ];
     place(&mut state, track, &notes, &[], 0..1_000, 0);
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     assert_eq!(
         edges(&schedule),
@@ -213,7 +218,7 @@ fn controller_points_before_the_window_leave_their_last_value_at_its_start() {
     let points = [cc(0, 7, 10), cc(20, 7, 20), cc(60, 7, 30), cc(150, 7, 40)];
     place(&mut state, track, &[], &points, 0..100, 50);
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     let values: Vec<(u64, u8)> = schedule
         .controllers
@@ -230,7 +235,7 @@ fn a_pedal_left_down_is_lifted_at_the_placement_end() {
     let points = [cc(0, 64, 127), cc(0, 66, 127), cc(10, 66, 0), cc(0, 7, 100)];
     place(&mut state, track, &[], &points, 0..100, 0);
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     let added: Vec<(u64, u8, u8)> = schedule
         .controllers
@@ -247,7 +252,7 @@ fn a_placement_that_follows_keeps_its_own_pedal_value() {
     place(&mut state, track, &[], &[cc(0, 64, 127)], 0..100, 0);
     place(&mut state, track, &[], &[cc(0, 64, 127)], 100..200, 0);
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1]));
 
     let values: Vec<(u64, u8)> = schedule
         .controllers
@@ -290,7 +295,7 @@ fn a_full_buffer_never_loses_a_release() {
     let schedule = MidiSchedule {
         notes,
         controllers,
-        one_shot: false,
+        parts: parts(&[1]),
     };
 
     for frames in [5, 512] {
@@ -301,7 +306,7 @@ fn a_full_buffer_never_loses_a_release() {
             frames,
             delay: 0,
         };
-        player.play(&schedule, span, &mut events);
+        player.play(&schedule, span, false, &mut events);
         let mut starts = 0;
         let mut ends = 0;
         let mut count = |events: &EventBuffer| {
@@ -326,25 +331,54 @@ fn a_full_buffer_never_loses_a_release() {
     }
 }
 
+/// Puts notes and controllers in part 2 of the only clip.
+fn fill_part_two(state: &mut ProjectState, notes: &[MidiNote], controllers: &[MidiController]) {
+    let notes: Vec<_> = notes
+        .iter()
+        .map(|note| (NoteId::new(state.allocate_id()), *note))
+        .collect();
+    let clip = *state.clips.keys().next().unwrap();
+    let Some(Clip::Midi(midi)) = state.clips.get_mut(&clip) else {
+        panic!("not a MIDI clip");
+    };
+    midi.edit_part("2".parse().unwrap(), |part| {
+        part.notes.extend(notes);
+        part.controllers.extend_from_slice(controllers);
+    });
+}
+
 #[test]
-fn only_part_one_plays() {
+fn only_the_parts_asked_for_play() {
     let (mut state, track) = project();
     place(&mut state, track, &[note(0, 100, 60, 9)], &[], 0..1_000, 0);
-    let second = "2".parse().unwrap();
-    for clip in state.clips.clone().keys() {
-        let Some(Clip::Midi(midi)) = state.clips.get_mut(clip) else {
-            continue;
-        };
-        midi.edit_part(second, |part| {
-            part.notes.insert(NoteId::new(99), note(0, 100, 72, 9));
-            part.controllers.push(cc(0, 7, 100));
-        });
-    }
+    fill_part_two(&mut state, &[note(0, 100, 72, 9)], &[cc(0, 7, 100)]);
+    let play = |numbers: &[u16]| {
+        let (schedule, end) = MidiSchedule::build(&state, track, &parts(numbers));
+        assert_eq!(end, 1_000 * TICK, "the clip is as long either way");
+        (edges(&schedule), schedule.controllers.len())
+    };
 
-    let (schedule, _) = MidiSchedule::build(&state, track);
+    assert_eq!(play(&[]), (vec![], 0));
+    assert_eq!(play(&[1]), (vec![(0, 60, 9), (100, 60, 0)], 0));
+    assert_eq!(play(&[2]), (vec![(0, 72, 9), (100, 72, 0)], 1));
+    let both = vec![(0, 60, 9), (0, 72, 9), (100, 60, 0), (100, 72, 0)];
+    assert_eq!(play(&[1, 2]), (both, 1));
+}
 
-    assert_eq!(edges(&schedule), [(0, 60, 9), (100, 60, 0)]);
-    assert!(schedule.controllers.is_empty());
+#[test]
+fn a_pedal_lifted_in_one_part_does_not_hide_one_left_down_in_another() {
+    let (mut state, track) = project();
+    place(&mut state, track, &[], &[cc(500, 64, 127)], 0..1_000, 0);
+    fill_part_two(&mut state, &[], &[cc(100, 64, 0)]);
+
+    let (schedule, _) = MidiSchedule::build(&state, track, &parts(&[1, 2]));
+
+    let points: Vec<_> = schedule
+        .controllers
+        .iter()
+        .map(|point| (point.at / TICK, point.value))
+        .collect();
+    assert_eq!(points, [(100, 0), (500, 127), (1_000, 0)]);
 }
 
 /// The voices a plugin that matches notes by ID would still be sounding.
@@ -382,7 +416,7 @@ fn play_block(
         frames: (10 * TICK) as usize,
         delay: 0,
     };
-    player.play(schedule, span, &mut events);
+    player.play(schedule, span, false, &mut events);
     voices.hear(&events);
 }
 
@@ -390,7 +424,7 @@ fn play_block(
 fn held_60(end: u64) -> MidiSchedule {
     let (mut state, track) = project();
     place(&mut state, track, &[note(0, end, 60, 9)], &[], 0..1_000, 0);
-    MidiSchedule::build(&state, track).0
+    MidiSchedule::build(&state, track, &parts(&[1])).0
 }
 
 #[test]
@@ -398,7 +432,7 @@ fn every_note_off_has_its_note_ons_id_across_loops_jumps_and_edits() {
     let (mut state, track) = project();
     let notes = [note(0, 600, 60, 9), note(500, 500, 62, 9)];
     place(&mut state, track, &notes, &[], 0..3_000, 0);
-    let looped = MidiSchedule::build(&state, track).0;
+    let looped = MidiSchedule::build(&state, track, &parts(&[1])).0;
     let edited = held_60(20);
     let mut player = MidiPlayer::default();
     let mut voices = Voices::default();
@@ -471,7 +505,7 @@ fn block(player: &mut MidiPlayer, schedule: &MidiSchedule, tick: u64) -> Vec<(u6
         frames: (10 * TICK) as usize,
         delay: 0,
     };
-    player.play(schedule, span, &mut events);
+    player.play(schedule, span, false, &mut events);
     note_events(&events, tick)
 }
 
@@ -506,7 +540,7 @@ fn run(player: &mut MidiPlayer, schedule: &MidiSchedule, end: u64) -> Vec<(u64, 
 fn schedule_of(notes: &[MidiNote]) -> MidiSchedule {
     let (mut state, track) = project();
     place(&mut state, track, notes, &[], 0..1_000, 0);
-    MidiSchedule::build(&state, track).0
+    MidiSchedule::build(&state, track, &parts(&[1])).0
 }
 
 fn player(mode: NoteMode) -> MidiPlayer {
@@ -574,12 +608,12 @@ fn deleting_either_of_two_notes_on_a_held_key_keeps_it_down() {
 fn splitting_a_clip_restarts_nothing() {
     let (mut state, track) = project();
     place(&mut state, track, &[note(0, 100, 60, 9)], &[], 0..1_000, 0);
-    let whole = MidiSchedule::build(&state, track).0;
+    let whole = MidiSchedule::build(&state, track, &parts(&[1])).0;
     // The note now comes from another placement.
     let (mut moved, track) = project();
     moved.allocate_id();
     place(&mut moved, track, &[note(0, 100, 60, 9)], &[], 0..1_000, 0);
-    let renamed = MidiSchedule::build(&moved, track).0;
+    let renamed = MidiSchedule::build(&moved, track, &parts(&[1])).0;
     assert_ne!(renamed.notes, whole.notes);
 
     for mode in [NoteMode::Held, NoteMode::Layered] {

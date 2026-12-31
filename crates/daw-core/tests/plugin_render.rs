@@ -238,7 +238,10 @@ fn a_synth_note_is_heard_and_its_release_is_not_cut(plugins: &'static TestPlugin
     let device = plugin(plugins, plugins.synth, &[]);
     setup
         .session
-        .apply(EditCommand::GeneratorReplace { track, device })
+        .apply(EditCommand::GeneratorReplace {
+            target: DeviceTarget::Track(track),
+            device,
+        })
         .unwrap();
     let clip = ClipId::new(setup.created(EditCommand::MidiClipAdd { length: Tick(960) }));
     setup
@@ -392,7 +395,30 @@ fn both_formats_export_the_same_audio() {
     }
 }
 
+fn a_plugin_in_a_bypassed_container_is_not_loaded(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let track = setup.add_click_track();
+    let device = setup.add_plugin(track, "test.missing", &[]);
+    let container = DeviceId::new(setup.created(EditCommand::DeviceWrap {
+        devices: vec![device],
+        name: None,
+    }));
+    let switch = |bypassed| EditCommand::DeviceSetBypass {
+        device: container,
+        bypassed,
+    };
+
+    setup.session.apply(switch(true)).unwrap();
+    let (off, _) = setup.render();
+    setup.session.apply(switch(false)).unwrap();
+    let (on, _) = setup.render();
+
+    assert_eq!(off.warnings, Vec::<String>::new());
+    assert_eq!(on.warnings.len(), 1, "{:?}", on.warnings);
+}
+
 both_formats!(
+    a_plugin_in_a_bypassed_container_is_not_loaded,
     a_delayed_plugin_track_stays_aligned,
     a_synth_note_is_heard_and_its_release_is_not_cut,
     two_instances_keep_their_own_gain,
@@ -410,7 +436,10 @@ fn a_render_gives_overlapping_notes_to_a_plugin_that_tells_them_apart() {
         setup.bundle = CLAP.install(setup.dir.path(), "overlap").unwrap();
         let track = setup.add_track(TrackKind::Instrument);
         let device = plugin(&CLAP, CLAP.synth, &[]);
-        let device = DeviceId::new(setup.created(EditCommand::GeneratorReplace { track, device }));
+        let device = DeviceId::new(setup.created(EditCommand::GeneratorReplace {
+            target: DeviceTarget::Track(track),
+            device,
+        }));
         setup
             .session
             .apply(EditCommand::DeviceSetOverlappingNotes { device, allowed })

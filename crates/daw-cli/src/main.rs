@@ -3,6 +3,7 @@ mod commands;
 mod device;
 mod inspect;
 mod library;
+mod parts;
 mod play;
 mod plugin;
 
@@ -17,7 +18,7 @@ use daw_core::{
     render_mixdown_cancellable,
 };
 use daw_model::brand::{APP_NAME, CLI_NAME, PROJECT_EXTENSION};
-use daw_model::{ClipId, EditCommand};
+use daw_model::{ClipId, EditCommand, TrackId};
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use commands::{
@@ -59,7 +60,7 @@ fn main() -> Result<()> {
         Command::Inspect { json } => inspect_project(&project, json),
         Command::Batch { script } => run_batch(&project, &script),
         Command::Render { out, no_plugins } => render(&project, &out, !no_plugins),
-        Command::ExportMidi { clip, out } => export_midi_clip(&project, clip, &out),
+        Command::ExportMidi { clip, out, track } => export_midi_clip(&project, clip, track, &out),
         Command::Play {
             from,
             loop_range,
@@ -175,17 +176,29 @@ fn render(project: &Path, out: &Path, play_plugins: bool) -> Result<()> {
     Ok(())
 }
 
-fn export_midi_clip(project: &Path, clip: ClipId, out: &Path) -> Result<()> {
+fn export_midi_clip(
+    project: &Path,
+    clip: ClipId,
+    track: Option<TrackId>,
+    out: &Path,
+) -> Result<()> {
     let state = read_project(project).with_context(|| format!("reading {}", project.display()))?;
-    export_midi(&state, clip, out).with_context(|| format!("exporting to {}", out.display()))?;
+    export_midi(&state, clip, track, out)
+        .with_context(|| format!("exporting to {}", out.display()))?;
     println!("exported clip {clip} to {}", out.display());
     Ok(())
 }
 
 fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
     let mut session = open_session(project)?;
+    let silent_before = parts::silent_parts(session.state());
+    let dropped = device::dropped_mixer_warning(session.state(), &command);
     let applied = session.apply(command)?;
     save(&mut session)?;
+    if let Some(warning) = dropped {
+        eprintln!("warning: {warning}");
+    }
+    parts::warn_about_new(&silent_before, session.state());
     if let Some(id) = applied.created {
         println!("{id}");
     }
@@ -194,6 +207,7 @@ fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
 
 fn run_batch(project: &Path, script: &Path) -> Result<()> {
     let mut session = open_session(project)?;
+    let silent_before = parts::silent_parts(session.state());
     if let Err(error) = batch::run(&mut session, script) {
         // An import may have brought an older project up to date before the script failed.
         report_kept_original(&mut session);
@@ -203,6 +217,8 @@ fn run_batch(project: &Path, script: &Path) -> Result<()> {
         return Err(error);
     }
     save(&mut session)?;
+    // Only now: a script may place a clip before it adds the instrument.
+    parts::warn_about_new(&silent_before, session.state());
     Ok(())
 }
 
@@ -310,6 +326,12 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn every_argument_is_declared_the_way_clap_can_read_it() {
+        Cli::command().debug_assert();
+    }
 
     /// The binary name and the env var are literals that clap and Cargo need; they must follow
     /// the names in `daw_model::brand`.

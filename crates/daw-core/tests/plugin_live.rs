@@ -9,7 +9,8 @@ use common::live::{NOTE, assert_level, centred, setup};
 use common::test_plugin;
 use daw_core::{Session, owner_file_for, render_mixdown_cancellable};
 use daw_model::{
-    AudioEvent, DeviceTarget, EditCommand, EditorState, ExternalDeviceStatus, NoteSupport, ParamId,
+    AudioEvent, DeviceId, DeviceKind, DeviceTarget, EditCommand, EditorState, ExternalDeviceStatus,
+    NoteSupport, ParamId,
 };
 
 fn plugins_load_and_follow_their_parameters(plugins: &'static TestPlugins) {
@@ -159,7 +160,60 @@ fn export_skips_a_disabled_plugin(plugins: &'static TestPlugins) {
     assert!(marker.exists());
 }
 
+fn wrapping_while_playing_keeps_the_plugins(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let (mut engine, _) = setup.start();
+    let full = setup.peak(&mut engine);
+    let synth = setup.session.state().tracks[&setup.track].device_chain[0];
+    let wrap = |devices| EditCommand::DeviceWrap {
+        devices,
+        name: None,
+    };
+    let created = |session: &mut Session, command| {
+        DeviceId::new(session.apply(command).unwrap().created.unwrap())
+    };
+    let loaded = |status| matches!(status, Some(ExternalDeviceStatus::Loaded { .. }));
+
+    let inner = created(&mut setup.session, wrap(vec![setup.gain]));
+    created(&mut setup.session, wrap(vec![synth, inner]));
+    assert_eq!(setup.settle(), []);
+    assert!(loaded(setup.status()));
+    assert_level(setup.peak(&mut engine), full);
+
+    let DeviceKind::Container(container) = &setup.session.state().devices[&inner].kind else {
+        panic!("not a container");
+    };
+    let quieter = EditCommand::ChainSetMixer {
+        chain: container.chains[0],
+        gain_db: Some(-6.0),
+        pan: None,
+        mute: None,
+        solo: None,
+    };
+    setup.session.apply(quieter).unwrap();
+    assert_level(setup.peak(&mut engine), full * 0.501);
+
+    let switch = |bypassed| EditCommand::DeviceSetBypass {
+        device: inner,
+        bypassed,
+    };
+    setup.session.apply(switch(true)).unwrap();
+    assert_level(setup.peak(&mut engine), full);
+    setup.session.apply(switch(false)).unwrap();
+
+    setup
+        .session
+        .apply(EditCommand::DeviceRemove { device: inner })
+        .unwrap();
+    setup.settle();
+    assert_eq!(setup.status(), None);
+    setup.session.undo().unwrap();
+    setup.settle();
+    assert!(loaded(setup.status()));
+}
+
 both_formats!(
+    wrapping_while_playing_keeps_the_plugins,
     plugins_load_and_follow_their_parameters,
     plugins_off_loads_nothing,
     a_new_engine_gets_the_plugins_again,

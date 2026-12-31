@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use daw_model::{
-    Clip, ClipId, MidiClip, NoteId, PPQN, PartNumber, PlacementId, ProjectState, Tick, TickRange,
-    TrackId, loop_passes, loops,
+    Clip, ClipId, MidiClip, MidiPart, NoteId, PPQN, PartNumber, PlacementId, ProjectState, Tick,
+    TickRange, TrackId, loop_passes, loops,
 };
 use iced::widget::canvas::{self, Action, Canvas, Geometry};
 use iced::widget::{Space, container, row, stack};
@@ -149,6 +149,8 @@ pub(crate) struct ShownClip<'a> {
     pub track: TrackId,
     pub clip_id: ClipId,
     pub clip: &'a MidiClip,
+    /// The part shown and edited: the one the track's first instrument plays.
+    pub part: PartNumber,
     /// The project tick of the clip's start in its first pass, negative for a placement
     /// trimmed past it.
     pub origin: i64,
@@ -158,7 +160,12 @@ pub(crate) struct ShownClip<'a> {
     offset: u64,
 }
 
-impl ShownClip<'_> {
+impl<'a> ShownClip<'a> {
+    /// The notes and controllers shown and edited.
+    pub fn contents(&self) -> &'a MidiPart {
+        self.clip.part(self.part)
+    }
+
     /// Whether the placement reaches the clip's end and starts it again.
     pub fn looped(&self) -> bool {
         loops(self.offset, self.range.length(), self.clip.length)
@@ -186,6 +193,15 @@ impl ShownClip<'_> {
     }
 }
 
+/// The part the first instrument of `track` plays, or part 1 when it has none.
+pub(crate) fn first_part(state: &ProjectState, track: TrackId) -> PartNumber {
+    state
+        .parts_played(track)
+        .first()
+        .copied()
+        .unwrap_or_default()
+}
+
 fn clip_on(state: &ProjectState, id: PlacementId) -> Option<ShownClip<'_>> {
     let placement = state.placements.get(&id)?;
     let clip = state.clips.get(&placement.clip).and_then(Clip::as_midi)?;
@@ -195,6 +211,7 @@ fn clip_on(state: &ProjectState, id: PlacementId) -> Option<ShownClip<'_>> {
         track: placement.track,
         clip_id: placement.clip,
         clip,
+        part: first_part(state, placement.track),
         origin: placement.range.start.0.cast_signed() - offset.cast_signed(),
         range: placement.range,
         offset,
@@ -238,14 +255,9 @@ impl PianoRollState {
     }
 }
 
-/// The scroll that puts the middle of the clip's notes, or middle C, in the middle.
-fn centered_scroll_y(clip: &MidiClip, row_height: f32, grid_height: f32) -> f32 {
-    let pitches = || {
-        clip.part(PartNumber::FIRST)
-            .notes
-            .values()
-            .map(|note| note.pitch)
-    };
+/// The scroll that puts the middle of the part's notes, or middle C, in the middle.
+fn centered_scroll_y(part: &MidiPart, row_height: f32, grid_height: f32) -> f32 {
+    let pitches = || part.notes.values().map(|note| note.pitch);
     let middle = match (pitches().min(), pitches().max()) {
         (Some(low), Some(high)) => low.midpoint(high),
         _ => MIDDLE_C,
@@ -275,10 +287,10 @@ impl App {
                 .selected
                 .iter()
                 .copied()
-                .filter(|id| shown.clip.part(PartNumber::FIRST).notes.contains_key(id))
+                .filter(|id| shown.contents().notes.contains_key(id))
                 .collect();
             let scroll_y = centered_scroll_y(
-                shown.clip,
+                shown.contents(),
                 self.view.piano_roll.row_height,
                 grid_height(self.dock_height()),
             );
@@ -325,7 +337,7 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
         .as_ref()
         .and_then(|session| session.state().tracks.get(&shown.track))
         .map_or_else(String::new, |track| track.name.clone());
-    let count = match shown.clip.part(PartNumber::FIRST).notes.len() {
+    let count = match shown.contents().notes.len() {
         1 => "1 note".to_owned(),
         count => format!("{count} notes"),
     };
@@ -350,26 +362,24 @@ pub(crate) fn bar_items<'a>(app: &'a App, shown: &ShownClip<'a>) -> Element<'a, 
     .into()
 }
 
-/// What to say about notes the roll does not show, because it shows part 1 only.
-fn other_parts_notice(clip: &MidiClip) -> Option<String> {
+/// What to say about notes the roll does not show, because it shows part `shown` only.
+fn other_parts_notice(clip: &MidiClip, shown: PartNumber) -> Option<String> {
     let others = clip
         .parts
         .iter()
-        .filter(|(number, part)| **number != PartNumber::FIRST && !part.notes.is_empty())
+        .filter(|(number, part)| **number != shown && !part.notes.is_empty())
         .count();
     match others {
         0 => None,
-        1 => Some("This clip has notes for 1 other part. It is silent on this track.".to_owned()),
-        count => Some(format!(
-            "This clip has notes for {count} other parts. They are silent on this track."
-        )),
+        1 => Some("This clip has notes for 1 other part.".to_owned()),
+        count => Some(format!("This clip has notes for {count} other parts.")),
     }
 }
 
 /// The notice at the top right of the grid, under the ruler. Presses go through it to the
 /// canvas, and it is empty without a notice, so the canvas keeps its state either way.
-fn notice_layer<'a>(clip: &MidiClip) -> Element<'a, Message> {
-    let Some(notice) = other_parts_notice(clip) else {
+fn notice_layer<'a>(shown: &ShownClip) -> Element<'a, Message> {
+    let Some(notice) = other_parts_notice(shown.clip, shown.part) else {
         return Space::new().into();
     };
     let info = theme::icon(Icon::Info)
@@ -394,7 +404,7 @@ fn notice_layer<'a>(clip: &MidiClip) -> Element<'a, Message> {
 }
 
 pub(crate) fn view<'a>(app: &'a App, shown: ShownClip<'a>) -> Element<'a, Message> {
-    let notice = notice_layer(shown.clip);
+    let notice = notice_layer(&shown);
     let canvas = Canvas::new(PianoRoll { app, shown })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -558,7 +568,7 @@ impl PianoRoll<'_> {
             }
             (mouse::Button::Right, Zone::Grid) => {
                 state.drag = Some(Drag::Erase { last: position });
-                let notes = notes_on_path(target.clip, &axes, position, position);
+                let notes = notes_on_path(target.contents(), &axes, position, position);
                 if notes.is_empty() || outside_loop(&target, tick) {
                     return Some(Action::capture());
                 }
@@ -626,7 +636,7 @@ impl PianoRoll<'_> {
                 from: position,
                 to: position,
             });
-            let notes = notes_in_box(target.clip, axes, position, position);
+            let notes = notes_in_box(target.contents(), axes, position, position);
             return self.publish_on(target, PianoRollMessage::Select(notes));
         }
         let project_tick = self.tick_at(axes.size, position.x);
@@ -641,7 +651,7 @@ impl PianoRoll<'_> {
             moved: false,
             edge,
         };
-        if let Some(hit) = note_hit(target.clip, axes, position) {
+        if let Some(hit) = note_hit(target.contents(), axes, position) {
             state.drag = Some(drag(hit.edge));
             return self.publish_on(
                 target,
@@ -689,7 +699,7 @@ impl PianoRoll<'_> {
         position: Point,
     ) -> Option<Action<Message>> {
         let selected = self.selected_in(target);
-        let notes = velocity_targets(target.clip, axes, from_x, position.x, &selected);
+        let notes = velocity_targets(target.contents(), axes, from_x, position.x, &selected);
         if notes.is_empty() || outside_loop(target, self.tick_at(axes.size, position.x)) {
             return Some(Action::capture());
         }
@@ -746,13 +756,13 @@ impl PianoRoll<'_> {
             Drag::Box { from, .. } => {
                 let position = pressed.clamp_to_grid(position);
                 state.drag = Some(Drag::Box { from, to: position });
-                let notes = notes_in_box(target.clip, &pressed, from, position);
+                let notes = notes_in_box(target.contents(), &pressed, from, position);
                 self.publish_on(&target, PianoRollMessage::Select(notes))
             }
             Drag::Erase { last } => {
                 let position = under.clamp_to_grid(position);
                 state.drag = Some(Drag::Erase { last: position });
-                let notes = notes_on_path(target.clip, &under, last, position);
+                let notes = notes_on_path(target.contents(), &under, last, position);
                 if notes.is_empty() || outside_loop(&target, tick) {
                     return Some(Action::capture());
                 }
@@ -883,7 +893,7 @@ impl canvas::Program<Message> for PianoRoll<'_> {
             return mouse::Interaction::default();
         }
         let axes = self.axes(size, target.origin_at(tick));
-        match note_hit(target.clip, &axes, position) {
+        match note_hit(target.contents(), &axes, position) {
             Some(hit) if hit.edge.is_some() => mouse::Interaction::ResizingHorizontally,
             Some(_) => mouse::Interaction::Grab,
             None => mouse::Interaction::Crosshair,
@@ -983,12 +993,7 @@ mod tests {
     }
 
     fn note_count(app: &App) -> usize {
-        shown_clip(app)
-            .unwrap()
-            .clip
-            .part(PartNumber::FIRST)
-            .notes
-            .len()
+        shown_clip(app).unwrap().contents().notes.len()
     }
 
     /// Sends one mouse event to the canvas and applies what it published.
@@ -1254,18 +1259,23 @@ mod tests {
                 value: 127,
             });
         });
-        assert_eq!(other_parts_notice(&clip), None);
+        assert_eq!(other_parts_notice(&clip, PartNumber::FIRST), None);
 
         add_note(&mut clip, "2");
         assert_eq!(
-            other_parts_notice(&clip).as_deref(),
-            Some("This clip has notes for 1 other part. It is silent on this track.")
+            other_parts_notice(&clip, PartNumber::FIRST).as_deref(),
+            Some("This clip has notes for 1 other part.")
         );
 
         add_note(&mut clip, "3");
         assert_eq!(
-            other_parts_notice(&clip).as_deref(),
-            Some("This clip has notes for 2 other parts. They are silent on this track.")
+            other_parts_notice(&clip, PartNumber::FIRST).as_deref(),
+            Some("This clip has notes for 2 other parts.")
+        );
+        // Seen from a part with no notes of its own, all three are others.
+        assert_eq!(
+            other_parts_notice(&clip, part("4")).as_deref(),
+            Some("This clip has notes for 3 other parts.")
         );
     }
 }

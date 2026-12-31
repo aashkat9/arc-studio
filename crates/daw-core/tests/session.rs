@@ -278,6 +278,7 @@ fn device_commands_keep_chain_order_and_clear_the_registry() {
         .apply(EditCommand::DeviceMove {
             device: second,
             index: 0,
+            target: None,
         })
         .unwrap();
     assert_eq!(
@@ -835,6 +836,7 @@ fn the_generator_cannot_be_removed_moved_or_doubled() {
         EditCommand::DeviceMove {
             device: generator,
             index: 1,
+            target: None,
         },
         first,
     );
@@ -843,6 +845,7 @@ fn the_generator_cannot_be_removed_moved_or_doubled() {
         EditCommand::DeviceMove {
             device: gain,
             index: 0,
+            target: None,
         },
         first,
     );
@@ -915,7 +918,7 @@ fn replacing_the_generator_keeps_everything_else() {
 
     let applied = session
         .apply(EditCommand::GeneratorReplace {
-            track: keys,
+            target: DeviceTarget::Track(keys),
             device: DeviceKind::Stock(synth()),
         })
         .unwrap();
@@ -934,7 +937,7 @@ fn replacing_the_generator_keeps_everything_else() {
     assert_eq!(session.state().routing, before.routing);
 
     let effect = session.apply(EditCommand::GeneratorReplace {
-        track: keys,
+        target: DeviceTarget::Track(keys),
         device: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
     });
     assert!(
@@ -942,7 +945,7 @@ fn replacing_the_generator_keeps_everything_else() {
         "{effect:?}"
     );
     let on_audio = session.apply(EditCommand::GeneratorReplace {
-        track: audio,
+        target: DeviceTarget::Track(audio),
         device: DeviceKind::Stock(synth()),
     });
     assert!(
@@ -2381,7 +2384,7 @@ fn add_drum_kit(session: &mut Session) -> DeviceId {
         .unwrap();
     let applied = session
         .apply(EditCommand::GeneratorReplace {
-            track: TrackId::new(track.created.unwrap()),
+            target: DeviceTarget::Track(TrackId::new(track.created.unwrap())),
             device: DeviceKind::Stock(StockDevice::DrumKit(Default::default())),
         })
         .unwrap();

@@ -11,8 +11,7 @@ mod schedule;
 mod swap;
 
 use daw_dsp::{ProcessConfig, ramp_frames};
-use daw_math::{db_to_gain, pan_gains};
-use daw_model::{DeviceId, GAIN_DB_RANGE, PAN_RANGE, ParamId, TrackId};
+use daw_model::{ChainId, DeviceId, GAIN_DB_RANGE, PAN_RANGE, ParamId, TrackId};
 use std::time::Instant;
 
 use crate::engine::HeldNotes;
@@ -20,7 +19,7 @@ use crate::engine::HeldNotes;
 pub(crate) use self::delay::DelayLine;
 use self::midi::MidiPlayer;
 pub(crate) use self::midi::MidiSchedule;
-pub(crate) use self::node::{ChainEntry, ClipRegion, Node, Output};
+pub(crate) use self::node::{ChainEntry, ClipRegion, Node, NodeKey, NodeOwner, Output};
 pub(crate) use self::pool::{PoolSlot, ProcessorPool};
 pub(crate) use self::render::InputBlock;
 pub(crate) use self::schedule::Schedule;
@@ -136,18 +135,32 @@ impl Graph {
         gain_db: f32,
         pan: f32,
     ) -> Result<(), EngineError> {
-        let node = *self
-            .schedule
-            .track_nodes
-            .get(&track)
-            .ok_or(EngineError::UnknownTrack(track))?;
-        if !gain_db.is_finite() || !pan.is_finite() {
-            return Err(EngineError::NotFinite);
+        let owner = NodeOwner::Track(track);
+        if !self.schedule.last_nodes.contains_key(&owner) {
+            return Err(EngineError::UnknownTrack(track));
         }
-        let gain = db_to_gain(gain_db.clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1));
-        let (pan_left, pan_right) = pan_gains(pan.clamp(PAN_RANGE.0, PAN_RANGE.1));
-        self.glide_fader(node, gain * pan_left, gain * pan_right);
-        Ok(())
+        self.set_mixer(owner, gain_db, pan)
+    }
+
+    /// Moves a chain's fader and pan, like [`Graph::set_track_mixer`]. At the centre the pan
+    /// leaves the level alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::UnknownChain`] when the chain is not in the graph, which is also
+    /// so while its container is bypassed, and [`EngineError::NotFinite`] when a value is NaN
+    /// or infinite.
+    pub fn set_chain_mixer(
+        &mut self,
+        chain: ChainId,
+        gain_db: f32,
+        pan: f32,
+    ) -> Result<(), EngineError> {
+        let owner = NodeOwner::Chain(chain);
+        if !self.schedule.last_nodes.contains_key(&owner) {
+            return Err(EngineError::UnknownChain(chain));
+        }
+        self.set_mixer(owner, gain_db, pan)
     }
 
     /// Moves the master fader to a new level. Clamped and smoothed like a track fader.
@@ -156,26 +169,28 @@ impl Graph {
     ///
     /// Returns [`EngineError::NotFinite`] when the value is NaN or infinite.
     pub fn set_master_gain(&mut self, gain_db: f32) -> Result<(), EngineError> {
-        if !gain_db.is_finite() {
+        self.set_mixer(NodeOwner::Master, gain_db, 0.0)
+    }
+
+    /// Glides the fader of `owner`, on its last piece, to new values.
+    fn set_mixer(&mut self, owner: NodeOwner, gain_db: f32, pan: f32) -> Result<(), EngineError> {
+        if !gain_db.is_finite() || !pan.is_finite() {
             return Err(EngineError::NotFinite);
         }
-        let gain = db_to_gain(gain_db.clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1));
-        let master = self.schedule.nodes.len() - 1;
-        self.glide_fader(master, gain, gain);
+        let (left, right) = owner.fader_gains(
+            gain_db.clamp(GAIN_DB_RANGE.0, GAIN_DB_RANGE.1),
+            pan.clamp(PAN_RANGE.0, PAN_RANGE.1),
+        );
+        let frames = ramp_frames(self.schedule.config.sample_rate);
+        if let Some(&index) = self.schedule.last_nodes.get(&owner) {
+            let node = &mut self.schedule.nodes[index];
+            node.fader_left.set_target(left, frames);
+            node.fader_right.set_target(right, frames);
+        }
         Ok(())
     }
 
-    fn glide_fader(&mut self, node: usize, left: f32, right: f32) {
-        let frames = ramp_frames(self.schedule.config.sample_rate);
-        self.schedule.nodes[node]
-            .fader_left
-            .set_target(left, frames);
-        self.schedule.nodes[node]
-            .fader_right
-            .set_target(right, frames);
-    }
-
-    /// Sounds `notes` on the instruments of their track, in place of the notes sounded from
+    /// Sounds `notes` on the instruments of their track that play their part, in place of the notes sounded from
     /// outside the clips before. Does not allocate.
     pub(crate) fn set_audition(&mut self, notes: Option<HeldNotes>) {
         for midi in self.pool.slots.iter_mut().filter_map(|s| s.midi.as_mut()) {
@@ -184,10 +199,12 @@ impl Graph {
         let Some(notes) = notes else {
             return;
         };
-        let Some(&node) = self.schedule.track_nodes.get(&notes.track) else {
-            return;
-        };
-        for entry in &self.schedule.nodes[node].chain {
+        let pieces = self
+            .schedule
+            .nodes
+            .iter()
+            .filter(|node| node.track == Some(notes.track) && node.midi.has_part(notes.part));
+        for entry in pieces.flat_map(|node| &node.chain) {
             let midi = self
                 .pool
                 .slots

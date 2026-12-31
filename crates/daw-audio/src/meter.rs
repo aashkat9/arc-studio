@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use daw_model::{DeviceId, TrackId};
+use daw_model::{ChainId, DeviceId, TrackId};
 
 /// How slowly the RMS value follows the signal, in seconds.
 const RMS_SMOOTHING_SECONDS: f64 = 0.3;
@@ -63,8 +63,8 @@ impl PeakMeter {
     }
 }
 
-/// Every meter of one compiled schedule: one per track, bus and the master, and one after each
-/// device. Built on the control thread, shared with the audio thread through an `Arc`.
+/// Every meter of one compiled schedule: one per track, bus, chain and the master, and one after
+/// each device. Built on the control thread, shared with the audio thread through an `Arc`.
 #[derive(Debug)]
 pub struct MeterBank {
     meters: Vec<PeakMeter>,
@@ -87,6 +87,8 @@ impl MeterBank {
 pub struct MeterLayout {
     /// The meter index of each track.
     pub tracks: BTreeMap<TrackId, usize>,
+    /// The meter index of each chain that is in the graph.
+    pub chains: BTreeMap<ChainId, usize>,
     /// The meter index of the master.
     pub master: usize,
     /// The meter index of each device.
@@ -117,9 +119,11 @@ impl Level {
 pub struct MeterReading {
     /// The level of each track.
     pub tracks: BTreeMap<TrackId, Level>,
+    /// The level of each chain, after its fader.
+    pub chains: BTreeMap<ChainId, Level>,
     /// The level of the master.
     pub master: Level,
-    /// The level after each device.
+    /// The level after each device. A container's is what its chains add up to.
     pub devices: BTreeMap<DeviceId, Level>,
 }
 
@@ -143,6 +147,11 @@ impl MeterReading {
                 .tracks
                 .iter()
                 .map(|(track, index)| (*track, level(*index)))
+                .collect(),
+            chains: layout
+                .chains
+                .iter()
+                .map(|(chain, index)| (*chain, level(*index)))
                 .collect(),
             master: level(layout.master),
             devices: layout

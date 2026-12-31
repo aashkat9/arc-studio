@@ -23,6 +23,8 @@ pub enum EntityKind {
     Track,
     /// A note in a MIDI clip.
     Note,
+    /// A chain of a container.
+    Chain,
 }
 
 impl fmt::Display for EntityKind {
@@ -34,6 +36,7 @@ impl fmt::Display for EntityKind {
             EntityKind::Device => "device",
             EntityKind::Track => "track",
             EntityKind::Note => "note",
+            EntityKind::Chain => "chain",
         };
         f.write_str(name)
     }
@@ -123,6 +126,14 @@ pub enum CoreError {
         clip: u64,
         /// What the command needs, such as "an audio clip".
         expected: &'static str,
+    },
+    #[error("clip {clip} is not on track {track}")]
+    /// The command needs a track that the clip is placed on.
+    ClipNotOnTrack {
+        /// The clip's ID.
+        clip: u64,
+        /// The track's ID.
+        track: u64,
     },
     #[error(
         "clip {clip} has no point for controller {controller} on channel {channel} at tick {tick}"

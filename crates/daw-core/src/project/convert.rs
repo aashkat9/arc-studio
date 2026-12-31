@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 pub(crate) const OLDEST_SCHEMA: u32 = 12;
 
 /// `STEPS[n]` turns format `OLDEST_SCHEMA + n` into the next one.
-const STEPS: [fn(&mut Value); (SCHEMA_VERSION - OLDEST_SCHEMA) as usize] = [to_13];
+const STEPS: [fn(&mut Value); (SCHEMA_VERSION - OLDEST_SCHEMA) as usize] = [to_13, to_14];
 
 /// Brings project JSON in format `found` up to this build's. The JSON is untrusted: a step
 /// leaves anything it does not recognise, for the typed parse to refuse.
@@ -51,5 +51,12 @@ fn to_13(project: &mut Value) {
             parts.insert("1".to_owned(), Value::Object(part));
         }
         midi.insert("parts".to_owned(), Value::Object(parts));
+    }
+}
+
+/// Containers arrive, so there is a registry of their chains.
+fn to_14(project: &mut Value) {
+    if let Some(project) = project.as_object_mut() {
+        project.entry("chains").or_insert_with(|| json!({}));
     }
 }

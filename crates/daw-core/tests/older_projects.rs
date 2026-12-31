@@ -1,6 +1,9 @@
 //! Projects from released versions of the app. `format_12.arc` was written by `arc` 0.1.0:
 //! an audio clip, a MIDI clip with notes and controllers, an empty MIDI clip, ten saves in
 //! the history and one autosave with a third note.
+//!
+//! `format_13.arc` was written before containers: an instrument track with notes in parts 1
+//! and 2, an effect, a plugin with `overlapping_notes` set, and a master effect.
 
 mod common;
 
@@ -9,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use common::{edit_project_json, init_state_dir, project_json};
 use daw_core::{CoreError, ProcessKind, Session, read_project, render_mixdown};
-use daw_model::{Clip, ClipId, EditCommand, OutputTarget, PartNumber, SCHEMA_VERSION};
+use daw_model::{Clip, ClipId, DeviceKind, EditCommand, OutputTarget, PartNumber, SCHEMA_VERSION};
 use tempfile::TempDir;
 
 const MIDI: ClipId = ClipId::new(7);
@@ -222,4 +225,43 @@ fn a_damaged_older_project_is_refused() {
             "{opened:?}"
         );
     }
+}
+
+#[test]
+fn a_project_from_before_containers_keeps_its_parts_and_overlap_setting() {
+    init_state_dir();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("Song.arc");
+    fs::copy(fixtures().join("format_13.arc"), &path).unwrap();
+    let before = project_json(&path);
+
+    let mut session = open(&path);
+
+    assert!(session.state().chains.is_empty());
+    let midi = session
+        .state()
+        .clips
+        .values()
+        .find_map(Clip::as_midi)
+        .unwrap();
+    assert_eq!(midi.parts.len(), 2);
+    let allowed = session
+        .state()
+        .devices
+        .values()
+        .find_map(|device| match &device.kind {
+            DeviceKind::External(external) => external.overlapping_notes,
+            DeviceKind::Stock(_) | DeviceKind::Container(_) => None,
+        });
+    assert_eq!(allowed, Some(true));
+    edit(&mut session);
+    session.save().unwrap();
+    assert_eq!(
+        project_json(&dir.path().join("Song (format 13).arc")),
+        before
+    );
+
+    let out = dir.path().join("out.wav");
+    render_mixdown(&path, &read_project(&path).unwrap(), &out).unwrap();
+    assert!(fs::metadata(out).unwrap().len() > 10_000);
 }

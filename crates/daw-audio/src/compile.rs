@@ -4,6 +4,7 @@
 mod mirror;
 mod mix;
 mod pdc;
+mod pieces;
 mod regions;
 mod routing;
 mod slots;
@@ -18,11 +19,12 @@ pub(crate) use self::mirror::{Mirror, PluginValues, Plugins, PoolDevice};
 use self::mirror::{note_mode, stored_values};
 use self::mix::{build_nodes, set_audibility, set_faders, set_inputs};
 use self::pdc::plan_delays;
+use self::pieces::split_into_pieces;
 use self::regions::set_regions;
-use self::routing::{collect_edges, processing_order};
-use self::slots::{assign_slots, build_packet, device_chains, grown_pool_size};
+use self::routing::{EdgeSpec, collect_edges, processing_order};
+use self::slots::{assign_slots, build_packet, grown_pool_size};
 use crate::error::EngineError;
-use crate::graph::{DelayLine, Graph, Output, ProcessorPool, Schedule, SwapPacket};
+use crate::graph::{DelayLine, Graph, NodeOwner, Output, ProcessorPool, Schedule, SwapPacket};
 use crate::media::AssetCache;
 use crate::media::stream::StreamRegion;
 use crate::meter::{MeterBank, MeterLayout};
@@ -145,33 +147,42 @@ pub(crate) fn plan_swap(
     make_processor: &mut ProcessorFactory<'_>,
 ) -> Result<Planned, EngineError> {
     let track_ids = processing_order(state)?;
-    let master_index = track_ids.len();
+    let pieces = split_into_pieces(state, &track_ids, plugins)?;
 
-    let (chains, wanted) = device_chains(state, &track_ids, plugins)?;
-
-    let mut slots = assign_slots(mirror, &wanted, plugins, config, assets, make_processor)?;
+    let mut slots = assign_slots(
+        mirror,
+        &pieces.wanted,
+        plugins,
+        config,
+        assets,
+        make_processor,
+    )?;
     let pool_size = grown_pool_size(&slots.used, mirror.pool_size);
     let next_mirror = Mirror {
         slots: std::mem::take(&mut slots.mirror_slots),
         pool_size,
     };
 
-    let chain_latency: Vec<u32> = chains
+    let piece_latency: Vec<u32> = pieces
+        .list
         .iter()
-        .map(|chain| chain.iter().map(|id| next_mirror.slots[id].latency).sum())
+        .map(|piece| {
+            let latencies = piece.devices.iter().map(|id| next_mirror.slots[id].latency);
+            latencies.sum()
+        })
         .collect();
-    let edges = collect_edges(state, &track_ids, master_index)?;
+    let track_edges = collect_edges(state, &track_ids, &pieces)?;
+    let edges: Vec<&EdgeSpec> = pieces.edges.iter().chain(&track_edges).collect();
     let edge_pairs: Vec<(usize, usize)> = edges.iter().map(|e| (e.from, e.to)).collect();
-    let plan = plan_delays(&chain_latency, &edge_pairs)?;
+    let plan = plan_delays(&piece_latency, &edge_pairs)?;
 
     let (mut nodes, layout, meter_count) = build_nodes(
-        &chains,
-        &track_ids,
+        &pieces,
         &next_mirror,
         &plan.in_latency,
         config.max_block_size,
     );
-    set_inputs(state, &track_ids, armed, &mut nodes);
+    set_inputs(state, &track_ids, &pieces, armed, &mut nodes);
     for (edge, delay) in edges.iter().zip(&plan.edge_delay) {
         nodes[edge.from].outputs.push(Output {
             to: edge.to,
@@ -186,15 +197,21 @@ pub(crate) fn plan_swap(
         state,
         assets,
         &track_ids,
+        &pieces,
         &plan.in_latency,
         &mut nodes,
         &mut stream_regions,
     )?;
-    set_faders(state, &track_ids, &mut nodes);
-    set_audibility(state, &track_ids, &mut nodes);
+    set_faders(state, &pieces, &mut nodes);
+    set_audibility(state, &track_ids, &pieces, &mut nodes);
 
     let meters = Arc::new(MeterBank::new(meter_count));
-    let latency_samples = u64::from(plan.out_latency[master_index]);
+    let latency_samples = u64::from(plan.out_latency[pieces.last[&NodeOwner::Master]]);
+    let nodes_by_key = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.key, index))
+        .collect();
     let schedule = Schedule {
         config,
         sample_rate: state.project_sample_rate,
@@ -206,7 +223,8 @@ pub(crate) fn plan_swap(
             .iter()
             .map(|(id, slot)| (*id, slot.slot))
             .collect(),
-        track_nodes: layout.tracks.clone(),
+        nodes_by_key,
+        last_nodes: pieces.last,
         scratch_left: vec![0.0; config.max_block_size],
         scratch_right: vec![0.0; config.max_block_size],
         length_samples,

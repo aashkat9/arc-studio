@@ -11,14 +11,85 @@ use daw_model::{
 
 use super::*;
 use daw_model::{
-    AssetId, AudioClip, Clip, ClipId, DRUM_MAX_LAYERS, DeviceCategory, DeviceId, DeviceKind,
-    ExternalDevice, MAX_TICK, MidiClip, OutputTarget, PlacementId, StockDevice, TrackId, TrackKind,
+    AssetId, AudioClip, Chain, ChainId, Clip, ClipId, Container, DRUM_MAX_LAYERS, DeviceCategory,
+    DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice, MAX_TICK, MidiClip,
+    OutputTarget, PlacementId, StockDevice, TrackId, TrackKind,
 };
 use imbl::OrdMap;
 
+/// Wraps the instrument of `track` in a container with a second chain, and puts an effect
+/// container, nested in its first chain, after the instrument.
+fn add_containers(state: &mut ProjectState, track: TrackId) {
+    let synth = state.tracks[&track].device_chain[0];
+    let wrap = EditCommand::DeviceWrap {
+        devices: vec![synth],
+        name: None,
+    };
+    let container = DeviceId::new(run(state, wrap));
+    let second = EditCommand::ChainAdd {
+        container,
+        name: None,
+        part: None,
+        device: None,
+    };
+    run(state, second);
+    let first = instrument_chains(state)[0];
+    let nested = EditCommand::ContainerAdd {
+        target: DeviceTarget::Chain(first),
+        index: None,
+        name: None,
+    };
+    run(state, nested);
+    let effects = effect_chain(state);
+    let gain = EditCommand::DeviceInsert {
+        target: DeviceTarget::Chain(effects),
+        index: None,
+        name: None,
+        device: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
+    };
+    run(state, gain);
+}
+
+fn run(state: &mut ProjectState, command: EditCommand) -> u64 {
+    let applied = crate::edit::execute(state, command, None, None).unwrap();
+    applied.created.unwrap()
+}
+
+/// The device that holds the chains of the instrument container, or of the effect container.
+fn container_id(state: &ProjectState, category: DeviceCategory) -> DeviceId {
+    *state
+        .devices
+        .iter()
+        .find(|(_, device)| {
+            matches!(device.kind, DeviceKind::Container(_)) && device.category() == category
+        })
+        .unwrap()
+        .0
+}
+
+fn container(state: &mut ProjectState, category: DeviceCategory) -> &mut Container {
+    let id = container_id(state, category);
+    let DeviceKind::Container(container) = &mut state.devices.get_mut(&id).unwrap().kind else {
+        unreachable!();
+    };
+    container
+}
+
+fn instrument_chains(state: &mut ProjectState) -> Vec<ChainId> {
+    container(state, DeviceCategory::Generator).chains.clone()
+}
+
+fn effect_chain(state: &mut ProjectState) -> ChainId {
+    container(state, DeviceCategory::Effect).chains[0]
+}
+
+fn chain_mut(state: &mut ProjectState, id: ChainId) -> &mut Chain {
+    state.chains.get_mut(&id).unwrap()
+}
+
 /// Five tracks (the fourth feeds the fifth, a bus), two assets, three clips, eight
-/// placements, six devices (a generator and an effect on the instrument track), a send and
-/// a sidechain. It passes the full check.
+/// placements, devices on tracks and the master, an instrument container and a nested effect
+/// container on the instrument track, a send and a sidechain. It passes the full check.
 fn base_project() -> ProjectState {
     let mut state = ProjectState::new(48_000, 120.0).unwrap();
     let mut assets = Vec::new();
@@ -158,6 +229,7 @@ fn base_project() -> ProjectState {
             .device_chain
             .push(id);
     }
+    add_containers(&mut state, tracks[3]);
     state.routing.sends.push(SendEdge {
         from_track: tracks[1],
         to_bus: tracks[4],
@@ -199,7 +271,9 @@ impl Rng {
 /// One random change to the project: some keep it valid, some break one rule.
 #[expect(clippy::too_many_lines, reason = "a flat menu of mutations")]
 fn mutate(state: &mut ProjectState, rng: &mut Rng) {
-    match rng.below(37) {
+    match rng.below(43) {
+        41 | 42 => run_container_command(state, rng),
+        37..=40 => mutate_containers(state, rng),
         36 => {
             if let Some(id) = rng.key(&state.tracks) {
                 let track = state.tracks.get_mut(&id).unwrap();
@@ -293,7 +367,7 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
                     }
                     DeviceKind::Stock(StockDevice::Synth(params)) => params.cutoff_hz = value,
                     DeviceKind::Stock(StockDevice::DrumKit(kit)) => kit.pads.clear(),
-                    DeviceKind::External(_) => {}
+                    DeviceKind::External(_) | DeviceKind::Container(_) => {}
                 }
             }
         }
@@ -473,6 +547,73 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
     }
 }
 
+/// Edits, moves and breaks the chains of containers.
+fn mutate_containers(state: &mut ProjectState, rng: &mut Rng) {
+    let (Some(id), Some(device)) = (rng.key(&state.chains), rng.key(&state.devices)) else {
+        return;
+    };
+    let other = rng.key(&state.chains).unwrap_or(id);
+    match rng.below(9) {
+        0 => chain_mut(state, id).gain_db = rng.float(),
+        1 => chain_mut(state, id).pan = rng.float(),
+        2 => chain_mut(state, id).mute ^= true,
+        3 => {
+            let part = &mut chain_mut(state, id).part;
+            *part = part.map_or(Some(PartNumber::FIRST), |_| None);
+        }
+        4 => chain_mut(state, id).devices.push(device),
+        5 => {
+            chain_mut(state, id)
+                .devices
+                .retain(|found| *found != device);
+            chain_mut(state, other).devices.push(device);
+        }
+        6 => {
+            state.chains.remove(&id);
+        }
+        7 => chain_mut(state, id).devices.clear(),
+        _ => {
+            if let Some(DeviceKind::Container(container)) =
+                state.devices.get_mut(&device).map(|found| &mut found.kind)
+            {
+                match rng.below(3) {
+                    0 => container.chains.clear(),
+                    1 => container.chains.push(id),
+                    _ => container.chains.reverse(),
+                }
+            }
+        }
+    }
+}
+
+/// Moves a device or unwraps a container the way a front end does. Commands expect a sound
+/// project, and a refused one is rolled back, as the session does.
+fn run_container_command(state: &mut ProjectState, rng: &mut Rng) {
+    if check(state).is_err() {
+        return;
+    }
+    let (Some(device), Some(chain)) = (rng.key(&state.devices), rng.key(&state.chains)) else {
+        return;
+    };
+    let target = match rng.below(3) {
+        0 => rng.key(&state.tracks).map(DeviceTarget::Track),
+        1 => Some(DeviceTarget::Master),
+        _ => Some(DeviceTarget::Chain(chain)),
+    };
+    let command = match rng.below(3) {
+        0 => EditCommand::ContainerUnwrap { container: device },
+        _ => EditCommand::DeviceMove {
+            device,
+            index: rng.below(3),
+            target,
+        },
+    };
+    let mut edited = state.clone();
+    if crate::edit::execute(&mut edited, command, None, None).is_ok() {
+        *state = edited;
+    }
+}
+
 /// Moves, duplicates, drops and invents entries in the device chains.
 fn mutate_chains(state: &mut ProjectState, rng: &mut Rng) {
     let Some(device) = rng.key(&state.devices) else {
@@ -579,7 +720,7 @@ fn an_edit_that_changes_nothing_has_nothing_to_check() {
     assert!(matches!(&scope.tracks, Selection::Only(ids) if ids.is_empty()));
     assert!(matches!(&scope.devices, Selection::Only(ids) if ids.is_empty()));
     assert!(matches!(&scope.placements, Selection::Only(ids) if ids.is_empty()));
-    assert!(!scope.chains && !scope.routing && !scope.track_order);
+    assert!(!scope.device_chains && !scope.routing && !scope.track_order);
 }
 
 #[test]
@@ -592,7 +733,7 @@ fn a_mixer_edit_looks_at_that_track_alone() {
     let scope = Scope::of_changes(&before, &after);
 
     assert!(matches!(&scope.tracks, Selection::Only(ids) if ids == &[track]));
-    assert!(!scope.chains && !scope.routing && !scope.track_order);
+    assert!(!scope.device_chains && !scope.routing && !scope.track_order);
 }
 
 /// `OrdMap` equality and diffs skip subtrees two maps share, so they treat a value as
@@ -602,7 +743,15 @@ fn a_mixer_edit_looks_at_that_track_alone() {
 fn a_non_finite_number_in_any_registry_value_is_refused() {
     let poisoned = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     type Poison = fn(&mut ProjectState, f32);
-    let edits: [(&str, Poison); 8] = [
+    let edits: [(&str, Poison); 10] = [
+        ("chain gain", |state, value| {
+            let id = *state.chains.keys().next().unwrap();
+            chain_mut(state, id).gain_db = value;
+        }),
+        ("chain pan", |state, value| {
+            let id = *state.chains.keys().next().unwrap();
+            chain_mut(state, id).pan = value;
+        }),
         ("track gain", |state, value| {
             let id = *state.tracks.keys().next().unwrap();
             state.tracks.get_mut(&id).unwrap().gain_db = value;
@@ -978,4 +1127,123 @@ fn an_edit_that_breaks_what_depends_on_it_is_refused() {
         track.device_chain.retain(|device| *device != tapped);
     }
     assert!(refused(&after), "a sidechain's device is removed");
+}
+
+/// One case for each rule about containers.
+#[test]
+fn damaged_containers_are_refused() {
+    assert_each_refused(&[
+        // A device in two chains.
+        |state| {
+            let chains = instrument_chains(state);
+            let synth = chain_mut(state, chains[0]).devices[0];
+            chain_mut(state, chains[1]).devices = vec![synth];
+        },
+        // A chain in two containers.
+        |state| {
+            let chain = instrument_chains(state)[1];
+            container(state, DeviceCategory::Effect).chains.push(chain);
+        },
+        // A container inside itself.
+        |state| {
+            let id = container_id(state, DeviceCategory::Effect);
+            let chain = effect_chain(state);
+            chain_mut(state, chain).devices.push(id);
+        },
+        // A container and its chain that nothing else reaches.
+        |state| {
+            let id = DeviceId::new(state.allocate_id());
+            let chain = ChainId::new(state.allocate_id());
+            let mut lost = Chain::new("Lost".to_owned());
+            lost.devices.push(id);
+            state.chains.insert(chain, lost);
+            let kind = DeviceKind::Container(Container {
+                category: DeviceCategory::Effect,
+                chains: vec![chain],
+            });
+            let device = DeviceInstance {
+                id,
+                name: "Lost".to_owned(),
+                bypassed: false,
+                kind,
+            };
+            state.devices.insert(id, device);
+        },
+        // A chain in no container.
+        |state| {
+            let chain = ChainId::new(state.allocate_id());
+            state.chains.insert(chain, Chain::new("Lost".to_owned()));
+        },
+        // A listed chain that does not exist.
+        |state| {
+            container(state, DeviceCategory::Effect)
+                .chains
+                .push(ChainId::new(9_999));
+        },
+        // Nine containers deep.
+        |state| {
+            let mut chain = effect_chain(state);
+            for _ in 0..7 {
+                let add = EditCommand::ContainerAdd {
+                    target: DeviceTarget::Chain(chain),
+                    index: None,
+                    name: None,
+                };
+                let id = DeviceId::new(run(state, add));
+                let DeviceKind::Container(added) = &state.devices[&id].kind else {
+                    unreachable!();
+                };
+                chain = added.chains[0];
+            }
+        },
+        // A container without a chain.
+        |state| {
+            let chain = effect_chain(state);
+            container(state, DeviceCategory::Effect).chains.clear();
+            let devices = state.chains.remove(&chain).unwrap().devices;
+            for device in devices {
+                state.devices.remove(&device);
+            }
+        },
+        // A chain of an instrument container without an instrument.
+        |state| {
+            let chain = instrument_chains(state)[1];
+            let devices = std::mem::take(&mut chain_mut(state, chain).devices);
+            state.devices.remove(&devices[0]);
+        },
+        // An instrument in an effect container.
+        |state| {
+            let second = instrument_chains(state)[1];
+            let synth = chain_mut(state, second).devices[0];
+            let effects = effect_chain(state);
+            chain_mut(state, effects).devices.push(synth);
+            chain_mut(state, second).devices.clear();
+        },
+        // A missing part, and a part where there is none.
+        |state| {
+            let chain = instrument_chains(state)[0];
+            chain_mut(state, chain).part = None;
+        },
+        |state| {
+            let chain = effect_chain(state);
+            chain_mut(state, chain).part = Some(PartNumber::FIRST);
+        },
+        // Mixer values out of range.
+        |state| {
+            let chain = effect_chain(state);
+            chain_mut(state, chain).gain_db = 25.0;
+        },
+        |state| {
+            let chain = effect_chain(state);
+            chain_mut(state, chain).pan = -2.0;
+        },
+        // A chain ID that next_id has not passed.
+        |state| {
+            let chain = effect_chain(state);
+            let moved = state.chains.remove(&chain).unwrap();
+            let ahead = ChainId::new(state.next_id);
+            state.chains.insert(ahead, moved);
+            container(state, DeviceCategory::Effect).chains = vec![ahead];
+        },
+    ]);
 }

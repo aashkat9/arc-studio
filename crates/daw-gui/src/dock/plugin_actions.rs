@@ -113,7 +113,7 @@ impl App {
         let device = self.session.as_ref()?.state().devices.get(&device)?;
         match &device.kind {
             DeviceKind::External(external) => Some((&device.name, external.format)),
-            DeviceKind::Stock(_) => None,
+            DeviceKind::Stock(_) | DeviceKind::Container(_) => None,
         }
     }
 

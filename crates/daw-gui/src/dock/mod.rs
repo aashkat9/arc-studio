@@ -4,6 +4,7 @@
 
 mod actions;
 mod add_card;
+mod container_card;
 pub mod device_card;
 pub(crate) mod drum_card;
 mod editor;
@@ -210,6 +211,7 @@ pub(crate) fn card_width(device: &DeviceInstance) -> f32 {
         },
         DeviceKind::Stock(StockDevice::ParametricEq(_)) => layout::EQ_CARD_WIDTH,
         DeviceKind::Stock(StockDevice::Synth(_)) => layout::SYNTH_CARD_WIDTH,
+        DeviceKind::Container(_) => layout::CONTAINER_CARD_WIDTH,
     };
     match device.category() {
         DeviceCategory::Generator => controls + layout::GENERATOR_EDGE_WIDTH,
@@ -339,12 +341,16 @@ fn devices_bar_items(app: &App) -> Element<'_, Message> {
     if let Some(target) = app.view.dock_target
         && let Some(chain) = chain_of(state, target)
     {
-        let generators = usize::from(generator_of(state, target).is_some());
-        if generators > 0 {
-            let color = accent_of(state, target);
-            items = items.push(count_key(color, generators, "generator"));
+        let generator = generator_of(state, target).and_then(|id| state.devices.get(&id));
+        if let Some(generator) = generator {
+            let (count, word) = match &generator.kind {
+                DeviceKind::Container(found) => (found.chains.len(), "instrument"),
+                DeviceKind::Stock(_) | DeviceKind::External(_) => (1, "generator"),
+            };
+            items = items.push(count_key(accent_of(state, target), count, word));
         }
-        items = items.push(count_key(theme::EFFECT, chain.len() - generators, "effect"));
+        let effects = chain.len() - usize::from(generator.is_some());
+        items = items.push(count_key(theme::EFFECT, effects, "effect"));
     }
     items.into()
 }
@@ -384,7 +390,8 @@ fn target_picker<'a>(app: &'a App, state: &'a ProjectState) -> Element<'a, Messa
     let icon = match current.as_ref().map(|choice| choice.target) {
         Some(DeviceTarget::Track(track)) => Some(track_icon(state, track)),
         Some(DeviceTarget::Master) => Some(Icon::SlidersVertical),
-        None => None,
+        // The dock does not open a chain yet.
+        Some(DeviceTarget::Chain(_)) | None => None,
     };
     let picker = dropdown(choices, current, |choice| {
         Message::Dock(DockMessage::Target(choice.target))
@@ -420,6 +427,16 @@ pub(crate) fn generator_of(state: &ProjectState, target: DeviceTarget) -> Option
             .get(id)
             .is_some_and(|device| device.category() == DeviceCategory::Generator)
     })
+}
+
+/// The generator of `target`'s chain when another can take its place. Changing a container
+/// for another instrument would delete its chains, so it is refused.
+pub(crate) fn replaceable_generator(
+    state: &ProjectState,
+    target: DeviceTarget,
+) -> Option<DeviceId> {
+    generator_of(state, target)
+        .filter(|id| !matches!(state.devices[id].kind, DeviceKind::Container(_)))
 }
 
 fn devices_body(app: &App) -> Element<'_, Message> {
@@ -581,6 +598,6 @@ pub(crate) fn slot_edge(
 fn accent_of(state: &ProjectState, target: DeviceTarget) -> iced::Color {
     match target {
         DeviceTarget::Track(track) => track_color(state, track),
-        DeviceTarget::Master => theme::PLAY,
+        DeviceTarget::Master | DeviceTarget::Chain(_) => theme::PLAY,
     }
 }

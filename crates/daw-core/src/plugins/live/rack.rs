@@ -205,7 +205,7 @@ impl LivePlugins {
             .values()
             .filter_map(|device| match &device.kind {
                 DeviceKind::External(external) => Some((device, external)),
-                DeviceKind::Stock(_) => None,
+                DeviceKind::Stock(_) | DeviceKind::Container(_) => None,
             })
             .collect();
         let before = std::mem::take(&mut self.left_out);
@@ -332,7 +332,7 @@ impl LivePlugins {
             .find(|(id, _)| rack.state(**id) == Some(RackState::Loading))
             .and_then(|(_, device)| match &device.kind {
                 DeviceKind::External(external) => Some(external.plugin_name.clone()),
-                DeviceKind::Stock(_) => None,
+                DeviceKind::Stock(_) | DeviceKind::Container(_) => None,
             })
     }
 

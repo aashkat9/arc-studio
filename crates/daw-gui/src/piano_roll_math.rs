@@ -4,8 +4,7 @@
 use std::collections::BTreeSet;
 
 use daw_model::{
-    MAX_TICK, MidiClip, MidiNote, NoteId, PartNumber, Tick, TimeSignatureMap, bar_beat_sixteenth,
-    bar_start,
+    MAX_TICK, MidiNote, MidiPart, NoteId, Tick, TimeSignatureMap, bar_beat_sixteenth, bar_start,
 };
 use iced::{Point, Size};
 
@@ -164,28 +163,24 @@ pub struct NoteHit {
 
 /// The note under `point`. Of two that overlap, the one drawn last.
 #[must_use]
-pub fn note_hit(clip: &MidiClip, axes: &RollAxes, point: Point) -> Option<NoteHit> {
-    clip.part(PartNumber::FIRST)
-        .notes
-        .iter()
-        .rev()
-        .find_map(|(id, note)| {
-            let (left, right, top, bottom) = axes.note_bounds(note);
-            let inside = point.x >= left && point.x < right && point.y >= top && point.y < bottom;
-            if !inside {
-                return None;
-            }
-            // A narrow note keeps a middle to grab it by.
-            let reach = EDGE_GRAB_PX.min((right - left) / 3.0);
-            let edge = if point.x - left <= reach {
-                Some(Edge::Start)
-            } else if right - point.x <= reach {
-                Some(Edge::End)
-            } else {
-                None
-            };
-            Some(NoteHit { note: *id, edge })
-        })
+pub fn note_hit(part: &MidiPart, axes: &RollAxes, point: Point) -> Option<NoteHit> {
+    part.notes.iter().rev().find_map(|(id, note)| {
+        let (left, right, top, bottom) = axes.note_bounds(note);
+        let inside = point.x >= left && point.x < right && point.y >= top && point.y < bottom;
+        if !inside {
+            return None;
+        }
+        // A narrow note keeps a middle to grab it by.
+        let reach = EDGE_GRAB_PX.min((right - left) / 3.0);
+        let edge = if point.x - left <= reach {
+            Some(Edge::Start)
+        } else if right - point.x <= reach {
+            Some(Edge::End)
+        } else {
+            None
+        };
+        Some(NoteHit { note: *id, edge })
+    })
 }
 
 /// Whether the line from `from` to `to` goes through the rectangle.
@@ -215,9 +210,8 @@ fn segment_crosses(
 
 /// The notes a pointer moving from `from` to `to` crosses, so that a fast stroke skips none.
 #[must_use]
-pub fn notes_on_path(clip: &MidiClip, axes: &RollAxes, from: Point, to: Point) -> Vec<NoteId> {
-    clip.part(PartNumber::FIRST)
-        .notes
+pub fn notes_on_path(part: &MidiPart, axes: &RollAxes, from: Point, to: Point) -> Vec<NoteId> {
+    part.notes
         .iter()
         .filter(|(_, note)| segment_crosses(from, to, axes.note_bounds(note)))
         .map(|(id, _)| *id)
@@ -226,9 +220,8 @@ pub fn notes_on_path(clip: &MidiClip, axes: &RollAxes, from: Point, to: Point) -
 
 /// The notes that overlap the box between corners `a` and `b`.
 #[must_use]
-pub fn notes_in_box(clip: &MidiClip, axes: &RollAxes, a: Point, b: Point) -> BTreeSet<NoteId> {
-    clip.part(PartNumber::FIRST)
-        .notes
+pub fn notes_in_box(part: &MidiPart, axes: &RollAxes, a: Point, b: Point) -> BTreeSet<NoteId> {
+    part.notes
         .iter()
         .filter(|(_, note)| {
             let (left, right, top, bottom) = axes.note_bounds(note);
@@ -246,7 +239,7 @@ pub fn notes_in_box(clip: &MidiClip, axes: &RollAxes, a: Point, b: Point) -> BTr
 /// only claims the stems stacked on its own.
 #[must_use]
 pub fn velocity_targets(
-    clip: &MidiClip,
+    part: &MidiPart,
     axes: &RollAxes,
     from_x: f32,
     to_x: f32,
@@ -258,9 +251,8 @@ pub fn velocity_targets(
     let lone = selection
         .first()
         .filter(|_| !only_selected)
-        .and_then(|id| Some((*id, clip.part(PartNumber::FIRST).notes.get(id)?.start)));
-    clip.part(PartNumber::FIRST)
-        .notes
+        .and_then(|id| Some((*id, part.notes.get(id)?.start)));
+    part.notes
         .iter()
         .filter(|(id, _)| !only_selected || selection.contains(id))
         .filter(|(id, note)| lone.is_none_or(|(one, start)| **id == one || note.start != start))
@@ -413,7 +405,6 @@ mod tests {
     use daw_model::{PPQN, TimeSignature};
 
     use super::*;
-    use daw_model::MidiPart;
 
     fn axes(origin: i64) -> RollAxes {
         RollAxes {
@@ -438,22 +429,13 @@ mod tests {
         }
     }
 
-    fn clip(notes: &[MidiNote]) -> MidiClip {
-        MidiClip {
-            grown_from: None,
-            length: Tick(3_840),
-            parts: std::iter::once((
-                PartNumber::FIRST,
-                MidiPart {
-                    notes: notes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, note)| (NoteId::new(i as u64 + 1), *note))
-                        .collect(),
-                    controllers: Vec::new(),
-                },
-            ))
-            .collect(),
+    fn part(notes: &[MidiNote]) -> MidiPart {
+        let numbered = (1..).zip(notes);
+        MidiPart {
+            notes: numbered
+                .map(|(id, note)| (NoteId::new(id), *note))
+                .collect(),
+            controllers: Vec::new(),
         }
     }
 
@@ -471,24 +453,8 @@ mod tests {
 
     #[test]
     fn one_selected_note_takes_only_its_own_column_of_the_velocity_lane() {
-        let mut clip = MidiClip {
-            grown_from: None,
-            length: Tick(4 * PPQN),
-            parts: Default::default(),
-        };
         // Two notes stacked at the start, one a beat later.
-        for (id, start, pitch) in [(1, 0, 60), (2, 0, 64), (3, PPQN, 67)] {
-            let note = MidiNote {
-                start: Tick(start),
-                length: Tick(PPQN),
-                pitch,
-                velocity: 100,
-                channel: 0,
-            };
-            clip.edit_part(PartNumber::FIRST, |part| {
-                part.notes.insert(NoteId::new(id), note);
-            });
-        }
+        let part = part(&[note(0, PPQN, 60), note(0, PPQN, 64), note(PPQN, PPQN, 67)]);
         let axes = RollAxes {
             viewport: Viewport {
                 scroll_x_ticks: 0.0,
@@ -501,7 +467,7 @@ mod tests {
         };
         let selection = BTreeSet::from([NoteId::new(2)]);
 
-        let swept = velocity_targets(&clip, &axes, KEYS_WIDTH, KEYS_WIDTH + 100.0, &selection);
+        let swept = velocity_targets(&part, &axes, KEYS_WIDTH, KEYS_WIDTH + 100.0, &selection);
 
         assert_eq!(swept, [NoteId::new(2), NoteId::new(3)]);
     }
@@ -552,62 +518,62 @@ mod tests {
     #[test]
     fn a_hit_finds_the_last_drawn_note_and_its_edges() {
         let axes = axes(0);
-        let clip = clip(&[note(0, 960, 60), note(480, 960, 60)]);
+        let part = part(&[note(0, 960, 60), note(480, 960, 60)]);
         let y = axes.pitch_to_y(60) + 2.0;
-        let hit = |x| note_hit(&clip, &axes, Point::new(x, y));
+        let hit = |x| note_hit(&part, &axes, Point::new(x, y));
         assert_eq!(hit(axes.tick_to_x(600)).unwrap().note, id(2));
         assert_eq!(hit(axes.tick_to_x(600)).unwrap().edge, None);
         assert_eq!(hit(axes.tick_to_x(1)).unwrap().edge, Some(Edge::Start));
         assert_eq!(hit(axes.tick_to_x(1_430)).unwrap().edge, Some(Edge::End));
         assert_eq!(hit(axes.tick_to_x(2_000)), None);
-        assert_eq!(note_hit(&clip, &axes, Point::new(100.0, y - 20.0)), None);
+        assert_eq!(note_hit(&part, &axes, Point::new(100.0, y - 20.0)), None);
     }
 
     #[test]
     fn a_narrow_note_keeps_a_middle_to_grab() {
         let axes = axes(0);
         // 6 px wide, so each edge takes 2 px.
-        let clip = clip(&[note(0, 60, 60)]);
+        let part = part(&[note(0, 60, 60)]);
         let y = axes.pitch_to_y(60) + 2.0;
         let x = axes.tick_to_x(30);
-        assert_eq!(note_hit(&clip, &axes, Point::new(x, y)).unwrap().edge, None);
+        assert_eq!(note_hit(&part, &axes, Point::new(x, y)).unwrap().edge, None);
     }
 
     #[test]
     fn a_fast_erase_stroke_crosses_every_note_in_its_way() {
         let axes = axes(0);
         let notes = [note(0, 240, 64), note(960, 240, 62), note(1_920, 240, 60)];
-        let clip = clip(&notes);
+        let part = part(&notes);
         let from = center(&axes, &notes[0]);
         let to = center(&axes, &notes[2]);
-        assert_eq!(notes_on_path(&clip, &axes, from, to), [id(1), id(2), id(3)]);
-        assert_eq!(notes_on_path(&clip, &axes, from, from), [id(1)]);
+        assert_eq!(notes_on_path(&part, &axes, from, to), [id(1), id(2), id(3)]);
+        assert_eq!(notes_on_path(&part, &axes, from, from), [id(1)]);
     }
 
     #[test]
     fn a_box_selects_what_it_overlaps_from_any_corner() {
         let axes = axes(0);
         let notes = [note(0, 240, 64), note(960, 240, 62), note(1_920, 240, 60)];
-        let clip = clip(&notes);
+        let part = part(&notes);
         let a = center(&axes, &notes[0]);
         let b = center(&axes, &notes[1]);
         let both = [id(1), id(2)].into_iter().collect();
-        assert_eq!(notes_in_box(&clip, &axes, a, b), both);
-        assert_eq!(notes_in_box(&clip, &axes, b, a), both);
+        assert_eq!(notes_in_box(&part, &axes, a, b), both);
+        assert_eq!(notes_in_box(&part, &axes, b, a), both);
     }
 
     #[test]
     fn a_velocity_sweep_changes_the_notes_it_passes_or_only_the_selected_ones() {
         let axes = axes(0);
-        let clip = clip(&[note(0, 240, 60), note(960, 240, 62), note(1_920, 240, 64)]);
+        let part = part(&[note(0, 240, 60), note(960, 240, 62), note(1_920, 240, 64)]);
         let (from, to) = (axes.tick_to_x(960), axes.tick_to_x(0));
         let none = BTreeSet::new();
         assert_eq!(
-            velocity_targets(&clip, &axes, from, to, &none),
+            velocity_targets(&part, &axes, from, to, &none),
             [id(1), id(2)]
         );
         let only = [id(2), id(3)].into_iter().collect();
-        assert_eq!(velocity_targets(&clip, &axes, from, to, &only), [id(2)]);
+        assert_eq!(velocity_targets(&part, &axes, from, to, &only), [id(2)]);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use daw_model::{DeviceId, RuntimeAction, TrackId, TrackKind};
+use daw_model::{DeviceId, PartNumber, RuntimeAction, TrackId};
 use iced::keyboard::key::{Code, Physical};
 
 use crate::app::App;
@@ -22,8 +22,8 @@ pub(crate) struct TypingKeyboard {
     base: u8,
     /// The pitch each held key started, so an octave change cannot strand a note.
     held: BTreeMap<char, u8>,
-    /// The track the held notes sound on.
-    track: Option<TrackId>,
+    /// The track and part the held notes sound on.
+    plays: Option<(TrackId, PartNumber)>,
 }
 
 impl Default for TypingKeyboard {
@@ -32,15 +32,15 @@ impl Default for TypingKeyboard {
             on: false,
             base: START_BASE,
             held: BTreeMap::new(),
-            track: None,
+            plays: None,
         }
     }
 }
 
 impl TypingKeyboard {
-    /// Takes a key going down or up, for the notes of `track`. `true` when the notes to sound
+    /// Takes a key going down or up, for the notes of the track and part in `plays`. `true` when the notes to sound
     /// changed.
-    fn key(&mut self, key: char, pressed: bool, track: Option<TrackId>) -> bool {
+    fn key(&mut self, key: char, pressed: bool, plays: Option<(TrackId, PartNumber)>) -> bool {
         if !pressed {
             return self.held.remove(&key).is_some();
         }
@@ -48,12 +48,12 @@ impl TypingKeyboard {
             'z' => self.base = self.base.saturating_sub(12).max(LOWEST_BASE),
             'x' => self.base = (self.base + 12).min(HIGHEST_BASE),
             _ => {
-                let (Some(offset), Some(track)) = (semitone(key), track) else {
+                let (Some(offset), Some(_)) = (semitone(key), plays) else {
                     return false;
                 };
-                if self.track != Some(track) {
+                if self.plays != plays {
                     self.held.clear();
-                    self.track = Some(track);
+                    self.plays = plays;
                 }
                 return self.held.insert(key, self.base + offset).is_none();
             }
@@ -63,8 +63,10 @@ impl TypingKeyboard {
 
     /// What the engine should be sounding now.
     fn action(&self) -> Option<RuntimeAction> {
+        let (track, part) = self.plays?;
         Some(RuntimeAction::HoldKeys {
-            track: self.track?,
+            track,
+            part,
             pitches: self.held.values().copied().collect(),
             velocity: VELOCITY,
         })
@@ -143,17 +145,12 @@ impl App {
     }
 
     fn play_typed_key(&mut self, key: char, pressed: bool, track: Option<TrackId>) {
-        // Only an instrument track has something to play.
-        let track = track.filter(|id| {
-            self.session.as_ref().is_some_and(|session| {
-                session
-                    .state()
-                    .tracks
-                    .get(id)
-                    .is_some_and(|track| track.kind == TrackKind::Instrument)
-            })
+        // The first instrument plays. An audio track has none.
+        let plays = track.and_then(|id| {
+            let parts = self.session.as_ref()?.state().parts_played(id);
+            Some((id, *parts.first()?))
         });
-        if self.typing.key(key, pressed, track) {
+        if self.typing.key(key, pressed, plays) {
             self.send_typed_keys();
         }
     }
@@ -171,7 +168,11 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use daw_model::{EditCommand, OutputTarget, TrackKind};
+    use tempfile::TempDir;
+
     use super::*;
+    use crate::app::tests::app_with_project;
 
     fn pitches(keyboard: &TypingKeyboard) -> Vec<u8> {
         keyboard.held.values().copied().collect()
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn keys_hold_a_chord_and_an_octave_change_keeps_held_notes() {
-        let track = Some(TrackId::new(1));
+        let track = Some((TrackId::new(1), PartNumber::FIRST));
         let mut keyboard = TypingKeyboard::default();
 
         assert!(keyboard.key('a', true, track));
@@ -199,11 +200,48 @@ mod tests {
     #[test]
     fn a_key_for_another_track_lets_go_of_the_first() {
         let mut keyboard = TypingKeyboard::default();
-        keyboard.key('a', true, Some(TrackId::new(1)));
-        keyboard.key('s', true, Some(TrackId::new(2)));
+        keyboard.key('a', true, Some((TrackId::new(1), PartNumber::FIRST)));
+        keyboard.key('s', true, Some((TrackId::new(2), PartNumber::FIRST)));
 
-        assert_eq!(keyboard.track, Some(TrackId::new(2)));
+        assert_eq!(keyboard.plays, Some((TrackId::new(2), PartNumber::FIRST)));
         assert_eq!(pitches(&keyboard), [62]);
+    }
+
+    #[test]
+    fn typed_keys_play_the_first_instrument_of_the_track() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let session = app.session.as_mut().unwrap();
+        let mut add_track = |kind| {
+            let track = EditCommand::TrackAdd {
+                name: "Track".to_owned(),
+                output: OutputTarget::Master,
+                kind,
+            };
+            TrackId::new(session.apply(track).unwrap().created.unwrap())
+        };
+        let audio = add_track(TrackKind::Audio);
+        let keys = add_track(TrackKind::Instrument);
+        app.play_typed_key('a', true, Some(audio));
+        assert_eq!(app.typing.plays, None);
+
+        let session = app.session.as_mut().unwrap();
+        let synth = session.state().tracks[&keys].device_chain[0];
+        let wrap = EditCommand::DeviceWrap {
+            devices: vec![synth],
+            name: None,
+        };
+        session.apply(wrap).unwrap();
+        let chain = *session.state().chains.keys().next().unwrap();
+        let part = "4".parse().unwrap();
+        let set_part = EditCommand::ChainSetPart {
+            chain,
+            part: Some(part),
+        };
+        session.apply(set_part).unwrap();
+        app.play_typed_key('a', true, Some(keys));
+
+        assert_eq!(app.typing.plays, Some((keys, part)));
     }
 
     #[test]
@@ -212,7 +250,7 @@ mod tests {
         for _ in 0..20 {
             keyboard.key('x', true, None);
         }
-        keyboard.key(';', true, Some(TrackId::new(1)));
+        keyboard.key(';', true, Some((TrackId::new(1), PartNumber::FIRST)));
         assert_eq!(pitches(&keyboard), [124]);
     }
 }

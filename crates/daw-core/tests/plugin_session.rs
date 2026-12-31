@@ -89,7 +89,7 @@ fn insert_effect(plugins: &TestPlugins, session: &mut Session) -> DeviceId {
 fn external(session: &Session, device: DeviceId) -> ExternalDevice {
     match &session.state().devices[&device].kind {
         DeviceKind::External(external) => external.clone(),
-        DeviceKind::Stock(_) => panic!("not a plugin"),
+        DeviceKind::Stock(_) | DeviceKind::Container(_) => panic!("not a plugin"),
     }
 }
 
@@ -241,7 +241,7 @@ fn a_plugin_generator_follows_the_instrument_track_rules(plugins: &'static TestP
     assert!(session.apply(second).is_err());
 
     let replace = EditCommand::GeneratorReplace {
-        track,
+        target: DeviceTarget::Track(track),
         device: plugin(plugins, DeviceCategory::Generator),
     };
     session.apply(replace).unwrap();
@@ -410,7 +410,7 @@ fn a_plugin_generator_is_silent(plugins: &'static TestPlugins) {
     assert!(peak(&session, "synth.wav") > 0.0);
 
     let replace = EditCommand::GeneratorReplace {
-        track,
+        target: DeviceTarget::Track(track),
         device: plugin(plugins, DeviceCategory::Generator),
     };
     session.apply(replace).unwrap();

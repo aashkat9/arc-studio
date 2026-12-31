@@ -2,15 +2,16 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use daw_audio::{AssetCache, RamSource};
 use daw_dsp::{AudioBuffers, AudioProcessor, Event, PlayedNoteId, ProcessConfig, ProcessContext};
 use daw_model::{
-    Asset, AssetId, AudioClip, Clip, ClipId, DeviceId, DeviceInstance, DeviceKind, DrumKit,
-    MidiClip, MidiController, MidiNote, MidiPart, NoteId, NoteSupport, OutputTarget, Pad, PadLayer,
-    PartNumber, Placement, PlacementId, ProjectState, SendEdge, StockDevice, Tick, TickRange,
-    Track, TrackId,
+    Asset, AssetId, AudioClip, Chain, ChainId, Clip, ClipId, Container, DeviceCategory, DeviceId,
+    DeviceInstance, DeviceKind, DeviceTarget, DrumKit, MidiClip, MidiController, MidiNote,
+    MidiPart, NoteId, NoteSupport, OutputTarget, Pad, PadLayer, PartNumber, Placement, PlacementId,
+    ProjectState, SendEdge, StockDevice, Tick, TickRange, Track, TrackId, TrackKind,
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -79,6 +80,78 @@ impl TestProject {
     }
 
     pub fn add_device(&mut self, track: TrackId, device: StockDevice) -> DeviceId {
+        if device.category() == DeviceCategory::Generator {
+            self.state.tracks.get_mut(&track).unwrap().kind = TrackKind::Instrument;
+        }
+        self.add_device_to(DeviceTarget::Track(track), device)
+    }
+
+    pub fn add_device_to(&mut self, target: DeviceTarget, device: StockDevice) -> DeviceId {
+        let id = self.register_device(DeviceKind::Stock(device));
+        self.devices_of(target).push(id);
+        id
+    }
+
+    /// Puts the devices at `range` of a chain in a container with one chain, which plays part 1
+    /// when it holds a track's instrument.
+    pub fn wrap(&mut self, target: DeviceTarget, range: Range<usize>) -> (DeviceId, ChainId) {
+        let start = range.start;
+        let devices: Vec<DeviceId> = self.devices_of(target).drain(range).collect();
+        let has_instrument = devices
+            .iter()
+            .any(|id| self.state.devices[id].category() == DeviceCategory::Generator);
+        let category = if has_instrument {
+            DeviceCategory::Generator
+        } else {
+            DeviceCategory::Effect
+        };
+        let chains = Vec::new();
+        let container = self.register_device(DeviceKind::Container(Container { category, chains }));
+        self.devices_of(target).insert(start, container);
+        let chain = self.add_chain(container);
+        self.chain(chain).devices = devices;
+        if has_instrument && matches!(target, DeviceTarget::Track(_)) {
+            self.chain(chain).part = Some(PartNumber::FIRST);
+        }
+        (container, chain)
+    }
+
+    /// Puts the devices of a container's first chain where the container is.
+    pub fn unwrap(&mut self, target: DeviceTarget, container: DeviceId) {
+        let kind = self.state.devices.remove(&container).unwrap().kind;
+        let DeviceKind::Container(found) = kind else {
+            panic!("not a container");
+        };
+        let devices = self.state.chains.remove(&found.chains[0]).unwrap().devices;
+        let siblings = self.devices_of(target);
+        let position = siblings.iter().position(|id| *id == container).unwrap();
+        siblings.splice(position..=position, devices);
+    }
+
+    pub fn add_chain(&mut self, container: DeviceId) -> ChainId {
+        let id = ChainId::new(self.state.allocate_id());
+        self.state.chains.insert(id, Chain::new("chain".to_owned()));
+        let kind = &mut self.state.devices.get_mut(&container).unwrap().kind;
+        let DeviceKind::Container(found) = kind else {
+            panic!("not a container");
+        };
+        found.chains.push(id);
+        id
+    }
+
+    pub fn chain(&mut self, id: ChainId) -> &mut Chain {
+        self.state.chains.get_mut(&id).unwrap()
+    }
+
+    fn devices_of(&mut self, target: DeviceTarget) -> &mut Vec<DeviceId> {
+        match target {
+            DeviceTarget::Master => &mut self.state.master.device_chain,
+            DeviceTarget::Track(id) => &mut self.state.tracks.get_mut(&id).unwrap().device_chain,
+            DeviceTarget::Chain(id) => &mut self.chain(id).devices,
+        }
+    }
+
+    fn register_device(&mut self, kind: DeviceKind) -> DeviceId {
         let id = DeviceId::new(self.state.allocate_id());
         self.state.devices.insert(
             id,
@@ -86,15 +159,9 @@ impl TestProject {
                 id,
                 name: "device".to_owned(),
                 bypassed: false,
-                kind: DeviceKind::Stock(device),
+                kind,
             },
         );
-        self.state
-            .tracks
-            .get_mut(&track)
-            .unwrap()
-            .device_chain
-            .push(id);
         id
     }
 
@@ -213,7 +280,8 @@ impl TestProject {
             .unwrap();
     }
 
-    /// Places a new MIDI clip of `length` ticks on `track` from `start_tick`, all of it.
+    /// Places a new MIDI clip of `length` ticks on `track` from `start_tick`, all of it. Makes
+    /// it an instrument track, the only kind that has notes.
     pub fn place_midi(
         &mut self,
         track: TrackId,
@@ -222,6 +290,7 @@ impl TestProject {
         start_tick: u64,
         length: u64,
     ) -> ClipId {
+        self.state.tracks.get_mut(&track).unwrap().kind = TrackKind::Instrument;
         let notes = notes
             .iter()
             .map(|note| (NoteId::new(self.state.allocate_id()), *note))

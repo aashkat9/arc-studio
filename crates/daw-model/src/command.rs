@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AudioOutputSettings, AuditionNote, ClipId, DeviceId, DeviceKind, DeviceTarget, MonitorMode,
-    NoteId, OutputTarget, ParamId, PartNumber, PlacementId, Tick, TickRange, TrackId, TrackInput,
-    TrackKind,
+    AudioOutputSettings, AuditionNote, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
+    MonitorMode, NoteId, OutputTarget, ParamId, PartNumber, PlacementId, Tick, TickRange, TrackId,
+    TrackInput, TrackKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,11 +405,11 @@ pub enum EditCommand {
         /// The device and its settings.
         device: DeviceKind,
     },
-    /// Swaps an instrument track's generator for a new one. The effects, notes, sends and
-    /// mixer stay.
+    /// Swaps the instrument of a track, or of a chain in an instrument container, for a new
+    /// one. The effects, notes, part, sends and mixer stay.
     GeneratorReplace {
-        /// The instrument track.
-        track: TrackId,
+        /// The instrument track or the chain.
+        target: DeviceTarget,
         /// The new generator and its settings.
         device: DeviceKind,
     },
@@ -418,12 +418,15 @@ pub enum EditCommand {
         /// The device.
         device: DeviceId,
     },
-    /// Reorders a device within the chain it is already in.
+    /// Moves a device within its chain, or to another one. An instrument stays in its chain.
     DeviceMove {
         /// The device to move.
         device: DeviceId,
-        /// Its new position in its chain.
+        /// Its new position in the chain it ends up in.
         index: usize,
+        #[serde(default)]
+        /// The chain it goes to; its own when left out.
+        target: Option<DeviceTarget>,
     },
     /// Turns a device off or back on.
     DeviceSetBypass {
@@ -475,6 +478,95 @@ pub enum EditCommand {
         device: DeviceId,
         /// A `plugin.<id>` parameter.
         param: ParamId,
+    },
+
+    /// Adds an effect container with one empty chain. Instrument containers come from
+    /// [`EditCommand::DeviceWrap`].
+    ContainerAdd {
+        /// The chain it goes into.
+        target: DeviceTarget,
+        #[serde(default)]
+        /// Its position in the chain; the end when left out.
+        index: Option<usize>,
+        #[serde(default)]
+        /// Its name; "Effect container" when left out.
+        name: Option<String>,
+    },
+    /// Puts neighbouring devices of one chain in a new container, as its first chain. It is an
+    /// instrument container when the instrument is among them.
+    DeviceWrap {
+        /// The devices.
+        devices: Vec<DeviceId>,
+        #[serde(default)]
+        /// The container's name.
+        name: Option<String>,
+    },
+    /// Puts the devices of a container's only chain where the container was. The chain's mixer
+    /// settings go away. On a track, the part of an instrument's chain becomes part 1 in the
+    /// track's clips, and what part 1 held takes its number.
+    ContainerUnwrap {
+        /// The container, with one chain left.
+        container: DeviceId,
+    },
+    /// Adds a chain at the end of a container. An instrument container gets the Basic Synth
+    /// when no device is given.
+    ChainAdd {
+        /// The container.
+        container: DeviceId,
+        #[serde(default)]
+        /// Its name; the device's name, or "Chain N", when left out.
+        name: Option<String>,
+        #[serde(default)]
+        /// The part it plays, only in a track's own instrument container. One that nothing
+        /// uses when left out.
+        part: Option<PartNumber>,
+        #[serde(default)]
+        /// Its first device.
+        device: Option<DeviceKind>,
+    },
+    /// Removes a chain with everything in it. Clips keep their notes.
+    ChainRemove {
+        /// The chain.
+        chain: ChainId,
+    },
+    /// Reorders a chain within its container.
+    ChainMove {
+        /// The chain.
+        chain: ChainId,
+        /// Its new position, from 0.
+        index: usize,
+    },
+    /// Renames a chain.
+    ChainRename {
+        /// The chain.
+        chain: ChainId,
+        /// Its new name.
+        name: String,
+    },
+    /// Changes a chain's fader, pan, mute or solo. Values left out stay as they are.
+    ChainSetMixer {
+        /// The chain.
+        chain: ChainId,
+        #[serde(default)]
+        /// Fader level in dB.
+        gain_db: Option<f32>,
+        #[serde(default)]
+        /// Pan from -1.0 (left) to 1.0 (right).
+        pan: Option<f32>,
+        #[serde(default)]
+        /// Whether the chain is silenced.
+        mute: Option<bool>,
+        #[serde(default)]
+        /// Whether only soloed chains are heard, this one among them.
+        solo: Option<bool>,
+    },
+    /// Changes which part a chain of a track's own instrument container plays.
+    ChainSetPart {
+        /// The chain.
+        chain: ChainId,
+        #[serde(default)]
+        /// The part. One that nothing uses when left out.
+        part: Option<PartNumber>,
     },
 
     /// Sends a copy of a track's signal to a bus.
@@ -582,6 +674,10 @@ pub enum RuntimeAction {
     HoldKeys {
         /// The instrument track that plays them.
         track: TrackId,
+        #[serde(default)]
+        /// The part they stand for: the instruments that play it sound them. Part 1 when left
+        /// out.
+        part: PartNumber,
         /// The MIDI keys held down, 0 to 127.
         pitches: Vec<u8>,
         /// How hard they are struck, 1 to 127.
@@ -651,6 +747,7 @@ mod tests {
             RuntimeAction::AuditionNote { note: None },
             RuntimeAction::HoldKeys {
                 track: TrackId::new(1),
+                part: PartNumber::FIRST,
                 pitches: vec![60, 64],
                 velocity: 100,
             },
