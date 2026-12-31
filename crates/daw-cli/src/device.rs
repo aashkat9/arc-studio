@@ -7,9 +7,35 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use daw_core::{MAX_STATE_BYTES, Session, drum_kit_commands, read_project};
-use daw_model::{DeviceId, DeviceInstance, DeviceKind, ParamId, get_param, param_descriptors};
+use daw_model::{
+    DeviceId, DeviceInstance, DeviceKind, EditCommand, ParamId, ProjectState, get_param,
+    param_descriptors,
+};
 
 use crate::{open_session, print_to_stdout};
+
+/// What unwrapping would drop: the chain's volume, pan and mute.
+pub(crate) fn dropped_mixer_warning(state: &ProjectState, command: &EditCommand) -> Option<String> {
+    let EditCommand::ContainerUnwrap { container } = command else {
+        return None;
+    };
+    let DeviceKind::Container(container) = &state.devices.get(container)?.kind else {
+        return None;
+    };
+    // With more chains the edit itself says why it cannot run.
+    let &[id] = container.chains.as_slice() else {
+        return None;
+    };
+    let chain = state.chains.get(&id)?;
+    if chain.gain_db == 0.0 && chain.pan == 0.0 && !chain.mute {
+        return None;
+    }
+    let muted = if chain.mute { ", muted" } else { "" };
+    Some(format!(
+        "unwrapping drops chain {id}'s settings: {} dB, pan {}{muted}",
+        chain.gain_db, chain.pan
+    ))
+}
 
 pub fn params(project: &Path, device: DeviceId) -> Result<()> {
     let state = read_project(project).with_context(|| format!("reading {}", project.display()))?;
@@ -56,6 +82,8 @@ fn print_params(out: &mut impl Write, device: &DeviceInstance) -> io::Result<()>
                 )?;
             }
         }
+        // A container has no parameters of its own.
+        DeviceKind::Container(_) => {}
     }
     Ok(())
 }

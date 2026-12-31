@@ -5,7 +5,10 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use daw_core::{CoreError, ProcessKind, Session, export_midi};
-use daw_model::{ClipId, EditCommand, MidiClip, MidiController, PartNumber, Tick};
+use daw_model::{
+    ChainId, ClipId, DeviceId, DeviceKind, EditCommand, MidiClip, MidiController, PartNumber, Tick,
+    TrackId, TrackKind,
+};
 use midly::num::{u4, u7, u15, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use tempfile::TempDir;
@@ -168,7 +171,7 @@ fn an_exported_clip_imports_back_with_what_it_plays() {
         .unwrap();
     let out = dir.path().join("out.mid");
 
-    export_midi(session.state(), clip, &out).unwrap();
+    export_midi(session.state(), clip, None, &out).unwrap();
     let copy = import(&mut session, &out).unwrap();
 
     assert_eq!(midi(&session, copy).length, Tick(1_920));
@@ -192,7 +195,7 @@ fn only_a_midi_clip_can_be_exported() {
     let session = new_session(&dir);
     let out = dir.path().join("out.mid");
 
-    let result = export_midi(session.state(), ClipId::new(99), &out);
+    let result = export_midi(session.state(), ClipId::new(99), None, &out);
 
     assert!(matches!(result, Err(CoreError::NotFound { .. })));
     assert!(!out.exists());
@@ -241,7 +244,7 @@ fn every_part_is_exported_as_a_named_track() {
     let clip = clip_with_parts(&mut session, &["1", "3"]);
     let out = dir.path().join("out.mid");
 
-    export_midi(session.state(), clip, &out).unwrap();
+    export_midi(session.state(), clip, None, &out).unwrap();
 
     let bytes = std::fs::read(&out).unwrap();
     let file = Smf::parse(&bytes).unwrap();
@@ -304,9 +307,120 @@ fn a_clip_with_only_part_2_exports_like_the_same_notes_in_part_1() {
     let export = |session: &mut Session, number: &str| {
         let clip = clip_with_parts(session, &[number]);
         let out = dir.path().join(format!("{number}.mid"));
-        export_midi(session.state(), clip, &out).unwrap();
+        export_midi(session.state(), clip, None, &out).unwrap();
         std::fs::read(out).unwrap()
     };
 
     assert_eq!(export(&mut session, "2"), export(&mut session, "1"));
+}
+
+fn created(session: &mut Session, command: EditCommand) -> u64 {
+    session.apply(command).unwrap().created.unwrap()
+}
+
+fn instrument_track(session: &mut Session) -> TrackId {
+    let command = EditCommand::TrackAdd {
+        name: "Track".to_owned(),
+        output: Default::default(),
+        kind: TrackKind::Instrument,
+    };
+    TrackId::new(created(session, command))
+}
+
+/// Puts the instrument of `track` in a container, with a chain for each of `chains`: a name
+/// and the part it plays.
+fn give_chains(session: &mut Session, track: TrackId, chains: &[(&str, &str)]) {
+    let devices = session.state().tracks[&track].device_chain.to_vec();
+    let wrap = EditCommand::DeviceWrap {
+        devices,
+        name: None,
+    };
+    let container = DeviceId::new(created(session, wrap));
+    let DeviceKind::Container(found) = &session.state().devices[&container].kind else {
+        panic!("wrapping makes a container");
+    };
+    let first: ChainId = found.chains[0];
+    for (name, number) in chains {
+        let command = EditCommand::ChainAdd {
+            container,
+            name: Some((*name).to_owned()),
+            part: Some(part(number)),
+            device: None,
+        };
+        created(session, command);
+    }
+    session
+        .apply(EditCommand::ChainRemove { chain: first })
+        .unwrap();
+}
+
+fn place(session: &mut Session, clip: ClipId, track: TrackId) {
+    let command = EditCommand::PlacementAdd {
+        clip,
+        track,
+        start: Tick(0),
+        end: None,
+    };
+    created(session, command);
+}
+
+/// The names of the tracks after the tempo track.
+fn track_names(path: &Path) -> Vec<String> {
+    let bytes = std::fs::read(path).unwrap();
+    let file = Smf::parse(&bytes).unwrap();
+    let name = |track: &Vec<TrackEvent>| match track[0].kind {
+        TrackEventKind::Meta(MetaMessage::TrackName(name)) => {
+            String::from_utf8(name.to_vec()).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    file.tracks[1..].iter().map(name).collect()
+}
+
+#[test]
+fn exported_tracks_are_named_after_the_instruments_of_a_track() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let clip = clip_with_parts(&mut session, &["1", "2", "3"]);
+    let first = instrument_track(&mut session);
+    let second = instrument_track(&mut session);
+    let without_clip = instrument_track(&mut session);
+    let layered = [("Bass", "1"), ("Keys", "2"), ("Sub", "1")];
+    give_chains(&mut session, first, &layered);
+    // Placed on the second track first: the order of the tracks counts, not of the placements.
+    place(&mut session, clip, second);
+    place(&mut session, clip, first);
+    let out = dir.path().join("out.mid");
+    let names = |track| {
+        export_midi(session.state(), clip, track, &out).unwrap();
+        track_names(&out)
+    };
+
+    assert_eq!(names(None), ["Bass + Sub", "Keys", "Part 3"]);
+    assert_eq!(names(Some(first)), names(None));
+    // A plain instrument plays part 1 only.
+    assert_eq!(names(Some(second)), ["Basic Synth", "Part 2", "Part 3"]);
+
+    std::fs::remove_file(&out).unwrap();
+    let elsewhere = export_midi(session.state(), clip, Some(without_clip), &out);
+    assert!(matches!(elsewhere, Err(CoreError::ClipNotOnTrack { .. })));
+    let missing = export_midi(session.state(), clip, Some(TrackId::new(999)), &out);
+    assert!(matches!(missing, Err(CoreError::NotFound { .. })));
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_track_changes_nothing_in_the_file_of_a_clip_with_one_part() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let clip = clip_with_parts(&mut session, &["1"]);
+    let out = dir.path().join("out.mid");
+    export_midi(session.state(), clip, None, &out).unwrap();
+    let alone = std::fs::read(&out).unwrap();
+
+    let track = instrument_track(&mut session);
+    place(&mut session, clip, track);
+    export_midi(session.state(), clip, Some(track), &out).unwrap();
+
+    assert_eq!(std::fs::read(&out).unwrap(), alone);
 }

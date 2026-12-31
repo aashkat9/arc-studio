@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use daw_model::{DeviceId, ParamId, TrackId};
+use daw_model::{ChainId, DeviceId, ParamId, PartNumber, TrackId};
 
 use crate::graph::SwapPacket;
 
@@ -43,6 +43,7 @@ pub(crate) enum TransportCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeldNotes {
     pub(crate) track: TrackId,
+    pub(crate) part: PartNumber,
     /// One bit for each MIDI key, the lowest for key 0.
     pub(crate) keys: u128,
     pub(crate) velocity: u8,
@@ -56,6 +57,11 @@ pub(crate) enum EngineCommand {
     },
     SetTrackMixer {
         track: TrackId,
+        gain_db: f32,
+        pan: f32,
+    },
+    SetChainMixer {
+        chain: ChainId,
         gain_db: f32,
         pan: f32,
     },

@@ -108,7 +108,7 @@ fn setup_with(plugins: &'static TestPlugins, clap_pick: Pick, vst3_pick: Pick) -
     };
     let track = TrackId::new(session.apply(add).unwrap().created.unwrap());
     let generator = EditCommand::GeneratorReplace {
-        track,
+        target: DeviceTarget::Track(track),
         device: test_plugin(plugins, plugins.synth),
     };
     session.apply(generator).unwrap();
@@ -170,6 +170,7 @@ impl Setup {
     pub fn peak(&mut self, engine: &mut AudioEngine) -> f32 {
         let note = AuditionNote {
             track: self.track,
+            part: Default::default(),
             pitch: 69,
             velocity: 127,
         };

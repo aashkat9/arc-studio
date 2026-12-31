@@ -65,6 +65,8 @@ gh pr create --base main --head <branch> --title "<short title>" --body "<body>"
 
 The body, new or updated, says what changed and why, in a few bullets, plus anything a reviewer must know (breaking changes, setup, what was not tested). It contains nothing else.
 
+Describe the change for someone who has not seen the work. Keep sentences short, and use the same term for the same concept throughout.
+
 ## 6. Report
 
 Give the branch, the commit subject and the PR link.

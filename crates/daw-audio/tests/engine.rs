@@ -1242,6 +1242,7 @@ fn the_device_always_holds_the_notes_under_the_playhead() {
 fn audition_of(track: TrackId, pitch: u8) -> Option<AuditionNote> {
     Some(AuditionNote {
         track,
+        part: Default::default(),
         pitch,
         velocity: 100,
     })
@@ -1308,11 +1309,14 @@ fn held_keys_sound_together_and_are_released_one_by_one() {
     let mut rig = MidiRig::new(&[], &[]);
     let keys = |pitches: &[u8]| pitches.iter().fold(0u128, |keys, &key| keys | 1 << key);
 
-    rig.controller.hold_keys(rig.track, keys(&[60, 64]), 100);
+    rig.controller
+        .hold_keys(rig.track, Default::default(), keys(&[60, 64]), 100);
     assert_eq!(rig.run(1), [(0, on(60)), (0, on(64))]);
-    rig.controller.hold_keys(rig.track, keys(&[64, 67]), 100);
+    rig.controller
+        .hold_keys(rig.track, Default::default(), keys(&[64, 67]), 100);
     assert_eq!(rig.run(1), [(0, off(60)), (0, on(67))]);
-    rig.controller.hold_keys(rig.track, 0, 100);
+    rig.controller
+        .hold_keys(rig.track, Default::default(), 0, 100);
     assert_eq!(rig.run(1), [(0, off(64)), (0, off(67))]);
     assert!(held_keys(&rig.log).is_empty());
 }

@@ -815,7 +815,7 @@ fn a_batch_script_can_set_a_new_tracks_sound() {
         &dir,
         &serde_json::json!([
             {"cmd": "track_add", "name": "Keys", "kind": "instrument", "bind": "$keys"},
-            {"cmd": "generator_replace", "track": "$keys", "device": synth, "bind": "$synth"},
+            {"cmd": "generator_replace", "target": {"track": "$keys"}, "device": synth, "bind": "$synth"},
             {"cmd": "set_device_param", "device": "$synth",
              "param": "synth.cutoff_hz", "value": 500.0},
         ]),
@@ -1168,4 +1168,263 @@ fn notes_and_controllers_go_in_the_part_the_command_line_names() {
     let parts = midi_of(&copy)["parts"].clone();
     assert_eq!(parts.as_object().unwrap().len(), 1, "{parts}");
     assert_eq!(parts["4"]["notes"].as_object().unwrap().len(), 1);
+}
+
+/// What a successful command wrote to standard error.
+#[track_caller]
+fn warnings(project_file: &Path, args: &[&str]) -> String {
+    let output = run(project_file, args);
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{args:?}: {text}");
+    text
+}
+
+/// The container and its two chains, on a new track whose instruments play parts 1 and 2.
+fn two_instruments(project_file: &Path) -> (String, String, [String; 2]) {
+    let (track, synth) = instrument_track(project_file);
+    let container = ok(project_file, &["container", "wrap", &synth]);
+    let second = ok(
+        project_file,
+        &["chain", "add", &container, "synth", "--name", "Bass"],
+    );
+    let chains = &inspect_json(project_file)["devices"][&container]["kind"]["container"]["chains"];
+    let first = chains[0].to_string();
+    (track, container, [first, second])
+}
+
+#[test]
+fn two_instruments_on_one_track_are_built_inspected_and_heard() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (track, _, [first, second]) = two_instruments(&project);
+    let clip = ok(&project, &["clip", "add-midi", "960"]);
+    ok(&project, &["note", "add", &clip, "0", "480", "72"]);
+    let low = ["note", "add", &clip, "480", "480", "48", "--part", "2"];
+    ok(&project, &low);
+    assert_eq!(
+        warnings(&project, &["place", "add", &clip, &track, "0"]),
+        ""
+    );
+
+    let summary = ok(&project, &["inspect"]);
+    for line in [
+        "\"Instrument container\" instrument container\n".to_owned(),
+        format!("      chain {first} \"Basic Synth\"  part 1, 0 dB, pan 0\n"),
+        format!("      chain {second} \"Bass\"  part 2, 0 dB, pan 0\n        device "),
+        "    part 2  1 notes, 0 controller points\n".to_owned(),
+    ] {
+        assert!(summary.contains(&line), "{line:?} in {summary}");
+    }
+    assert!(!summary.contains("no instrument for"), "{summary}");
+
+    // The peak of each half of the clip: part 1 plays in the first, part 2 in the second.
+    let halves = |name: &str| {
+        let out = dir.path().join(name);
+        ok(&project, &["render", "--out", out.to_str().unwrap()]);
+        let mut reader = hound::WavReader::open(out).unwrap();
+        let samples: Vec<f32> = reader.samples().map(Result::unwrap).collect();
+        // 480 ticks are 12,000 frames of 2 samples. The release of part 1 is left out.
+        let peak = |part: &[f32]| part.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        (peak(&samples[..24_000]), peak(&samples[44_000..48_000]))
+    };
+    let (high, low) = halves("both.wav");
+    assert!(high > 0.01 && low > 0.01, "{high} {low}");
+    ok(&project, &["chain", "mixer", &second, "--mute", "true"]);
+    let (high, low) = halves("first.wav");
+    assert!(high > 0.01 && low < 0.001, "{high} {low}");
+}
+
+#[test]
+fn chains_and_containers_are_edited_one_command_at_a_time() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (track, container, [first, second]) = two_instruments(&project);
+    let chain = |id: &str| inspect_json(&project)["chains"][id].clone();
+
+    let layer = ok(&project, &["chain", "add", &container, "--part", "1"]);
+    assert_eq!(chain(&layer)["part"], 1);
+    assert_eq!(chain(&layer)["devices"].as_array().unwrap().len(), 1);
+    ok(&project, &["chain", "part", &layer]);
+    assert_eq!(chain(&layer)["part"], 3);
+    ok(&project, &["chain", "part", &layer, "2"]);
+    assert_eq!(chain(&layer)["part"], 2);
+    ok(&project, &["chain", "rename", &layer, "Pad"]);
+    ok(
+        &project,
+        &["chain", "mixer", &layer, "--gain-db", "-3", "--pan", "-0.5"],
+    );
+    let edited = chain(&layer);
+    assert_eq!(edited["name"], "Pad");
+    assert_eq!(edited["gain_db"], -3.0);
+    assert_eq!(edited["pan"], -0.5);
+    ok(&project, &["chain", "move", &layer, "0"]);
+    let order =
+        inspect_json(&project)["devices"][&container]["kind"]["container"]["chains"].clone();
+    let order: Vec<String> = order
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    assert_eq!(order, [layer.as_str(), &first, &second]);
+
+    failure_text(&project, &["container", "unwrap", &container]);
+    ok(&project, &["chain", "remove", &layer]);
+    ok(&project, &["chain", "remove", &second]);
+    ok(&project, &["container", "unwrap", &container]);
+    assert_eq!(inspect_json(&project)["chains"], json!({}));
+
+    // An effect container starts with an empty chain, and an added one is empty too.
+    let effects = ok(
+        &project,
+        &["container", "add", &track, "--name", "Parallel"],
+    );
+    let wet = ok(&project, &["chain", "add", &effects]);
+    assert_eq!(chain(&wet)["devices"], json!([]));
+    ok(
+        &project,
+        &["device", "insert", &format!("chain:{wet}"), "gain"],
+    );
+    assert_eq!(chain(&wet)["devices"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_edit_that_leaves_notes_without_an_instrument_warns() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (track, _, [_, second]) = two_instruments(&project);
+    let clip = ok(&project, &["clip", "add-midi", "960"]);
+    let note = |part| ["note", "add", &clip, "0", "480", "60", "--part", part];
+    let silent = |part: &str| {
+        format!(
+            "warning: part {part} of clip {clip} has no instrument on track {track} \"Keys\", so \
+             it is silent\n"
+        )
+    };
+    let place = ["place", "add", &clip, &track, "0"];
+
+    // Nobody can say yet what plays a clip that is on no track.
+    assert_eq!(warnings(&project, &note("3")), "");
+    assert_eq!(warnings(&project, &place), silent("3"));
+    assert_eq!(warnings(&project, &place), "", "nothing new");
+    assert_eq!(warnings(&project, &note("3")), silent("3"));
+    assert_eq!(warnings(&project, &note("1")), "");
+    assert_eq!(warnings(&project, &note("2")), "");
+    assert_eq!(
+        warnings(&project, &["chain", "remove", &second]),
+        silent("2")
+    );
+    // The edit is saved all the same.
+    assert!(inspect_json(&project)["chains"].get(&second).is_none());
+    let summary = ok(&project, &["inspect"]);
+    let placed = ", no instrument for part 2, no instrument for part 3\n";
+    assert!(summary.contains(placed), "{summary}");
+}
+
+#[test]
+fn a_batch_warns_about_silent_notes_only_when_it_is_done() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (track, synth) = instrument_track(&project);
+    let number = |id: &str| id.parse::<u64>().unwrap();
+    let mut script = vec![
+        json!({"cmd": "device_wrap", "devices": [number(&synth)], "bind": "$box"}),
+        json!({"cmd": "midi_clip_add", "length": 960, "bind": "$clip"}),
+        json!({"cmd": "midi_note_add", "clip": "$clip", "part": 2, "start": 0, "length": 480,
+               "pitch": 60, "velocity": 100}),
+        json!({"cmd": "placement_add", "clip": "$clip", "track": number(&track), "start": 0}),
+    ];
+    let without = write_script(&dir, &json!(script));
+    assert_eq!(
+        warnings(&project, &["batch", &without]).lines().count(),
+        1,
+        "nothing plays part 2"
+    );
+
+    script[0] = json!({"cmd": "track_set_mixer", "track": number(&track), "gain_db": -1.0});
+    script.push(json!({"cmd": "chain_add", "container": 0, "part": 2}));
+    let devices = inspect_json(&project)["tracks"][&track]["device_chain"].clone();
+    script[4]["container"] = devices[0].clone();
+    let with = write_script(&dir, &json!(script));
+    assert_eq!(warnings(&project, &["batch", &with]), "");
+}
+
+#[test]
+fn an_exported_file_names_the_instruments_of_the_track_asked_for() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (first, _, _) = two_instruments(&project);
+    let (second, _) = instrument_track(&project);
+    let clip = ok(&project, &["clip", "add-midi", "960"]);
+    ok(&project, &["note", "add", &clip, "0", "480", "72"]);
+    let low = ["note", "add", &clip, "0", "480", "48", "--part", "2"];
+    ok(&project, &low);
+    ok(&project, &["place", "add", &clip, &first, "0"]);
+    let out = dir.path().join("out.mid");
+    let out = out.to_str().unwrap();
+    let has = |name: &str| {
+        let bytes = fs::read(out).unwrap();
+        bytes
+            .windows(name.len())
+            .any(|part| part == name.as_bytes())
+    };
+
+    ok(&project, &["export-midi", &clip, out]);
+    assert!(has("Bass") && !has("Part 2"));
+
+    let on_second = ["export-midi", &clip, out, "--track", &second];
+    assert!(failure_text(&project, &on_second).contains("is not on track"));
+    ok(&project, &["place", "add", &clip, &second, "0"]);
+    ok(&project, &on_second);
+    assert!(has("Part 2") && !has("Bass"));
+}
+
+#[test]
+fn a_container_is_bypassed_and_switched_on_again() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (_, container, _) = two_instruments(&project);
+    let bypassed = || inspect_json(&project)["devices"][&container]["bypassed"].clone();
+
+    ok(&project, &["device", "bypass", &container, "true"]);
+    assert_eq!(bypassed(), true);
+    ok(&project, &["device", "bypass", &container, "false"]);
+    assert_eq!(bypassed(), false);
+}
+
+#[test]
+fn an_unwrap_that_drops_a_chains_mixer_settings_warns() {
+    let dir = TempDir::new().unwrap();
+    let project = new_project_file(&dir);
+    let (_, container, [_, second]) = two_instruments(&project);
+    ok(&project, &["chain", "remove", &second]);
+    let chain =
+        inspect_json(&project)["devices"][&container]["kind"]["container"]["chains"][0].to_string();
+    let unwrap = ["container", "unwrap", &container];
+    let untouched = dir.path().join("untouched.arc");
+    std::fs::copy(&project, &untouched).unwrap();
+    assert_eq!(warnings(&untouched, &unwrap), "");
+
+    ok(
+        &project,
+        &[
+            "chain",
+            "mixer",
+            &chain,
+            "--gain-db",
+            "-12",
+            "--mute",
+            "true",
+        ],
+    );
+    let in_batch = dir.path().join("batch.arc");
+    std::fs::copy(&project, &in_batch).unwrap();
+    let expected =
+        format!("warning: unwrapping drops chain {chain}'s settings: -12 dB, pan 0, muted\n");
+    assert_eq!(warnings(&project, &unwrap), expected);
+    let script = write_script(
+        &dir,
+        &json!([{"cmd": "container_unwrap", "container": container.parse::<u64>().unwrap()}]),
+    );
+    assert_eq!(warnings(&in_batch, &["batch", &script]), expected);
 }

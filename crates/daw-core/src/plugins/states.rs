@@ -50,7 +50,7 @@ pub(crate) fn named_states(state: &ProjectState) -> BTreeSet<&str> {
         .values()
         .filter_map(|device| match &device.kind {
             DeviceKind::External(external) => external.state.sha256.as_deref(),
-            DeviceKind::Stock(_) => None,
+            DeviceKind::Stock(_) | DeviceKind::Container(_) => None,
         })
         .collect()
 }

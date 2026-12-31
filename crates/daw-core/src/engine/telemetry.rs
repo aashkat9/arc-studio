@@ -83,6 +83,11 @@ pub(crate) fn read_telemetry(engine: &mut EngineHandle, state: &ProjectState) ->
             .into_iter()
             .map(|(track, level)| (track, meter_level(level)))
             .collect(),
+        chains: meters
+            .chains
+            .into_iter()
+            .map(|(chain, level)| (chain, meter_level(level)))
+            .collect(),
         master: meter_level(meters.master),
         devices: meters
             .devices

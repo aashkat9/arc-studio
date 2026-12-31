@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use daw_math::db_to_gain;
 use daw_model::{OutputTarget, ProjectState, TrackId};
 
+use super::pieces::Pieces;
 use crate::error::EngineError;
+use crate::graph::NodeOwner;
 
 pub(super) struct EdgeSpec {
     pub(super) from: usize,
@@ -62,28 +64,31 @@ pub(super) fn processing_order(state: &ProjectState) -> Result<Vec<TrackId>, Eng
     Ok(order)
 }
 
+/// The connections between tracks, and from them to the master. Sound leaves a track at its
+/// last piece and enters another at its first.
 pub(super) fn collect_edges(
     state: &ProjectState,
     track_ids: &[TrackId],
-    master_index: usize,
+    pieces: &Pieces,
 ) -> Result<Vec<EdgeSpec>, EngineError> {
-    let index_of = |id: TrackId| track_ids.iter().position(|t| *t == id);
+    let entry_of = |id: TrackId| pieces.first.get(&NodeOwner::Track(id)).copied();
+    let exit_of = |id: TrackId| pieces.last.get(&NodeOwner::Track(id)).copied();
     let mut edges = Vec::new();
-    for (from, track_id) in track_ids.iter().enumerate() {
+    for track_id in track_ids {
         let to = match state.tracks[track_id].output {
-            OutputTarget::Master => master_index,
-            OutputTarget::Bus(bus) => index_of(bus)
+            OutputTarget::Master => pieces.first[&NodeOwner::Master],
+            OutputTarget::Bus(bus) => entry_of(bus)
                 .ok_or_else(|| EngineError::InvalidProject(format!("unknown bus {bus}")))?,
         };
         edges.push(EdgeSpec {
-            from,
+            from: pieces.last[&NodeOwner::Track(*track_id)],
             to,
             gain: 1.0,
             pre_fader: false,
         });
     }
     for send in &state.routing.sends {
-        let (Some(from), Some(to)) = (index_of(send.from_track), index_of(send.to_bus)) else {
+        let (Some(from), Some(to)) = (exit_of(send.from_track), entry_of(send.to_bus)) else {
             return Err(EngineError::InvalidProject(
                 "a send uses an unknown track".to_owned(),
             ));

@@ -5,7 +5,7 @@ use crate::edit::{self};
 use crate::engine::render::PluginStates;
 use crate::error::{CoreError, EntityKind};
 use crate::plugins::states::named_states;
-use daw_model::{AudioEvent, DeviceId, DeviceKind, DeviceTarget, EditCommand};
+use daw_model::{AudioEvent, DeviceId, DeviceKind, EditCommand};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,10 +92,8 @@ impl Session {
         if !matches!(instance.kind, DeviceKind::External(_)) {
             return Err(CoreError::NotAPlugin(device.get()));
         }
-        let owner = match edit::chain_owner(&self.state, device)? {
-            DeviceTarget::Track(track) => self.state.tracks.get(&track),
-            DeviceTarget::Master => None,
-        };
+        let owner =
+            edit::track_of(&self.state, device)?.and_then(|track| self.state.tracks.get(&track));
         let owner = owner.map_or("Master", |track| track.name.as_str());
         Ok(format!("{owner} \u{2014} {}", instance.name))
     }

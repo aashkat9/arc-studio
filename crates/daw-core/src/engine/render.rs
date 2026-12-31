@@ -166,8 +166,34 @@ struct LoadedPlugins {
     warnings: Vec<String>,
 }
 
-/// Creates separate instances for the render, one for each third-party device that is not
-/// bypassed.
+/// The third-party devices that neither they nor a container around them has bypassed, in ID
+/// order.
+fn heard_plugins(state: &ProjectState) -> Vec<(&DeviceInstance, &ExternalDevice)> {
+    let mut found = Vec::new();
+    let mut waiting: Vec<DeviceId> = state.master.device_chain.clone();
+    for track in state.tracks.values() {
+        waiting.extend(&track.device_chain);
+    }
+    while let Some(id) = waiting.pop() {
+        let device = &state.devices[&id];
+        if device.bypassed {
+            continue;
+        }
+        match &device.kind {
+            DeviceKind::External(external) => found.push((device, external)),
+            DeviceKind::Container(container) => {
+                for chain in &container.chains {
+                    waiting.extend(&state.chains[chain].devices);
+                }
+            }
+            DeviceKind::Stock(_) => {}
+        }
+    }
+    found.sort_by_key(|(device, _)| device.id);
+    found
+}
+
+/// Creates separate instances for the render, one for each of [`heard_plugins`].
 fn load_plugins(
     project: &ProjectFile,
     state: &ProjectState,
@@ -176,15 +202,7 @@ fn load_plugins(
     cancel: &AtomicBool,
 ) -> Result<LoadedPlugins, CoreError> {
     let mut loaded = LoadedPlugins::default();
-    let devices: Vec<(&DeviceInstance, &ExternalDevice)> = state
-        .devices
-        .values()
-        .filter(|device| !device.bypassed)
-        .filter_map(|device| match &device.kind {
-            DeviceKind::External(external) => Some((device, external)),
-            DeviceKind::Stock(_) => None,
-        })
-        .collect();
+    let devices = heard_plugins(state);
     if devices.is_empty() {
         return Ok(loaded);
     }

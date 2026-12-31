@@ -5,9 +5,9 @@ use std::mem;
 use std::sync::Arc;
 
 use daw_dsp::{ProcessConfig, ramp_frames};
-use daw_model::{DeviceId, TempoMap, TimeSignature, TimeSignatureMap, TrackId};
+use daw_model::{DeviceId, TempoMap, TimeSignature, TimeSignatureMap};
 
-use super::node::Node;
+use super::node::{Node, NodeKey, NodeOwner};
 use crate::meter::MeterBank;
 
 /// Everything about how the processors are wired: the order of the nodes, their clips, faders,
@@ -17,11 +17,13 @@ pub(crate) struct Schedule {
     pub(crate) sample_rate: u32,
     pub(crate) tempo_map: TempoMap,
     pub(crate) signatures: TimeSignatureMap,
-    /// Tracks and buses in processing order, then the master last.
+    /// The pieces of the tracks and buses in processing order, then those of the master.
     pub(crate) nodes: Vec<Node>,
     /// The pool slot of every device in the schedule.
     pub(crate) device_slots: BTreeMap<DeviceId, usize>,
-    pub(crate) track_nodes: BTreeMap<TrackId, usize>,
+    pub(crate) nodes_by_key: BTreeMap<NodeKey, usize>,
+    /// The last piece of each owner, which has its fader.
+    pub(crate) last_nodes: BTreeMap<NodeOwner, usize>,
     pub(crate) scratch_left: Vec<f32>,
     pub(crate) scratch_right: Vec<f32>,
     pub(crate) length_samples: u64,
@@ -29,38 +31,52 @@ pub(crate) struct Schedule {
     pub(crate) meters: Arc<MeterBank>,
 }
 
+/// The master before its first container.
+const MASTER: NodeKey = NodeKey {
+    owner: NodeOwner::Master,
+    after: None,
+};
+
 impl Schedule {
     /// Takes over what a swap must not interrupt from the schedule it replaces: each fader
     /// glides from where it was to its new target, and a delay line that keeps its length
-    /// keeps its contents. Nodes are matched by track, edges by destination. Does not
-    /// allocate.
+    /// keeps its contents. Does not allocate.
+    ///
+    /// The last piece of a track, chain or the master is matched by owner, because that is
+    /// where the fader is: a container added at the end moves the fader to a new piece, and it
+    /// must not jump. The other pieces are matched by key. They have no fader, so they do not
+    /// take one over either. Connections are matched by the key of their destination.
     pub(super) fn carry_state_from(&mut self, old: &mut Schedule) {
         let glide_frames = ramp_frames(self.config.sample_rate);
-        let old_master = old.nodes.len() - 1;
         for node_index in 0..self.nodes.len() {
-            let old_index = match self.nodes[node_index].track {
-                Some(track) => match old.track_nodes.get(&track) {
-                    Some(old_index) => *old_index,
-                    None => continue,
-                },
-                None => old_master,
+            let key = self.nodes[node_index].key;
+            let is_last = self.last_nodes.get(&key.owner) == Some(&node_index);
+            let old_index = if is_last {
+                old.last_nodes.get(&key.owner)
+            } else {
+                old.nodes_by_key.get(&key)
+            };
+            let Some(&old_index) = old_index else {
+                continue;
             };
 
-            let node = &mut self.nodes[node_index];
-            let old_node = &mut old.nodes[old_index];
-            for (fader, old_fader) in [
-                (&mut node.fader_left, old_node.fader_left),
-                (&mut node.fader_right, old_node.fader_right),
-            ] {
-                let target = fader.target();
-                *fader = old_fader;
-                fader.set_target(target, glide_frames);
+            if is_last {
+                let node = &mut self.nodes[node_index];
+                let old_node = &old.nodes[old_index];
+                for (fader, old_fader) in [
+                    (&mut node.fader_left, old_node.fader_left),
+                    (&mut node.fader_right, old_node.fader_right),
+                ] {
+                    let target = fader.target();
+                    *fader = old_fader;
+                    fader.set_target(target, glide_frames);
+                }
             }
 
             for output_index in 0..self.nodes[node_index].outputs.len() {
-                let destination = self.nodes[self.nodes[node_index].outputs[output_index].to].track;
+                let destination = self.nodes[self.nodes[node_index].outputs[output_index].to].key;
                 let old_output = (0..old.nodes[old_index].outputs.len()).find(|&candidate| {
-                    old.nodes[old.nodes[old_index].outputs[candidate].to].track == destination
+                    old.nodes[old.nodes[old_index].outputs[candidate].to].key == destination
                 });
                 let Some(old_output) = old_output else {
                     continue;
@@ -76,6 +92,8 @@ impl Schedule {
 
     /// A schedule that plays silence: only the master, with nothing on it.
     pub(crate) fn silent(config: ProcessConfig, sample_rate: u32) -> Self {
+        let mut master = Node::new(MASTER, Vec::new(), config.max_block_size);
+        master.meter = Some(0);
         Self {
             config,
             sample_rate,
@@ -85,9 +103,10 @@ impl Schedule {
                 numerator: 4,
                 denominator: 4,
             }),
-            nodes: vec![Node::new(Vec::new(), 0, config.max_block_size)],
+            nodes: vec![master],
             device_slots: BTreeMap::new(),
-            track_nodes: BTreeMap::new(),
+            nodes_by_key: BTreeMap::from([(MASTER, 0)]),
+            last_nodes: BTreeMap::from([(MASTER.owner, 0)]),
             scratch_left: vec![0.0; config.max_block_size],
             scratch_right: vec![0.0; config.max_block_size],
             length_samples: 0,
@@ -115,7 +134,9 @@ mod tests {
         let mut schedule = Schedule::silent(config, 48_000);
         schedule.nodes.clear();
         for (index, id) in order.into_iter().enumerate() {
-            let mut node = Node::new(Vec::new(), index, config.max_block_size);
+            let owner = NodeOwner::Track(TrackId::new(id));
+            let key = NodeKey { owner, after: None };
+            let mut node = Node::new(key, Vec::new(), config.max_block_size);
             node.fader_left = daw_dsp::Ramp::new(fader * id as f32);
             node.outputs.push(Output {
                 to: 2,
@@ -123,13 +144,14 @@ mod tests {
                 pre_fader: false,
                 delay: DelayLine::new(1),
             });
-            node.track = Some(TrackId::new(id));
-            schedule.track_nodes.insert(TrackId::new(id), index);
+            schedule.nodes_by_key.insert(key, index);
+            schedule.last_nodes.insert(owner, index);
             schedule.nodes.push(node);
         }
-        schedule
-            .nodes
-            .push(Node::new(Vec::new(), 2, config.max_block_size));
+        let master = Node::new(MASTER, Vec::new(), config.max_block_size);
+        schedule.nodes.push(master);
+        schedule.nodes_by_key.insert(MASTER, 2);
+        schedule.last_nodes.insert(MASTER.owner, 2);
         schedule
     }
 

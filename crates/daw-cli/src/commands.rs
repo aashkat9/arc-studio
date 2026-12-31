@@ -7,10 +7,10 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use daw_core::catalog_plugin;
 use daw_model::{
-    ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind, DeviceTarget,
-    DrumKit, EditCommand, ExternalDevice, GainParams, MonitorMode, NoteId, OutputTarget, ParamId,
-    ParametricEqParams, PartNumber, PlacementId, PluginFormat, StockDevice, SynthParams, Tick,
-    TrackId, TrackInput, TrackKind,
+    ChainId, ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind,
+    DeviceTarget, DrumKit, EditCommand, ExternalDevice, GainParams, MonitorMode, NoteId,
+    OutputTarget, ParamId, ParametricEqParams, PartNumber, PlacementId, PluginFormat, StockDevice,
+    SynthParams, Tick, TrackId, TrackInput, TrackKind,
 };
 
 /// The environment variable that names the project file. A test checks it matches
@@ -66,11 +66,15 @@ pub enum Command {
         #[arg(long)]
         no_plugins: bool,
     },
-    /// Write a MIDI clip to a .mid file. Read-only, like `render`
+    /// Write a MIDI clip to a .mid file. Read-only, like `render`. A clip with several parts gets
+    /// one track for each, named after its instrument
     ExportMidi {
         clip: ClipId,
         /// The .mid file to write
         out: PathBuf,
+        /// The track whose instruments name the parts. The first one the clip is on when left out
+        #[arg(long)]
+        track: Option<TrackId>,
     },
     /// Play the project through the sound card. Read-only, so it works while the GUI has the
     /// project open. Press Ctrl+C to stop
@@ -181,6 +185,13 @@ pub enum EditCommands {
     /// Add, reorder and set up devices
     #[command(subcommand)]
     Device(DeviceCommands),
+    /// Put devices in containers, which hold chains side by side. A container is a device, so
+    /// `device bypass`, `rename`, `move` and `remove` work on it too
+    #[command(subcommand)]
+    Container(ContainerCommands),
+    /// Add, remove, reorder and mix the chains of a container
+    #[command(subcommand)]
+    Chain(ChainCommands),
     /// Route a track to a bus with a send
     #[command(subcommand)]
     Send(SendCommands),
@@ -283,8 +294,8 @@ pub enum ClipCommands {
     /// Make a MIDI clip from a .mid file. Prints the clip ID
     ImportMidi {
         file: PathBuf,
-        /// The part of the new clip the file fills. Parts count from 1, and a track's
-        /// instrument plays part 1
+        /// The part of the new clip the file fills. Parts count from 1. A plain instrument
+        /// plays part 1, and a chain the part it names
         #[arg(long, default_value_t)]
         part: PartNumber,
     },
@@ -332,8 +343,8 @@ pub enum NoteCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long, default_value_t = 0)]
         channel: u8,
-        /// The part the note goes in. Parts count from 1, and a track's instrument plays
-        /// part 1, so the others are silent
+        /// The part the note goes in. Parts count from 1. A plain instrument plays part 1, and
+        /// a chain the part it names
         #[arg(long, default_value_t)]
         part: PartNumber,
     },
@@ -356,8 +367,8 @@ pub enum NoteCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long)]
         channel: Option<u8>,
-        /// Move it to this part, keeping its ID. Parts count from 1, and a track's
-        /// instrument plays part 1
+        /// Move it to this part, keeping its ID. Parts count from 1. A plain instrument plays
+        /// part 1, and a chain the part it names
         #[arg(long)]
         part: Option<PartNumber>,
     },
@@ -381,8 +392,8 @@ pub enum CcCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long, default_value_t = 0)]
         channel: u8,
-        /// The part the point is in. Parts count from 1, and a track's instrument plays
-        /// part 1
+        /// The part the point is in. Parts count from 1. A plain instrument plays part 1, and
+        /// a chain the part it names
         #[arg(long, default_value_t)]
         part: PartNumber,
     },
@@ -395,8 +406,8 @@ pub enum CcCommands {
         /// The MIDI channel, 0 to 15
         #[arg(long, default_value_t = 0)]
         channel: u8,
-        /// The part the point is in. Parts count from 1, and a track's instrument plays
-        /// part 1
+        /// The part the point is in. Parts count from 1. A plain instrument plays part 1, and
+        /// a chain the part it names
         #[arg(long, default_value_t)]
         part: PartNumber,
     },
@@ -523,12 +534,12 @@ pub enum OverlapChoice {
 
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommands {
-    /// Add an effect to a track's chain, or to the master. Prints the device ID
+    /// Add an effect to a track's chain, to the master, or to `chain:<id>`. Prints the device ID
     #[command(
         override_usage = "arc device insert <TARGET> <KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>>"
     )]
     Insert {
-        /// `master`, or a track ID
+        /// `master`, a track ID or `chain:<id>`
         target: DeviceTarget,
         #[command(flatten)]
         effect: EffectChoice,
@@ -541,22 +552,29 @@ pub enum DeviceCommands {
     Remove {
         device: DeviceId,
     },
-    /// Swap an instrument track's generator for a new one. Prints the device ID
+    /// Swap the instrument of a track, or of `chain:<id>`, for a new one. Prints the device ID
     #[command(
-        override_usage = "arc device change <TRACK> <KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>>"
+        override_usage = "arc device change <TARGET> <KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>>"
     )]
     Change {
-        track: TrackId,
+        /// An instrument track's ID, or `chain:<id>` in an instrument container
+        target: DeviceTarget,
         #[command(flatten)]
         generator: GeneratorChoice,
     },
-    /// Move a device to a position in its own chain
+    /// Move a device to a position in its own chain, or in another one with --to
     Move {
         device: DeviceId,
+        /// Position in the chain, counting from 0
         index: usize,
+        /// `master`, a track ID or `chain:<id>`
+        #[arg(long)]
+        to: Option<DeviceTarget>,
     },
+    /// Switch a device or container off with `true`, or on again with `false`
     Bypass {
         device: DeviceId,
+        #[arg(action = clap::ArgAction::Set)]
         bypassed: bool,
     },
     /// Whether a plugin is given two notes on one key at once. `auto` goes by what it says
@@ -598,6 +616,88 @@ pub enum DeviceCommands {
     /// Put a whole kit on a Drum Kit's pads
     #[command(subcommand)]
     Kit(KitCommands),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContainerCommands {
+    /// Add an effect container with one empty chain, which passes the sound through. Prints the
+    /// container's device ID
+    Add {
+        /// `master`, a track ID or `chain:<id>`
+        target: DeviceTarget,
+        /// Position in the chain, counting from 0. Defaults to the end
+        #[arg(long)]
+        index: Option<usize>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Put devices that are next to each other in a new container. With a track's instrument
+    /// among them, the track can then hold more instruments: see `chain add`. Prints the
+    /// container's device ID
+    Wrap {
+        #[arg(required = true)]
+        devices: Vec<DeviceId>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Put the devices of a container's only chain back where the container is. The chain's
+    /// mixer settings go away
+    Unwrap { container: DeviceId },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ChainCommands {
+    /// Add a chain to a container. Prints the chain ID
+    ///
+    /// In an instrument container it holds the instrument named here, or a synth. In an effect
+    /// container it is empty: fill it with `device insert chain:<id>`.
+    #[command(
+        override_usage = "arc chain add [OPTIONS] <CONTAINER> [KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>]",
+        mut_group("GeneratorChoice", |group| group.required(false))
+    )]
+    Add {
+        /// The container's device ID
+        container: DeviceId,
+        #[command(flatten)]
+        generator: Option<GeneratorChoice>,
+        /// The part it plays, in a track's own instrument container. The part of another chain
+        /// layers the two. Defaults to one that nothing uses
+        #[arg(long)]
+        part: Option<PartNumber>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a chain with its devices. Clips keep their notes
+    Remove {
+        chain: ChainId,
+    },
+    /// Move a chain to a position in its container, counting from 0
+    Move {
+        chain: ChainId,
+        index: usize,
+    },
+    Rename {
+        chain: ChainId,
+        name: String,
+    },
+    /// Set a chain's fader, pan, mute and solo. A setting left out keeps its value
+    Mixer {
+        chain: ChainId,
+        #[arg(long, allow_negative_numbers = true)]
+        gain_db: Option<f32>,
+        #[arg(long, allow_negative_numbers = true)]
+        pan: Option<f32>,
+        #[arg(long)]
+        mute: Option<bool>,
+        #[arg(long)]
+        solo: Option<bool>,
+    },
+    /// Choose the part a chain plays, in a track's own instrument container
+    Part {
+        chain: ChainId,
+        /// Defaults to one that nothing uses
+        part: Option<PartNumber>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -746,6 +846,8 @@ impl EditCommands {
             EditCommands::Cc(command) => command.into_edit_command(),
             EditCommands::Place(command) => command.into_edit_command(),
             EditCommands::Device(command) => return command.into_edit_command(),
+            EditCommands::Container(command) => command.into_edit_command(),
+            EditCommands::Chain(command) => return command.into_edit_command(),
             EditCommands::Send(command) => command.into_edit_command(),
         };
         Ok(command)
@@ -975,11 +1077,15 @@ impl DeviceCommands {
                 device: effect.new_device()?,
             },
             DeviceCommands::Remove { device } => EditCommand::DeviceRemove { device },
-            DeviceCommands::Change { track, generator } => EditCommand::GeneratorReplace {
-                track,
+            DeviceCommands::Change { target, generator } => EditCommand::GeneratorReplace {
+                target,
                 device: generator.new_device()?,
             },
-            DeviceCommands::Move { device, index } => EditCommand::DeviceMove { device, index },
+            DeviceCommands::Move { device, index, to } => EditCommand::DeviceMove {
+                device,
+                index,
+                target: to,
+            },
             DeviceCommands::Bypass { device, bypassed } => {
                 EditCommand::DeviceSetBypass { device, bypassed }
             }
@@ -1066,6 +1172,60 @@ impl DeviceCommands {
             DeviceCommands::Params { .. } | DeviceCommands::State(_) | DeviceCommands::Kit(_) => {
                 unreachable!("not edits, so they are handled before this")
             }
+        };
+        Ok(command)
+    }
+}
+
+impl ContainerCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            ContainerCommands::Add {
+                target,
+                index,
+                name,
+            } => EditCommand::ContainerAdd {
+                target,
+                index,
+                name,
+            },
+            ContainerCommands::Wrap { devices, name } => EditCommand::DeviceWrap { devices, name },
+            ContainerCommands::Unwrap { container } => EditCommand::ContainerUnwrap { container },
+        }
+    }
+}
+
+impl ChainCommands {
+    fn into_edit_command(self) -> Result<EditCommand> {
+        let command = match self {
+            ChainCommands::Add {
+                container,
+                generator,
+                part,
+                name,
+            } => EditCommand::ChainAdd {
+                container,
+                name,
+                part,
+                device: generator.map(GeneratorChoice::new_device).transpose()?,
+            },
+            ChainCommands::Remove { chain } => EditCommand::ChainRemove { chain },
+            ChainCommands::Move { chain, index } => EditCommand::ChainMove { chain, index },
+            ChainCommands::Rename { chain, name } => EditCommand::ChainRename { chain, name },
+            ChainCommands::Mixer {
+                chain,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            } => EditCommand::ChainSetMixer {
+                chain,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            },
+            ChainCommands::Part { chain, part } => EditCommand::ChainSetPart { chain, part },
         };
         Ok(command)
     }

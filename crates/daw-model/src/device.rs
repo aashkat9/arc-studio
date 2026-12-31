@@ -8,7 +8,10 @@ use imbl::OrdMap;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{AssetId, DeviceId, ParamError, ParamId, PluginFormat, PluginInfo, PluginParamInfo};
+use crate::{
+    AssetId, ChainId, DeviceId, ParamError, ParamId, PartNumber, PluginFormat, PluginInfo,
+    PluginParamInfo,
+};
 
 /// The most parameters a card shows as knobs.
 pub const MAX_PINNED_PARAMS: usize = 8;
@@ -45,6 +48,8 @@ pub enum DeviceKind {
     Stock(StockDevice),
     /// A third-party plugin.
     External(ExternalDevice),
+    /// Several chains of devices side by side.
+    Container(Container),
 }
 
 impl DeviceKind {
@@ -54,6 +59,7 @@ impl DeviceKind {
         match self {
             DeviceKind::Stock(stock) => stock.category(),
             DeviceKind::External(external) => external.category,
+            DeviceKind::Container(container) => container.category,
         }
     }
 
@@ -63,6 +69,10 @@ impl DeviceKind {
         match self {
             DeviceKind::Stock(stock) => stock.default_name(),
             DeviceKind::External(external) => &external.plugin_name,
+            DeviceKind::Container(container) => match container.category {
+                DeviceCategory::Generator => "Instrument container",
+                DeviceCategory::Effect => "Effect container",
+            },
         }
     }
 }
@@ -72,6 +82,56 @@ impl DeviceInstance {
     #[must_use]
     pub fn category(&self) -> DeviceCategory {
         self.kind.category()
+    }
+}
+
+/// How many containers may sit inside one another, the outermost included.
+pub const MAX_CONTAINER_DEPTH: usize = 8;
+
+/// A device that holds chains, which all get its input and are summed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Container {
+    /// Whether it is an instrument or an effect. Every chain follows it.
+    pub category: DeviceCategory,
+    /// Its chains in display order. There is at least one.
+    pub chains: Vec<ChainId>,
+}
+
+/// One chain of a container, with its own mixer settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chain {
+    /// The name shown to the user.
+    pub name: String,
+    /// Fader level in dB.
+    pub gain_db: f32,
+    /// Pan from -1.0 (left) to 1.0 (right).
+    pub pan: f32,
+    /// Whether the chain is silenced.
+    pub mute: bool,
+    /// Whether only soloed chains of the container are heard, this one among them.
+    pub solo: bool,
+    /// The part of the track's clips it plays. Set only in a track's own instrument container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<PartNumber>,
+    /// Its devices, in processing order.
+    pub devices: Vec<DeviceId>,
+}
+
+impl Chain {
+    /// An empty chain at unity gain, panned to the centre, with no part.
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            part: None,
+            devices: Vec::new(),
+        }
     }
 }
 

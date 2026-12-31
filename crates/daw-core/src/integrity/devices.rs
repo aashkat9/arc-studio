@@ -4,9 +4,9 @@ use super::broken;
 use super::scope::Scope;
 use crate::error::CoreError;
 use daw_model::{
-    Clip, DRUM_MAX_LAYERS, DeviceCategory, DeviceId, DeviceKind, ExternalDevice, GAIN_DB_RANGE,
-    MAX_PINNED_PARAMS, PAN_RANGE, ProjectState, StockDevice, TrackKind, get_param,
-    param_descriptors,
+    ChainId, Clip, DRUM_MAX_LAYERS, DeviceCategory, DeviceId, DeviceKind, ExternalDevice,
+    GAIN_DB_RANGE, MAX_CONTAINER_DEPTH, MAX_PINNED_PARAMS, PAN_RANGE, ProjectState, StockDevice,
+    TrackKind, get_param, param_descriptors,
 };
 use std::collections::BTreeSet;
 
@@ -34,7 +34,12 @@ pub(super) fn check_mixer_values(state: &ProjectState, scope: &Scope) -> Result<
             })?;
         }
     }
-    Ok(())
+    scope.chains.visit(&state.chains, |id, chain| {
+        check_range(chain.gain_db, GAIN_DB_RANGE, || {
+            format!("chain {id} gain_db")
+        })?;
+        check_range(chain.pan, PAN_RANGE, || format!("chain {id} pan"))
+    })
 }
 
 /// The name is only built when the check fails, because this runs after every edit.
@@ -54,7 +59,7 @@ fn check_range(
 }
 
 pub(super) fn check_devices(state: &ProjectState, scope: &Scope) -> Result<(), CoreError> {
-    if scope.chains {
+    if scope.device_chains {
         check_chains(state)?;
     }
     scope.devices.visit(&state.devices, |id, device| {
@@ -64,6 +69,8 @@ pub(super) fn check_devices(state: &ProjectState, scope: &Scope) -> Result<(), C
         match &device.kind {
             DeviceKind::Stock(stock) => check_stock_device(state, id, stock),
             DeviceKind::External(external) => check_external_device(id, external),
+            // Its chains are walked from the tracks and the master.
+            DeviceKind::Container(_) => Ok(()),
         }
     })
 }
@@ -149,50 +156,110 @@ pub(super) fn check_external_device(
 }
 
 fn check_chains(state: &ProjectState) -> Result<(), CoreError> {
-    let chains = state
-        .tracks
-        .values()
-        .map(|track| &track.device_chain)
-        .chain(std::iter::once(&state.master.device_chain));
-
-    let mut seen = BTreeSet::new();
-    for device in chains.flatten() {
-        if !state.devices.contains_key(device) {
-            return Err(broken(format!(
-                "a device chain lists missing device {device}"
-            )));
-        }
-        if !seen.insert(*device) {
-            return Err(broken(format!("device {device} is in more than one place")));
-        }
+    let mut walk = Walk {
+        state,
+        devices: BTreeSet::new(),
+        chains: BTreeSet::new(),
+    };
+    for track in state.tracks.values() {
+        let takes_instrument = track.kind == TrackKind::Instrument;
+        walk.devices_of(&track.device_chain)?;
+        check_generator(state, &track.device_chain, takes_instrument, track_reason)?;
+        walk.containers_in(&track.device_chain, 1, takes_instrument)?;
     }
-    if seen.len() != state.devices.len() {
+    let master = &state.master.device_chain;
+    walk.devices_of(master)?;
+    check_generator(state, master, false, track_reason)?;
+    walk.containers_in(master, 1, false)?;
+
+    if walk.devices.len() != state.devices.len() {
         return Err(broken("a device is not in any device chain".to_owned()));
     }
-    for track in state.tracks.values() {
-        check_generator(
-            state,
-            &track.device_chain,
-            track.kind == TrackKind::Instrument,
-        )?;
+    if walk.chains.len() != state.chains.len() {
+        return Err(broken("a chain is not in any container".to_owned()));
     }
-    check_generator(state, &state.master.device_chain, false)
+    Ok(())
 }
 
-/// An instrument track has exactly one generator, first in its chain. Other chains have none.
-fn check_generator(
-    state: &ProjectState,
-    chain: &[DeviceId],
-    takes_generator: bool,
-) -> Result<(), CoreError> {
-    let positions: Vec<usize> = chain
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| state.devices[*id].category() == DeviceCategory::Generator)
-        .map(|(position, _)| position)
-        .collect();
-    let reason = match (takes_generator, positions.as_slice()) {
-        (false, []) | (true, [0]) => return Ok(()),
+/// What has been reached so far. An ID is recorded before going into it, so a container
+/// inside itself is caught.
+struct Walk<'a> {
+    state: &'a ProjectState,
+    devices: BTreeSet<DeviceId>,
+    chains: BTreeSet<ChainId>,
+}
+
+impl Walk<'_> {
+    /// Every device of one chain exists and is in no other place.
+    fn devices_of(&mut self, chain: &[DeviceId]) -> Result<(), CoreError> {
+        for device in chain {
+            if !self.state.devices.contains_key(device) {
+                return Err(broken(format!(
+                    "a device chain lists missing device {device}"
+                )));
+            }
+            if !self.devices.insert(*device) {
+                return Err(broken(format!("device {device} is in more than one place")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes into the containers of a checked chain. `depth` is theirs, from 1, which also
+    /// bounds the recursion on a damaged file. `on_instrument_track` says that they sit
+    /// straight on an instrument track, where an instrument container gives its chains parts.
+    fn containers_in(
+        &mut self,
+        devices: &[DeviceId],
+        depth: usize,
+        on_instrument_track: bool,
+    ) -> Result<(), CoreError> {
+        for id in devices {
+            let DeviceKind::Container(container) = &self.state.devices[id].kind else {
+                continue;
+            };
+            if depth > MAX_CONTAINER_DEPTH {
+                return Err(CoreError::InvalidChain(
+                    "containers can be nested 8 deep at most",
+                ));
+            }
+            if container.chains.is_empty() {
+                return Err(CoreError::InvalidChain(
+                    "a container keeps at least one chain; remove the container instead",
+                ));
+            }
+            let is_instrument = container.category == DeviceCategory::Generator;
+            let has_parts = is_instrument && on_instrument_track;
+            for chain_id in &container.chains {
+                let Some(chain) = self.state.chains.get(chain_id) else {
+                    return Err(broken(format!(
+                        "device {id} lists missing chain {chain_id}"
+                    )));
+                };
+                if !self.chains.insert(*chain_id) {
+                    return Err(broken(format!(
+                        "chain {chain_id} is in more than one place"
+                    )));
+                }
+                if chain.part.is_some() != has_parts {
+                    return Err(broken(format!(
+                        "chain {chain_id} has a part it cannot have, or lacks one"
+                    )));
+                }
+                self.devices_of(&chain.devices)?;
+                check_generator(self.state, &chain.devices, is_instrument, chain_reason)?;
+                self.containers_in(&chain.devices, depth + 1, false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why a chain has the wrong instruments, by whether it takes one and where they are.
+type Reason = fn(bool, &[usize]) -> &'static str;
+
+fn track_reason(takes_generator: bool, positions: &[usize]) -> &'static str {
+    match (takes_generator, positions) {
         (false, _) => "a generator only goes on an instrument track",
         (true, []) => {
             "an instrument track always has a generator; change it instead of removing it"
@@ -201,6 +268,33 @@ fn check_generator(
         (true, _) => {
             "an instrument track has only one generator; change it instead of adding another"
         }
-    };
-    Err(CoreError::InvalidChain(reason))
+    }
+}
+
+fn chain_reason(takes_generator: bool, positions: &[usize]) -> &'static str {
+    match (takes_generator, positions) {
+        (false, _) => "an effect container holds only effects",
+        (true, []) => "a chain of an instrument container starts with an instrument",
+        (true, [_]) => "the instrument of a chain comes first",
+        (true, _) => "a chain of an instrument container has only one instrument",
+    }
+}
+
+/// A chain that takes a generator has exactly one, first. Other chains have none.
+fn check_generator(
+    state: &ProjectState,
+    chain: &[DeviceId],
+    takes_generator: bool,
+    reason: Reason,
+) -> Result<(), CoreError> {
+    let positions: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| state.devices[*id].category() == DeviceCategory::Generator)
+        .map(|(position, _)| position)
+        .collect();
+    match (takes_generator, positions.as_slice()) {
+        (false, []) | (true, [0]) => Ok(()),
+        _ => Err(CoreError::InvalidChain(reason(takes_generator, &positions))),
+    }
 }

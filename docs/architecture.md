@@ -78,16 +78,17 @@ All crates live in `crates/`. The workspace is defined in `Cargo.toml`. The allo
 | --- | --- | --- |
 | `Asset` | An audio file stored inside the project file | `project.rs` |
 | `Clip` | What a placement plays, one of three kinds: `Audio` (a trimmed, gain-adjusted view of one asset), `Midi` (notes and controller points) or `Empty` (a silent placeholder) | `project.rs` |
-| `MidiClip`, `MidiPart`, `PartNumber`, `MidiNote`, `MidiController` | MIDI contents, in ticks from the clip's start, held in numbered parts, one per instrument. A part is stored only while it holds something. Notes have IDs unique across the clip; a controller point is identified by part, tick, channel and controller. A plain instrument plays part 1, and the GUI and CLI edit part 1 | `midi.rs` |
+| `MidiClip`, `MidiPart`, `PartNumber`, `MidiNote`, `MidiController` | MIDI contents, in ticks from the clip's start, held in numbered parts, one per instrument. A part is stored only while it holds something. Notes have IDs unique across the clip; a controller point is identified by part, tick, channel and controller. `ProjectState::parts_played` says which parts a track's instruments play (see Containers below). The GUI edits the part of the track's first instrument, and the CLI any part | `midi.rs` |
 | `Placement` | A clip placed on a track at a tick. Its offset into the clip is in samples, or in ticks for MIDI | `project.rs` |
 | `Track` / `MasterTrack` | Mixer channel: gain, pan, mute, solo, output, device chain. A `Track` also has a `TrackKind`, fixed when it is added (see below) | `project.rs` |
-| `DeviceInstance` / `DeviceKind` | A device in a chain: a `StockDevice` (Basic Synth, Drum Kit, Gain, Parametric EQ) or an `ExternalDevice`, a third-party plugin. A Drum Kit maps notes to pads (`Pad`: name, 1 to 8 velocity layers (`PadLayer`: asset, file, first velocity), gain, pan, tune, choke, start, length, decay, gate). `DeviceCategory` says generator or effect. An installed plugin (`PluginInfo`) has a `PluginRole`, which can also be both; the place it is added to picks the category | `device.rs`, `plugin.rs` |
+| `DeviceInstance` / `DeviceKind` | A device in a chain: a `StockDevice` (Basic Synth, Drum Kit, Gain, Parametric EQ), an `ExternalDevice`, a third-party plugin, or a `Container`. A Drum Kit maps notes to pads (`Pad`: name, 1 to 8 velocity layers (`PadLayer`: asset, file, first velocity), gain, pan, tune, choke, start, length, decay, gate). `DeviceCategory` says generator or effect. An installed plugin (`PluginInfo`) has a `PluginRole`, which can also be both; the place it is added to picks the category | `device.rs`, `plugin.rs` |
+| `Container`, `Chain` | A device holding chains side by side, as an instrument or an effect. `ProjectState::chains` is the registry of chains, each with a name, gain, pan, mute, solo, its devices and, in a track's own instrument container, the part it plays. `DeviceTarget::Chain` names one, so `DeviceInsert`, `DeviceRemove` and `DeviceMove` work inside it (see below) | `device.rs` |
 | `ExternalDevice`, `ExternalParam`, `PluginStateRef` | A plugin in a project: its ID and name, the hash of the state it starts from, and every parameter that was edited or pinned, with its range, so it can be edited while the plugin is missing | `device.rs` |
 | `RoutingGraph` (`SendEdge`, `SidechainEdge`) | Sends and routing between tracks | `project.rs` |
 | `TempoMap`, `TimeSignatureMap`, `Tick` | Musical time at 960 PPQN; tick to sample conversion | `time.rs` |
-| `AssetId`, `ClipId`, `PlacementId`, `TrackId`, `DeviceId`, `NoteId` | Typed IDs from one shared counter | `id.rs` |
+| `AssetId`, `ClipId`, `PlacementId`, `TrackId`, `DeviceId`, `ChainId`, `NoteId` | Typed IDs from one shared counter | `id.rs` |
 | `ParamId`, `ParamSpec`, `get_param` / `set_param` | Addressing and validating device params (all `f64`, as in CLAP). A Drum Kit pad's is `drum.<note>.<name>`, and only filled pads have any. A plugin parameter is `plugin.<id>` in every format, checked by `ExternalDevice::set_param`; a stepped one takes only multiples of its `step` | `params.rs` |
-| `EditCommand` | Undoable edits (track, clip, MIDI note and controller, placement, device, routing, tempo) | `command.rs` |
+| `EditCommand` | Undoable edits (track, clip, MIDI note and controller, placement, device, container and chain, routing, tempo) | `command.rs` |
 | `RuntimeAction` | Transport, loop, render, start/stop audio, note audition, held keys. Never undoable | `command.rs` |
 | `Telemetry`, `AudioEvent`, `AudioOutputSettings` | What front ends read back from the engine | `telemetry.rs` |
 
@@ -97,9 +98,22 @@ All crates live in `crates/`. The workspace is defined in `Cargo.toml`. The allo
 - An instrument track has exactly one generator, first in its chain. Audio tracks and the master take only effects (`CoreError::InvalidChain`). Adding an instrument track creates the generator, and `GeneratorReplace` is the only way to change it.
 - An instrument track has no input, and nothing outputs or sends to it. So a bus is always an audio track.
 
-The schema is 13. Format 12, which 0.1.0 and 0.1.1 wrote, is converted when it is read: saved projects, autosaves and read-only opening. Older and newer formats are refused with `CoreError::UnsupportedSchema` before parsing.
+**Containers.** `ContainerAdd` makes an effect container with one empty chain. `DeviceWrap` puts neighbouring devices in a new one, which is an instrument container when the instrument is among them; on an instrument track its first chain gets part 1. `ChainAdd`, `ChainRemove`, `ChainMove`, `ChainRename`, `ChainSetMixer` and `ChainSetPart` edit the chains. `DeviceInsert` and `GeneratorReplace` refuse a container, and an instrument container cannot be replaced or, on its track, removed or wrapped again. A new chain's part is one past the highest that the container's chains or the track's clips use.
 
-`daw-core/src/project/convert.rs` holds one step per older format, each a function on the parsed JSON. To raise `SCHEMA_VERSION`, add a step to `STEPS` (the array length checks that none is missing) and a sample project of the previous format in `tests/fixtures/`, with a test in `tests/older_projects.rs`. Before the first write to an older file, `project/file.rs` copies it beside itself as `<name> (format 12).arc`; if the copy fails, nothing is written (`CoreError::KeepOriginal`).
+`DeviceMove` with a `target` takes an effect or an effect container to another chain, a track or the master. An instrument stays where it is: `GeneratorReplace` swaps it, on a track or in a chain (`target`). `ContainerUnwrap` puts the devices of a container's only chain where the container was, and the chain's mixer settings go away. The devices of a bypassed container come out bypassed. On a track, the part of an instrument's chain swaps with part 1 in the track's MIDI clips, because a plain instrument plays part 1; a clip that is also on another track is copied first. When the chain starts with an instrument container, its chains get part 1. `arc` warns when the unwrap drops a volume, pan or mute that was not at its default.
+
+`integrity` walks down from every track and the master and checks that:
+
+- each device is in one chain, and each chain in one container;
+- containers are at most 8 deep (`MAX_CONTAINER_DEPTH`) and each has a chain;
+- every chain of an instrument container starts with its one instrument, and an effect container holds only effects;
+- exactly the chains of a track's own instrument container have a part.
+
+`ProjectState::parts_played` is the one rule for who plays what: part 1 for a plain instrument, the parts of the chains for an instrument container, nothing for an audio track. The engine, the CLI and the GUI all use it. The typing keyboard, the piano roll and `.mid` import in the GUI take the first part it gives, which is the first instrument's. Notes in a part that nothing plays are kept and silent. After an edit or a batch script, `arc` warns about notes that became silent, and `inspect` marks their placements. Section 4.4 says how containers sound.
+
+The schema is 14. Formats 12 (0.1.0 and 0.1.1) and 13 (0.2.0) are converted when they are read: saved projects, autosaves and read-only opening. Older and newer formats are refused with `CoreError::UnsupportedSchema` before parsing.
+
+`daw-core/src/project/convert.rs` holds one step per older format, each a function on the parsed JSON. To raise `SCHEMA_VERSION`, add a step to `STEPS` (the array length checks that none is missing) and a sample project of the previous format in `tests/fixtures/`, with a test in `tests/older_projects.rs`. Before the first write to an older file, `project/file.rs` copies it beside itself as `<name> (format <old>).arc`; if the copy fails, nothing is written (`CoreError::KeepOriginal`).
 
 ### 3.2 Application layer (`daw-core`)
 
@@ -115,7 +129,7 @@ The schema is 13. Format 12, which 0.1.0 and 0.1.1 wrote, is converted when it i
 | `import::import_asset` | Copies an audio file into the project file as an `Asset` | `media/import.rs` |
 | `EngineHandle` | Wraps the `daw-audio` controller and `AssetCache`. Loads audio from the project file and syncs the engine | `engine/mod.rs` |
 | `render_mixdown` | Offline export to a 32-bit float WAV | `engine/render.rs` |
-| `midi_file`, `export_midi` | Reads a `.mid` file into one part of a new MIDI clip (the `MidiImport` edit, all its tracks merged) and writes a clip back out with one track per part, after a tempo track when there are two or more | `media/midi_file.rs` |
+| `midi_file`, `export_midi` | Reads a `.mid` file into one part of a new MIDI clip (the `MidiImport` edit, all its tracks merged) and writes a clip back out with one track per part, after a tempo track when there are two or more. Those tracks are named after the instruments of the track asked for, or of the first track the clip is on; "Part N" when none plays the part | `media/midi_file.rs` |
 | `library_dir`, `scan_library`, `load_sample` | The bundled sounds, plain folders `<kit>/<category>/<sound>`. Looked for in `ARC_LIBRARY`, `<program>/library`, `<program>/../share/arc/library`, and in debug builds the repo's `library/`. A sound over 30 s is refused | `library/scan.rs`, `library/sample.rs` |
 | `user_library_dir`, `scan_user_library`, `create_folder`, `add_to_library` | The user's own sounds, in `<data dir>/arc/library`: folders to any depth, empty ones kept, links and hidden entries skipped. Adding copies audio and folders of it, never moves or overwrites (a taken name gets a number), and refuses a folder that holds the library | `library/scan.rs`, `library/user.rs` |
 | `drum_kit_commands` | The edits that put a kit folder on a Drum Kit, laid out by its `kit.json` (or in browser order from note 36, with files that differ only by soft, medium or hard as one pad's layers, grouped by `sound_groups`), after checking every file (`check_kit` does only that), and name the device after the folder unless the user named it. Apply them as one transaction | `library/kit.rs` |
@@ -139,7 +153,7 @@ The schema is 13. Format 12, which 0.1.0 and 0.1.1 wrote, is converted when it i
 | `compile`, `plan_swap` | `ProjectState` to `Graph`, reusing processors that did not change | `compile.rs`, `compile/` |
 | `Mirror` | The control thread's picture of which device sits in which pool slot | `compile/mirror.rs` |
 | `plan_delays` / `PdcPlan` | Plugin delay compensation per edge | `compile/pdc.rs` |
-| `Graph` = `ProcessorPool` + `Schedule` | Device processors in pool slots, plus the ordered nodes, clips, faders, delays and meters | `graph.rs`, `graph/pool.rs`, `graph/schedule.rs` |
+| `Graph` = `ProcessorPool` + `Schedule` | Device processors in pool slots, plus the ordered nodes, clips, faders, delays and meters. `compile/pieces.rs` splits tracks into nodes at their containers (4.4) | `graph.rs`, `graph/pool.rs`, `graph/schedule.rs` |
 | `SwapPacket`, rendering | Applying a swap, and what each node does with a block | `graph/swap.rs`, `graph/render.rs` |
 | `MidiSchedule`, `MidiPlayer` | What a track's MIDI clips play, built at compile time, and the per-device state that sends it and tracks sounding notes (at most 512 holders, in lists allocated up front) | `graph/midi/` |
 | `AudioEngine` | Audio-thread half. `fill()` is the whole callback | `engine/audio.rs` |
@@ -183,7 +197,7 @@ The folders depend one way: `device` → `engine` → `compile` → `graph` → 
 | Inspector | `inspector.rs` |
 | Library panel: search, category chips, the kit tree and below it the user's **My Library** (new folder; add files or folders through the system pickers or by dropping them on the window, which winit does not report on Wayland; copies run off the UI thread), preview footer, its arrow keys while it was the last thing used, and the resize handle on its right edge (limits in `layout.rs`, width saved on release) | `browser.rs` |
 | Dragging out of the library: a row arms on press and drags past 4 px; it drops on a Drum Kit pad (sound, kit or a folder of the user's), its layer list (sound, as one more layer), its card (kit) or the timeline: a sound on an audio lane or below the tracks (snapped, Alt off), a kit below the tracks. `App::timeline_drop` decides once, for both `timeline/draw.rs` and the release. Targets report enter and leave, the timeline the pointer; rows are `mouse_area`s, since a button reports no press. A filled pad is dragged the same way, onto another to swap them | `library_drag.rs` |
-| Dock: Devices, Editor and Mixer tabs | `dock/mod.rs`, `dock/actions.rs`, `dock/device_card.rs`, `dock/gain_card.rs`, `dock/synth_card.rs`, `dock/drum_card.rs` (the Drum Kit's pads, the selected pad's Sound and Layers tabs, stepping through library sounds, and kit loading), `dock/eq_card.rs`, `dock/eq_canvas.rs`, `dock/editor*.rs`, `dock/piano_roll.rs` (view and input), `dock/piano_roll/actions.rs` (edits and audition), `dock/piano_roll/draw.rs`, `dock/mixer.rs`, `dock/add_card.rs`, `dock/param_dial.rs`, `dock/generator_picker.rs` (the pop-up that changes a generator), `instruments.rs` (the searchable list of built-in and plugin instruments that it shares with "Add a track"), `dock/pan_layer.rs` (middle-button panning of the card row, and the wheel scrolling it sideways between cards) |
+| Dock: Devices, Editor and Mixer tabs | `dock/mod.rs`, `dock/actions.rs`, `dock/device_card.rs`, `dock/container_card.rs` (a container's chains, read only), `dock/gain_card.rs`, `dock/synth_card.rs`, `dock/drum_card.rs` (the Drum Kit's pads, the selected pad's Sound and Layers tabs, stepping through library sounds, and kit loading), `dock/eq_card.rs`, `dock/eq_canvas.rs`, `dock/editor*.rs`, `dock/piano_roll.rs` (view and input), `dock/piano_roll/actions.rs` (edits and audition), `dock/piano_roll/draw.rs`, `dock/mixer.rs`, `dock/add_card.rs`, `dock/param_dial.rs`, `dock/generator_picker.rs` (the pop-up that changes a generator), `instruments.rs` (the searchable list of built-in and plugin instruments that it shares with "Add a track"), `dock/pan_layer.rs` (middle-button panning of the card row, and the wheel scrolling it sideways between cards) |
 | Dialogs: new project, add a track, audio track needed (audio import with an instrument track selected), unsaved, recover, export, audio output, plugin crash notices, and About (with the app and VST logos, the trademark line and the sample credits). Enter presses the open card's primary button | `dialogs/*.rs` |
 | System file pickers: owned by the app window, one at a time. Answers arrive as `Message::FileDialogClosed` | `file_dialog.rs` |
 | Widgets: fader, knob, meter, dropdown, effect slot | `widgets/*.rs`; `widgets/gesture.rs` is the drag, shift-fine and double-click gesture fader and knob share; `widgets/waveform.rs` draws the peaks of a sound in the library panel and on a Drum Kit pad |
@@ -200,6 +214,7 @@ The folders depend one way: `device` → `engine` → `compile` → `graph` → 
 | `plugin scan`, `list`, `inspect`. Need no project | `plugin.rs` |
 | `library list`. Needs no project | `library/kit.rs` |
 | `device params`, `device kit load` and `device state export`/`import` | `device.rs` |
+| The warning about notes that no instrument plays | `parts.rs` |
 | `batch`: JSON script with `$alias` IDs, saved once at the end | `batch.rs` |
 | `play`, `devices`: hear a project through the sound card | `play.rs` |
 
@@ -267,7 +282,7 @@ sequenceDiagram
     E-->>S: ok, or error (state rolled back)
     S->>S: push undo snapshot, mark dirty
     alt gain, pan or param change
-        S->>H: SetParam / SetTrackMixer / SetMasterGain
+        S->>H: SetParam / SetTrackMixer / SetChainMixer / SetMasterGain
     else structural change
         S->>H: sync(state): load new assets, compile, plan swap
         H->>H: compile reuses unchanged processors (Mirror)
@@ -288,7 +303,7 @@ sequenceDiagram
 `AudioEngine::fill` in `crates/daw-audio/src/engine/audio.rs`, inside `assert_no_alloc` and with denormals off:
 
 1. Drain the command queue: params, mixer values, transport, schedule swaps.
-2. For each node of the `Schedule` in order (tracks and buses, master last):
+2. For each node of the `Schedule` in order (tracks and buses with their chains, master last):
    - read clip audio from each `AudioSource` (RAM, or prefetched disk chunks),
    - run the device chain from the `ProcessorPool`,
    - apply PDC delay lines, the fader and pan, sends,
@@ -296,6 +311,21 @@ sequenceDiagram
 3. Pass the master output through `OutputResampler` if the device rate differs.
 4. Publish the transport position (triple buffer), the CPU load and xrun counters (atomics), and status events (`rtrb`).
 5. EQ processors push samples into a tap ring for the FFT thread.
+
+**Containers.** `compile/pieces.rs` splits a track, bus, chain or the master into several nodes at its containers, on the control thread. A track without one is a single node.
+
+```
+[devices before] ─┬→ [chain A] ─┬→ [devices after, fader] → output, sends
+                  └→ [chain B] ─┘
+```
+
+- Clips and input enter at an owner's first node. Its fader, sends and output are on its last. `plan_delays` lines the chains up like any other connections, a muted one included.
+- A `NodeKey` names a node by its owner (`NodeOwner`: track, chain or master) and the container it comes after. A swap matches the last node of an owner by owner, so its fader does not jump when a container is added at the end, and the others by key, which keeps their delay lines.
+- A bypassed effect container is led around, and its latency leaves the plan. A bypassed instrument container is silent. The processors inside are kept either way.
+- Mute and solo of chains count inside their container, on top of the track's.
+- Each node gets notes from the parts of its place, and nodes with the same parts share one `MidiSchedule`. A track starts with every part its instruments play; a chain with a part of its own gets only that one, and any other chain gets what surrounds its container. So an effect in a chain hears that chain's notes, and one after the instrument container hears all that are played. Muted chains and a bypassed container count too.
+- A chain's pan is 0 dB at the centre and +3 dB at the sides (`chain_pan_gains`), so wrapping a device changes no sample. A track's is -3 dB at the centre.
+- Each chain has a meter after its fader. A container's is taken where its chains are added up, and is in the map of the device levels.
 
 **Preview.** After step 3 the `PreviewPlayer` adds its sound to the output, so it is heard with the transport stopped and never reaches effects, meters, renders or recordings. The controller resamples it to the device rate and keeps a second `Arc` to it until the audio thread has let go, so the audio thread never frees it. `EngineHandle` drops the stream before the controller for the same reason.
 
@@ -309,6 +339,8 @@ sequenceDiagram
 - After a swap without a jump, it releases only the notes that no longer cover the playhead.
 - Stop and seek reset the processors at once. The note-offs come with the next block that runs, because a stopped graph does not process. Pause keeps notes held.
 - A reset does not clear every plugin: some reverbs and delays carry on the next time the plugin runs. So a plugin's node reports `AudioProcessor::is_ringing` until its output has been below -60 dBFS for a second. After a reset with a ringing node, the engine sends the note-offs in one discarded block, then runs those plugins on silence (`AudioProcessor::drain`) for up to 60% of each callback, much faster than real time. It plays nothing and holds the position until they are quiet, or 3 s have passed.
+- A drum hit is not started late: a Drum Kit gets no note that the playhead lands inside (`ChainEntry::one_shot`).
+- A previewed or typed key names a part, and reaches the devices that get this part.
 - A hold pedal that a clip leaves down is lifted where its placement ends.
 - A MIDI clip loops in a placement longer than it: the clip's length is the loop length and `source_offset_ticks` the phase. `loop_passes` in `daw-model` gives the repeats (at most `MAX_LOOP_PASSES`) to the schedule, the arrange view and the piano roll, so they cannot disagree.
 - Each note-on takes a new ID, and the stock devices and plugins end notes by it. Clip notes, previewed keys and typed keys are all holders of a key. How two on one key reach a device is its `NoteMode`:
@@ -317,7 +349,7 @@ sequenceDiagram
 - The mode comes from what the plugin reported (`NoteSupport`) and the device's `overlapping_notes` setting. It is compiled into the swap, and a change releases what is held and starts it again, as after a jump. A CLAP plugin can change its answer while it runs; the rack passes that to the engine.
 - The buffer keeps a place free for the release of every held note, so a note-off is never dropped. Other events that do not fit are counted and reported.
 
-**Parts.** The piano roll shows part 1 only. When the edited clip has notes in other parts, `piano_roll::view` stacks a notice over the grid; it has no button, so presses go through to the canvas.
+**Parts.** The piano roll shows and edits one part: the one the track's first instrument plays (`first_part`), which `ShownClip::part` carries. Clips in the Arrange view show the notes of every part. When the edited clip has notes in other parts, `piano_roll::view` stacks a notice over the grid; it has no button, so presses go through to the canvas.
 
 **Audition.** The piano roll sends `RuntimeAction::AuditionNote` to hear one note on a track. It is state, not a queued event: each `MidiPlayer` holds the note that should sound and compares it with the one that does, before its clip's events. So a new note replaces the last, and a muted track plays nothing late. While stopped, the graph runs for the audition and for the release tail after it, then goes quiet; waking a silent graph resets it first, so paused notes stay silent. If the command queue is full, the controller keeps the latest request and sends it again, so a release is never lost.
 

@@ -568,6 +568,7 @@ fn an_audition_with_a_bad_pitch_or_velocity_is_refused() {
     let note = |pitch, velocity| RuntimeAction::AuditionNote {
         note: Some(AuditionNote {
             track: rig.track,
+            part: Default::default(),
             pitch,
             velocity,
         }),
@@ -628,7 +629,7 @@ fn replacing_the_generator_leaves_no_hung_note() {
     let replace = |session: &mut Session| {
         session
             .apply(EditCommand::GeneratorReplace {
-                track: keys,
+                target: DeviceTarget::Track(keys),
                 device: DeviceKind::Stock(StockDevice::Synth(Default::default())),
             })
             .unwrap();
@@ -641,6 +642,7 @@ fn replacing_the_generator_leaves_no_hung_note() {
         &mut rig.session,
         audition(Some(AuditionNote {
             track: keys,
+            part: Default::default(),
             pitch: 72,
             velocity: 100,
         })),
@@ -655,4 +657,63 @@ fn replacing_the_generator_leaves_no_hung_note() {
     replace(&mut rig.session);
     run(&mut rig.session, RuntimeAction::TransportStop);
     assert_eq!(peak_after(&mut rig.engine, tail), 0.0);
+}
+
+#[test]
+fn a_project_with_both_kinds_of_container_plays() {
+    let mut rig = rig();
+    let wrap = |session: &mut Session, device| {
+        created(
+            session,
+            EditCommand::DeviceWrap {
+                devices: vec![device],
+                name: None,
+            },
+        )
+    };
+    wrap(&mut rig.session, rig.gain);
+    let keys = TrackId::new(created(
+        &mut rig.session,
+        EditCommand::TrackAdd {
+            name: "Keys".to_owned(),
+            output: OutputTarget::Master,
+            kind: TrackKind::Instrument,
+        },
+    ));
+    let synth = rig.session.state().tracks[&keys].device_chain[0];
+    wrap(&mut rig.session, synth);
+
+    run(&mut rig.session, RuntimeAction::TransportPlay);
+
+    // The effect container passes the tone through.
+    assert!(peak_after(&mut rig.engine, 4) > 0.01);
+}
+
+#[test]
+fn a_live_chain_fader_reaches_the_playing_engine_before_the_drag_ends() {
+    let mut rig = rig();
+    let wrap = EditCommand::DeviceWrap {
+        devices: vec![rig.gain],
+        name: None,
+    };
+    created(&mut rig.session, wrap);
+    let chain = *rig.session.state().chains.keys().next().unwrap();
+    run(&mut rig.session, RuntimeAction::TransportPlay);
+    let loud = peak_after(&mut rig.engine, 4);
+    assert!(rig.session.telemetry().unwrap().chains[&chain].peak() > 0.0);
+
+    rig.session.begin_transaction("Chain gain").unwrap();
+    rig.session
+        .apply_live(EditCommand::ChainSetMixer {
+            chain,
+            gain_db: Some(-20.0),
+            pan: None,
+            mute: None,
+            solo: None,
+        })
+        .unwrap();
+    let quiet = peak_after(&mut rig.engine, 4);
+    rig.session.commit_transaction().unwrap();
+
+    assert!(quiet < loud * 0.2, "loud {loud}, quiet {quiet}");
 }

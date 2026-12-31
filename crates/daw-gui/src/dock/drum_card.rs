@@ -761,7 +761,7 @@ mod app_tests {
             .add_track_of(TrackKind::Instrument, "Drums".to_owned())
             .unwrap();
         app.apply_edit(EditCommand::GeneratorReplace {
-            track,
+            target: DeviceTarget::Track(track),
             device: DeviceKind::Stock(StockDevice::DrumKit(DrumKit::default())),
         });
         let device = state(&app).tracks[&track].device_chain[0];

@@ -175,10 +175,14 @@ impl MidiPlayer {
     /// Adds the events of one block to `events`. After a jump, or the first time, it releases
     /// what the clips hold, then starts the notes and sets the controllers that apply at the
     /// new position.
+    ///
+    /// `one_shot` says that a note plays one sound from its start, as a drum hit does. Such a
+    /// note is not started when the playhead lands inside it: that would be a late hit.
     pub(crate) fn play(
         &mut self,
         schedule: &MidiSchedule,
         span: BlockSpan,
+        one_shot: bool,
         events: &mut EventBuffer,
     ) {
         let jumped = self.next_position != Some(span.position);
@@ -207,7 +211,7 @@ impl MidiPlayer {
         }
 
         if catch_up {
-            self.chase_notes(schedule, span, !jumped, events);
+            self.chase_notes(schedule, span, !jumped, one_shot, events);
         }
         let first = schedule
             .notes
@@ -308,6 +312,7 @@ impl MidiPlayer {
         schedule: &MidiSchedule,
         span: BlockSpan,
         edited: bool,
+        one_shot: bool,
         events: &mut EventBuffer,
     ) {
         self.collect_covering(schedule, span);
@@ -334,8 +339,7 @@ impl MidiPlayer {
             if edited && self.mode == NoteMode::Held && self.join(source, key) {
                 continue;
             }
-            // A drum hit started late would be a hit at the wrong time.
-            if !schedule.one_shot {
+            if !one_shot {
                 self.start(span.position, 0, source, key, note.velocity, events);
             }
         }

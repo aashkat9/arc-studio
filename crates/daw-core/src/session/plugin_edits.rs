@@ -47,7 +47,7 @@ impl Session {
     fn external(&self, device: DeviceId) -> Option<&ExternalDevice> {
         match &self.state.devices.get(&device)?.kind {
             DeviceKind::External(external) => Some(external),
-            DeviceKind::Stock(_) => None,
+            DeviceKind::Stock(_) | DeviceKind::Container(_) => None,
         }
     }
 

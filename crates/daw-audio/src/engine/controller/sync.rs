@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use daw_dsp::{AudioProcessor, create_processor};
 use daw_model::{
-    DeviceId, NoteSupport, ParamId, ProjectState, StockDevice, TempoMap, TrackId, set_param,
+    ChainId, DeviceId, NoteSupport, ParamId, ProjectState, StockDevice, TempoMap, TrackId,
+    set_param,
 };
 use rtrb::{Consumer, RingBuffer};
 
@@ -266,6 +267,23 @@ impl EngineController {
         }
         let command = EngineCommand::SetTrackMixer {
             track,
+            gain_db,
+            pan,
+        };
+        if self.commands.push(command).is_err() {
+            self.needs_resync = true;
+        }
+    }
+
+    /// Moves a chain's fader and pan now. A full queue is made up for by the next maintenance.
+    pub fn set_chain_mixer(&mut self, chain: ChainId, gain_db: f32, pan: f32) {
+        // Its container may be bypassed. The next compile that has the chain reads the values
+        // from the project state.
+        if !self.committed.layout.chains.contains_key(&chain) {
+            return;
+        }
+        let command = EngineCommand::SetChainMixer {
+            chain,
             gain_db,
             pan,
         };

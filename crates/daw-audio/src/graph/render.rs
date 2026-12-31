@@ -212,6 +212,9 @@ fn process_node(
         return;
     }
 
+    if let Some(meter) = node.input_meter {
+        record_level(meters, meter, node, block);
+    }
     let monitors_input = node.monitors_input(block.input.playing, block.input.recording);
     let clips_play = block.input.playing && !monitors_input;
     if monitors_input {
@@ -222,7 +225,9 @@ fn process_node(
     run_chain(node, pool, meters, block, clips_play);
     send_outputs(node, downstream, index, block.frames, true);
     apply_fader(node, block.frames);
-    record_level(meters, node.meter, node, block);
+    if let Some(meter) = node.meter {
+        record_level(meters, meter, node, block);
+    }
     send_outputs(node, downstream, index, block.frames, false);
 }
 
@@ -324,7 +329,7 @@ fn run_chain(
                 delay: entry.input_latency,
             };
             if clips_play {
-                midi.play(&node.midi, span, events);
+                midi.play(&node.midi, span, entry.one_shot, events);
             } else {
                 midi.silence(events);
             }

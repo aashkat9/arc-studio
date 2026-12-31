@@ -62,6 +62,10 @@ define_id!(
     DeviceId
 );
 define_id!(
+    /// Identifies one chain of a container in `ProjectState::chains`.
+    ChainId
+);
+define_id!(
     /// Identifies a track in `ProjectState::tracks`.
     TrackId
 );

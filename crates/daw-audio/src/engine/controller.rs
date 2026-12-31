@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_dsp::{AudioProcessor, ProcessConfig};
 use daw_math::db_to_gain;
-use daw_model::{AuditionNote, StockDevice, TrackId};
+use daw_model::{AuditionNote, PartNumber, StockDevice, TrackId};
 
 use super::HeldNotes;
 use rtrb::{Consumer, Producer};
@@ -171,11 +171,12 @@ impl EngineController {
         self.output_rate
     }
 
-    /// Sounds `note` on its track's instrument, in place of the last, or releases it. A full
+    /// Sounds `note` on the instruments of its track that play its part, in place of the last, or releases it. A full
     /// queue keeps the latest request for the next [`EngineController::maintain`].
     pub fn audition(&mut self, note: Option<AuditionNote>) {
         self.send_notes(note.map(|note| HeldNotes {
             track: note.track,
+            part: note.part,
             keys: 1 << (note.pitch & 127),
             velocity: note.velocity,
         }));
@@ -183,9 +184,10 @@ impl EngineController {
 
     /// Like [`EngineController::audition`] for several keys at once, one bit of `keys` for each
     /// MIDI key. They take the same place: no keys releases whatever was sounding.
-    pub fn hold_keys(&mut self, track: TrackId, keys: u128, velocity: u8) {
+    pub fn hold_keys(&mut self, track: TrackId, part: PartNumber, keys: u128, velocity: u8) {
         self.send_notes((keys != 0).then_some(HeldNotes {
             track,
+            part,
             keys,
             velocity,
         }));

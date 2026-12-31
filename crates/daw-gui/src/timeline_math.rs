@@ -3,9 +3,8 @@
 
 use daw_core::{PeakBucket, PeakLevel};
 use daw_model::{
-    Asset, AudioClip, MidiClip, PPQN, PartNumber, TempoMap, Tick, TickRange, TimeSignature,
-    TimeSignatureMap, bar_beat_sixteenth, bar_start, loop_passes, sample_to_tick, tick_to_sample,
-    ticks_per_beat,
+    Asset, AudioClip, MidiClip, PPQN, TempoMap, Tick, TickRange, TimeSignature, TimeSignatureMap,
+    bar_beat_sixteenth, bar_start, loop_passes, sample_to_tick, tick_to_sample, ticks_per_beat,
 };
 use iced::Rectangle;
 
@@ -278,14 +277,15 @@ pub fn full_extent(
 /// How tall one note block is drawn on a clip.
 const NOTE_HEIGHT: f32 = 4.0;
 
-/// One block per note heard in the `visible` ticks that start `offset` ticks into `clip`,
+/// One block per note of any instrument in the `visible` ticks that start `offset` ticks into `clip`,
 /// looping it, with `area` spanning those ticks. The highest key sits at the top of `area`, the lowest at the
 /// bottom, and a single key in the middle.
 #[must_use]
 pub fn note_rects(clip: &MidiClip, offset: Tick, visible: Tick, area: Rectangle) -> Vec<Rectangle> {
     let mut heard: Vec<(u64, u64, u8)> = Vec::new();
     for pass in loop_passes(offset.0, visible.0, clip.length) {
-        for note in clip.part(PartNumber::FIRST).notes.values() {
+        // Every part, so a clip never looks emptier than it is.
+        for note in clip.parts.values().flat_map(|part| part.notes.values()) {
             let from = note.start.0.max(pass.ticks.start);
             let to = note
                 .start
@@ -477,7 +477,7 @@ mod tests {
     }
     #[test]
     fn notes_are_cut_to_the_visible_part_and_higher_keys_sit_higher() {
-        use daw_model::{MidiClip, MidiNote, NoteId, Tick};
+        use daw_model::{MidiClip, MidiNote, NoteId, PartNumber, Tick};
         use iced::{Point, Rectangle, Size};
 
         let note = |start, pitch| MidiNote {
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn notes_repeat_with_each_loop_of_the_clip() {
-        use daw_model::{MidiClip, MidiNote, NoteId, Tick};
+        use daw_model::{MidiClip, MidiNote, NoteId, PartNumber, Tick};
         use iced::{Point, Rectangle, Size};
 
         let note = MidiNote {
@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_single_pitch_stays_inside_the_area() {
-        use daw_model::{MidiClip, MidiNote, NoteId, Tick};
+        use daw_model::{MidiClip, MidiNote, NoteId, PartNumber, Tick};
         use iced::{Point, Rectangle, Size};
 
         let note = MidiNote {
@@ -931,5 +931,33 @@ mod tests {
             lines.windows(2).all(|pair| pair[1].x - pair[0].x >= 23.9),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_clip_shows_the_notes_of_every_part() {
+        use daw_model::{MidiClip, MidiNote, NoteId, PartNumber, Tick};
+        use iced::{Point, Rectangle, Size};
+
+        let mut clip = MidiClip {
+            grown_from: None,
+            length: Tick(400),
+            parts: Default::default(),
+        };
+        for (id, number) in [(1, "1"), (2, "3")] {
+            let number: PartNumber = number.parse().unwrap();
+            let note = MidiNote {
+                start: Tick(0),
+                length: Tick(100),
+                pitch: 60 + id as u8,
+                velocity: 100,
+                channel: 0,
+            };
+            clip.edit_part(number, |part| {
+                part.notes.insert(NoteId::new(id), note);
+            });
+        }
+        let area = Rectangle::new(Point::ORIGIN, Size::new(100.0, 31.0));
+
+        assert_eq!(super::note_rects(&clip, Tick(0), Tick(400), area).len(), 2);
     }
 }

@@ -8,19 +8,20 @@ use daw_model::{
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
-    Space, button, center, column, container, float, mouse_area, row, scrollable, stack,
+    Row, Space, button, center, column, container, float, mouse_area, row, scrollable, stack,
     text_input, tooltip,
 };
 use iced::{Alignment, Color, Element, Length, Renderer, Shadow, Theme, Vector, mouse};
 
-use crate::app::{App, Message};
+use crate::app::{App, Message, MeterKey};
 use crate::layout;
 use crate::theme::{self, Icon};
+use crate::widgets::meter::stereo_bar_meter;
 
 use super::external_card::clipped;
 use super::{
-    DockMessage, card_width, drum_card, eq_card, external_card, gain_card, rename_device_id,
-    synth_card,
+    DockMessage, card_width, container_card, drum_card, eq_card, external_card, gain_card,
+    rename_device_id, synth_card,
 };
 
 /// Around a button in the header, the same on all four sides.
@@ -38,6 +39,7 @@ const OFF_TINT: f32 = 0.36;
 /// How far the Change button is darkened from the header, so its light icon reads on every
 /// track color.
 const CHANGE_SHADE: f32 = 0.6;
+const CONTAINER_METER_WIDTH: f32 = 44.0;
 
 pub fn view<'a>(
     app: &'a App,
@@ -54,7 +56,7 @@ pub fn view<'a>(
         DeviceKind::Stock(StockDevice::Gain(_)) => room.max(gain_card::BODY_HEIGHT),
         DeviceKind::Stock(_) => room.max(layout::MIN_CARD_BODY_HEIGHT),
         // As tall as what it shows, so there is no empty space to scroll through.
-        DeviceKind::External(_) => room,
+        DeviceKind::External(_) | DeviceKind::Container(_) => room,
     };
     let controls = match &device.kind {
         DeviceKind::Stock(stock) => match stock {
@@ -72,9 +74,11 @@ pub fn view<'a>(
             };
             external_card::body(app, device, external, color)
         }
+        DeviceKind::Container(found) => container_card::body(app, state, found, accent),
     };
     let (scrolled_height, footer) = match &device.kind {
         DeviceKind::Stock(_) => (Length::Fixed(body_height), None),
+        DeviceKind::Container(_) => (Length::Shrink, Some(container_card::footer())),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
     let controls = container(controls)
@@ -215,6 +219,15 @@ fn generator_header<'a>(
     accent: Color,
 ) -> Element<'a, Message> {
     let (background, ink) = generator_colors(device, accent);
+    if matches!(device.kind, DeviceKind::Container(_)) {
+        let content = row![
+            power_button(device, theme::TEXT_ON_COLOR),
+            theme::icon(Icon::Boxes).color(ink),
+            name(app, device, ink, None),
+            container_meter(app, device),
+        ];
+        return generator_bar(content, background);
+    }
     let tag = container(theme::small("Generator").color(ink))
         .padding([1, 7])
         .style(theme::rounded(
@@ -244,15 +257,29 @@ fn generator_header<'a>(
         name(app, device, ink, None),
         tag,
         change,
-    ]
-    .spacing(HEADER_MARGIN * 2.0)
-    .align_y(Alignment::Center);
+    ];
+    generator_bar(content, background)
+}
+
+/// The header of a generator's card around `content`.
+fn generator_bar(content: Row<'_, Message>, background: Color) -> Element<'_, Message> {
+    let content = content
+        .spacing(HEADER_MARGIN * 2.0)
+        .align_y(Alignment::Center);
     container(content)
         .padding(HEADER_MARGIN)
         .width(Length::Fill)
         .height(layout::CARD_HEADER_HEIGHT)
         .style(theme::rounded_top(background, layout::CARD_RADIUS))
         .into()
+}
+
+/// The level of what a container's chains add up to.
+fn container_meter<'a>(app: &App, device: &DeviceInstance) -> Element<'a, Message> {
+    let key = MeterKey::Container(device.id);
+    let levels = app.meters.get(&key).copied().unwrap_or_default();
+    let meter = container(stereo_bar_meter(levels, CONTAINER_METER_WIDTH));
+    meter.padding([0.0, HEADER_MARGIN]).into()
 }
 
 fn effect_content<'a>(
@@ -272,12 +299,20 @@ fn effect_content<'a>(
         theme::flat_button(false),
         Some(Message::Edit(EditCommand::DeviceRemove { device: id })),
     );
+    let is_container = matches!(device.kind, DeviceKind::Container(_));
+    let icon = if is_container {
+        Icon::Boxes
+    } else {
+        Icon::SlidersVertical
+    };
+    let meter = is_container.then(|| container_meter(app, device));
     let content = row![
         power_button(device, background),
-        theme::icon(Icon::SlidersVertical).color(theme::EFFECT),
+        theme::icon(icon).color(theme::EFFECT),
         name(app, device, theme::TEXT, Some(reorder.clone())),
-        remove,
     ]
+    .extend(meter)
+    .push(remove)
     .spacing(HEADER_MARGIN)
     .align_y(Alignment::Center);
     let header = container(content)

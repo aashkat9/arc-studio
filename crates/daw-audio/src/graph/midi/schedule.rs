@@ -1,12 +1,12 @@
-//! What the MIDI clips of one track play, worked out on the control thread.
+//! What the MIDI clips of one track play in some of their parts, worked out on the control thread.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{HOLD_PEDALS, PEDAL_DOWN};
 use daw_model::{
-    DeviceKind, MidiClip, NoteId, PartNumber, Placement, PlacementId, ProjectState, StockDevice,
-    Tick, TrackId, loop_passes, tick_to_sample,
+    MidiClip, NoteId, PartNumber, Placement, PlacementId, ProjectState, Tick, TrackId, loop_passes,
+    tick_to_sample,
 };
 
 /// Which note of the project an edge belongs to. It stays the same across schedules while the
@@ -38,16 +38,15 @@ pub(super) struct ControllerPoint {
     pub(super) value: u8,
 }
 
-/// What the MIDI clips of one track play.
+/// What the MIDI clips of one track play in some of their parts.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct MidiSchedule {
     /// Sorted by time, ends before starts, and of the starts on one key the loudest first.
     pub(super) notes: Vec<NoteEdge>,
     /// Sorted by time, with one value per time, channel and controller.
     pub(super) controllers: Vec<ControllerPoint>,
-    /// Whether a note plays one sound from its start, as a drum hit does. Such a note is not
-    /// started again when the playhead lands inside it: that would be a late hit.
-    pub(super) one_shot: bool,
+    /// The parts it is made from.
+    pub(super) parts: BTreeSet<PartNumber>,
 }
 
 /// A note as it plays: cut to its placement, in project samples.
@@ -66,9 +65,18 @@ impl MidiSchedule {
         self.notes.is_empty()
     }
 
-    /// Collects the MIDI clips placed on `track`. Also returns where the last one ends, in
-    /// project samples.
-    pub(crate) fn build(state: &ProjectState, track: TrackId) -> (Self, u64) {
+    /// Whether it is made from `part`, among others.
+    pub(crate) fn has_part(&self, part: PartNumber) -> bool {
+        self.parts.contains(&part)
+    }
+
+    /// Collects `parts` of the MIDI clips placed on `track`. Also returns where the last clip
+    /// ends, in project samples, whichever parts it holds.
+    pub(crate) fn build(
+        state: &ProjectState,
+        track: TrackId,
+        parts: &BTreeSet<PartNumber>,
+    ) -> (Self, u64) {
         let mut placements: Vec<(PlacementId, &Placement, &MidiClip)> = state
             .placements
             .iter()
@@ -90,59 +98,65 @@ impl MidiSchedule {
                 tick_to_sample(tick, &state.tempo_map, state.project_sample_rate)
             };
 
-            // A plain instrument plays part 1 only.
-            let part = clip.part(PartNumber::FIRST);
-            // The hold pedals this placement leaves down.
-            let mut pedals_left_down = BTreeSet::new();
-            let mut played_ticks = 0;
-            // A clip shorter than its placement starts again, pass after pass.
-            for (pass_number, pass) in (0..).zip(loop_passes(offset, length, clip.length)) {
-                let window = pass.ticks;
-                let at_clip_tick = |clip_tick: u64| to_sample(pass.at + (clip_tick - window.start));
-                played_ticks = pass.at + (window.end - window.start);
+            let passes = || (0..).zip(loop_passes(offset, length, clip.length));
+            let played_ticks = passes()
+                .last()
+                .map_or(0, |(_, pass)| pass.at + (pass.ticks.end - pass.ticks.start));
+            let placement_end = to_sample(played_ticks);
+            last_end = last_end.max(placement_end);
 
-                for (&id, note) in &part.notes {
-                    let start = note.start.0.max(window.start);
-                    let end = note.start.0.saturating_add(note.length.0).min(window.end);
-                    if end <= start {
-                        continue;
+            for part in parts.iter().map(|&part| clip.part(part)) {
+                // The hold pedals this part leaves down. Each part has its own, or a pedal
+                // lifted in one would hide that another holds it.
+                let mut pedals_left_down = BTreeSet::new();
+                // A clip shorter than its placement starts again, pass after pass.
+                for (pass_number, pass) in passes() {
+                    let window = pass.ticks;
+                    let at_clip_tick =
+                        |clip_tick: u64| to_sample(pass.at + (clip_tick - window.start));
+
+                    for (&id, note) in &part.notes {
+                        let start = note.start.0.max(window.start);
+                        let end = note.start.0.saturating_add(note.length.0).min(window.end);
+                        if end <= start {
+                            continue;
+                        }
+                        played.push(PlayedNote {
+                            note: NoteRef {
+                                placement: placement_id,
+                                pass: pass_number,
+                                note: id,
+                            },
+                            start: at_clip_tick(start),
+                            end: at_clip_tick(end),
+                            channel: note.channel,
+                            key: note.pitch,
+                            velocity: note.velocity,
+                        });
                     }
-                    played.push(PlayedNote {
-                        note: NoteRef {
-                            placement: placement_id,
-                            pass: pass_number,
-                            note: id,
-                        },
-                        start: at_clip_tick(start),
-                        end: at_clip_tick(end),
-                        channel: note.channel,
-                        key: note.pitch,
-                        velocity: note.velocity,
-                    });
+                    for point in &part.controllers {
+                        if point.tick.0 >= window.end {
+                            continue;
+                        }
+                        // Points before the window all land on its first sample, where the last
+                        // one replaces the others.
+                        let at = at_clip_tick(point.tick.0.max(window.start));
+                        controllers.insert((at, point.channel, point.controller), point.value);
+                        if !HOLD_PEDALS.contains(&point.controller) {
+                            continue;
+                        }
+                        if point.value >= PEDAL_DOWN {
+                            pedals_left_down.insert((point.channel, point.controller));
+                        } else {
+                            pedals_left_down.remove(&(point.channel, point.controller));
+                        }
+                    }
                 }
-                for point in &part.controllers {
-                    if point.tick.0 >= window.end {
-                        continue;
-                    }
-                    // Points before the window all land on its first sample, where the last
-                    // one replaces the others.
-                    let at = at_clip_tick(point.tick.0.max(window.start));
-                    controllers.insert((at, point.channel, point.controller), point.value);
-                    if !HOLD_PEDALS.contains(&point.controller) {
-                        continue;
-                    }
-                    if point.value >= PEDAL_DOWN {
-                        pedals_left_down.insert((point.channel, point.controller));
-                    } else {
-                        pedals_left_down.remove(&(point.channel, point.controller));
-                    }
+                // Lifted at the placement's end, or its notes would be held for ever. A placement
+                // that starts there and sets the pedal replaces this point.
+                for (channel, pedal) in pedals_left_down {
+                    controllers.insert((placement_end, channel, pedal), 0);
                 }
-            }
-            last_end = last_end.max(to_sample(played_ticks));
-            // Lifted at the placement's end, or its notes would be held for ever. A placement
-            // that starts there and sets the pedal replaces this point.
-            for (channel, pedal) in pedals_left_down {
-                controllers.insert((to_sample(played_ticks), channel, pedal), 0);
             }
         }
 
@@ -155,18 +169,10 @@ impl MidiSchedule {
                 value,
             })
             .collect();
-        let one_shot = state.tracks.get(&track).is_some_and(|track| {
-            let first = track.device_chain.first();
-            let generator = first.and_then(|id| state.devices.get(id));
-            matches!(
-                generator.map(|device| &device.kind),
-                Some(DeviceKind::Stock(StockDevice::DrumKit(_)))
-            )
-        });
         let schedule = Self {
             notes: note_edges(played),
             controllers,
-            one_shot,
+            parts: parts.clone(),
         };
         (schedule, last_end)
     }

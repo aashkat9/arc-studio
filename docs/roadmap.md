@@ -102,14 +102,14 @@ From Phase 10 on, every phase that bumps `SCHEMA_VERSION` also adds a step that 
 
 * **Goal:** Let a device chain hold containers with their own chains, for several instruments on one track, layers and parallel effects.
 * **Deliverables:**
-  * Add instrument and effect containers and a chain registry to `daw-model`, each chain with its own gain, pan, mute and solo, and the part it plays. Bump `SCHEMA_VERSION`, add `EditCommand` variants, and check the placement and nesting rules in `integrity/`.
-  * Let a device move between chains and tracks, and let an instrument be replaced inside a chain. Refuse to remove or replace a track's whole instrument container, and add an unwrap for one with a single chain left.
-  * Split a track into several graph nodes at its containers in `compile.rs`, reusing the existing PDC, faders and meters, with `rt_safety.rs` coverage.
-  * Bypass an effect container by connecting what is before it to what is after it, and give chains a pan that leaves the level alone at the centre.
-  * Give each instrument its own note schedule, built from the part it plays. Do the same for effects that take notes, inside a chain and after the container.
-  * Add `daw-cli` subcommands for containers and chains, show them in `inspect`, and warn when a part has no instrument on its track.
-  * Show containers in the Devices tab as a read-only card, so the GUI never hides what the CLI made. The piano roll and `.mid` import use the first instrument's part until Phase 12.
-  * Name the tracks of an exported `.mid` file after their instruments, and add `export-midi --track`.
+  * ✅ Add instrument and effect containers and a chain registry to `daw-model`, each chain with its own gain, pan, mute and solo, and the part it plays. Bump `SCHEMA_VERSION`, add `EditCommand` variants, and check the placement and nesting rules in `integrity/`.
+  * ✅ Let a device move between chains and tracks, and let an instrument be replaced inside a chain. Refuse to remove or replace a track's whole instrument container, and add an unwrap for one with a single chain left.
+  * ✅ Split a track into several graph nodes at its containers in `compile.rs`, reusing the existing PDC, faders and meters, with `rt_safety.rs` coverage.
+  * ✅ Bypass an effect container by connecting what is before it to what is after it, and give chains a pan that leaves the level alone at the centre.
+  * ✅ Give each instrument its own note schedule, built from the part it plays. Do the same for effects that take notes, inside a chain and after the container.
+  * ✅ Add `daw-cli` subcommands for containers and chains, show them in `inspect`, and warn when a part has no instrument on its track.
+  * ✅ Show containers in the Devices tab as a read-only card, so the GUI never hides what the CLI made. The piano roll and `.mid` import use the first instrument's part until Phase 12.
+  * ✅ Name the tracks of an exported `.mid` file after their instruments, and add `export-midi --track`.
 
 ---
 

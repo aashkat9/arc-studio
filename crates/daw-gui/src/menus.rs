@@ -10,7 +10,9 @@ use iced::keyboard::{Key, Modifiers, key::Named};
 
 use crate::app::{App, Message, Transport};
 use crate::dialogs::DialogMessage;
-use crate::dock::{DockMessage, DockTab, generator_of, selected_device_slot};
+use crate::dock::{
+    DockMessage, DockTab, generator_of, replaceable_generator, selected_device_slot,
+};
 
 /// A key press, as the menus label it and `shortcut` recognises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,7 +564,11 @@ fn device_entries(app: Option<&App>) -> Vec<Entry> {
     };
     let selected = app.and_then(selected_device_slot).map(|slot| slot.device);
     let removable = slot.map(|slot| slot.device);
-    let change = generator.map(|_| Message::Dock(DockMessage::OpenGeneratorPicker));
+    let changeable = app.and_then(|app| {
+        let state = app.session.as_ref()?.state();
+        replaceable_generator(state, app.view.dock_target?)
+    });
+    let change = changeable.map(|_| Message::Dock(DockMessage::OpenGeneratorPicker));
     vec![
         Entry::Item(item("Change Instrument…", change)),
         Entry::Separator,

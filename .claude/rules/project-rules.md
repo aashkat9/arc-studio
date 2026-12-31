@@ -44,3 +44,11 @@ Always follow these. `docs/architecture.md` has the details.
 - **Layering.** A crate depends only on the crates its row allows in the crate table (architecture.md, section 2). `crates/daw-cli/tests/workspace_layers.rs` enforces this.
 - **Plugin formats stay contained.** In `daw-plugin-host`, CLAP code lives in `src/clap/` and VST3 code in `src/vst3/`; the rest names no format type. Only `daw-plugin-host` uses `daw-vst3`.
 - **No `unsafe`** outside the exceptions listed in architecture.md, section 2.
+
+
+## Testing & Verification Rules
+
+- Do NOT run the test suite after every individual file edit or minor change.
+- Batch all code modifications for a task first, then run targeted tests once at the very end.
+- Use fast static checks (e.g., `cargo check`, `tsc --noEmit`, or a linter) for intermediate verification instead of full test runs.
+- Only run the specific test file or filter relevant to the changed module, never the full workspace test suite unless explicitly asked.

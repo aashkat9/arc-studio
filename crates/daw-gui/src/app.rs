@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use daw_core::{Peaks, ProcessKind, Session};
 use daw_model::brand::APP_NAME;
 use daw_model::{
-    AssetId, AudioEvent, AudioOutputSettings, ClipId, DeviceId, DeviceTarget, EditCommand,
-    EditorState, ExternalDeviceStatus, PlacementId, PluginCatalog, RuntimeAction, Telemetry, Tick,
-    TickRange, TrackId, TrackKind, bar_beat_sixteenth, bar_start,
+    AssetId, AudioEvent, AudioOutputSettings, ClipId, DeviceId, DeviceKind, DeviceTarget,
+    EditCommand, EditorState, ExternalDeviceStatus, PlacementId, PluginCatalog, RuntimeAction,
+    Telemetry, Tick, TickRange, TrackId, TrackKind, bar_beat_sixteenth, bar_start,
 };
 use iced::keyboard::{
     self, Key, Modifiers,
@@ -343,6 +343,8 @@ pub struct ViewState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MeterKey {
     Track(TrackId),
+    /// A container, whose card shows its level.
+    Container(DeviceId),
     Master,
 }
 
@@ -994,6 +996,7 @@ impl App {
         let state = session.state();
         self.meters.retain(|key, _| match key {
             MeterKey::Track(track) => state.tracks.contains_key(track),
+            MeterKey::Container(device) => state.devices.contains_key(device),
             MeterKey::Master => true,
         });
         for track in &state.track_order {
@@ -1005,6 +1008,21 @@ impl App {
                 .unwrap_or_default();
             self.meters
                 .entry(MeterKey::Track(*track))
+                .or_default()
+                .update(level.left, level.right, level.rms, seconds);
+        }
+        for (id, device) in &state.devices {
+            if !matches!(device.kind, DeviceKind::Container(_)) {
+                continue;
+            }
+            let level = self
+                .telemetry
+                .as_ref()
+                .and_then(|telemetry| telemetry.devices.get(id))
+                .copied()
+                .unwrap_or_default();
+            self.meters
+                .entry(MeterKey::Container(*id))
                 .or_default()
                 .update(level.left, level.right, level.rms, seconds);
         }
@@ -1633,7 +1651,7 @@ pub(crate) mod tests {
     use crate::instruments::InstrumentChoice;
     use crate::layout;
     use daw_core::read_project;
-    use daw_model::{AudioClip, Clip, DeviceKind, GainParam, ParamId, StockDevice, TrackKind};
+    use daw_model::{AudioClip, ChainId, Clip, GainParam, ParamId, PartNumber, StockDevice};
 
     use std::fs;
     use tempfile::TempDir;
@@ -1700,6 +1718,110 @@ pub(crate) mod tests {
 
     fn send(app: &mut App, message: Message) {
         drop(app.update(message));
+    }
+
+    /// Applies an edit and returns the ID it made.
+    pub(crate) fn edit(app: &mut App, command: EditCommand) -> Option<u64> {
+        app.apply_edit(command).expect("the edit applies").created
+    }
+
+    /// A new instrument track whose instrument is in a container: the container and its chain.
+    pub(crate) fn wrap(app: &mut App) -> (DeviceId, ChainId) {
+        let track = edit(
+            app,
+            EditCommand::TrackAdd {
+                name: "Keys".to_owned(),
+                output: Default::default(),
+                kind: TrackKind::Instrument,
+            },
+        );
+        let track = TrackId::new(track.unwrap());
+        send(app, Message::SelectTrack(track));
+        let devices = state(app).tracks[&track].device_chain.to_vec();
+        let name = None;
+        let container = edit(app, EditCommand::DeviceWrap { devices, name });
+        let container = DeviceId::new(container.unwrap());
+        let DeviceKind::Container(found) = &state(app).devices[&container].kind else {
+            panic!("wrapping makes a container");
+        };
+        (container, found.chains[0])
+    }
+
+    pub(crate) fn add_chain(
+        app: &mut App,
+        container: DeviceId,
+        name: &str,
+        part: Option<PartNumber>,
+        device: Option<DeviceKind>,
+    ) -> ChainId {
+        let command = EditCommand::ChainAdd {
+            container,
+            name: Some(name.to_owned()),
+            part,
+            device,
+        };
+        ChainId::new(edit(app, command).unwrap())
+    }
+
+    #[test]
+    fn a_container_is_counted_metered_and_not_changed_for_another_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = wrap(&mut app);
+        add_chain(&mut app, container, "Bass", None, None);
+        for tab in [DockTab::Devices, DockTab::Mixer] {
+            send(&mut app, Message::Dock(DockMessage::Tab(tab)));
+            drop(app.view());
+        }
+
+        send(&mut app, Message::Dock(DockMessage::OpenGeneratorPicker));
+        assert!(app.view.generator_picker.is_none());
+        let menus = crate::menus::build(&app);
+        let entries = menus.iter().flat_map(|menu| &menu.entries);
+        let change = entries
+            .filter_map(|entry| match entry {
+                crate::menus::Entry::Item(item) => Some(item),
+                _ => None,
+            })
+            .find(|item| item.label.starts_with("Change Instrument"));
+        assert!(change.unwrap().message.is_none());
+
+        app.update_meters(0.1);
+        assert!(app.meters.contains_key(&MeterKey::Container(container)));
+        send(&mut app, Message::Undo);
+        send(&mut app, Message::Undo);
+        app.update_meters(0.1);
+        assert!(!app.meters.contains_key(&MeterKey::Container(container)));
+    }
+
+    #[test]
+    fn a_midi_file_goes_to_the_first_instrument_of_the_track() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain) = wrap(&mut app);
+        let part = "2".parse().unwrap();
+        edit(
+            &mut app,
+            EditCommand::ChainSetPart {
+                chain,
+                part: Some(part),
+            },
+        );
+        let file = write_midi_file(&dir, ONE_NOTE_MIDI);
+        let parts = |app: &App| -> Vec<Vec<PartNumber>> {
+            let clips = state(app).clips.values();
+            clips
+                .map(|clip| clip.as_midi().unwrap().parts.keys().copied().collect())
+                .collect()
+        };
+
+        send(&mut app, Message::ImportMidiPicked(Some(file.clone())));
+        assert_eq!(parts(&app), [[part]]);
+
+        // With no track selected it makes a plain one, which plays part 1.
+        app.view.selected_track = None;
+        send(&mut app, Message::ImportMidiPicked(Some(file)));
+        assert_eq!(parts(&app), [[part], [PartNumber::FIRST]]);
     }
 
     fn add_track(app: &mut App, name: &str) {
@@ -3253,6 +3375,7 @@ pub(crate) mod tests {
                 buffer_frames: None,
             },
             tracks: Default::default(),
+            chains: Default::default(),
             master: MeterLevel::default(),
             devices: Default::default(),
             spectra: Default::default(),
@@ -4166,6 +4289,7 @@ pub(crate) mod tests {
                 buffer_frames: None,
             },
             tracks: Default::default(),
+            chains: Default::default(),
             master: daw_model::MeterLevel::default(),
             devices: Default::default(),
             spectra: Default::default(),

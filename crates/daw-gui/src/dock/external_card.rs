@@ -20,15 +20,15 @@ const GAP: f32 = 6.0;
 
 /// What the card says instead of its dials, and the button that may mend it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Problem {
-    title: &'static str,
+pub(super) struct Problem {
+    pub(super) title: &'static str,
     lines: [String; 2],
     action: Option<&'static str>,
 }
 
 /// `None` while the plugin is playing. `audio_is_on` is false without an engine, which is
 /// when nothing is loaded.
-fn problem(
+pub(super) fn problem(
     status: Option<&ExternalDeviceStatus>,
     audio_is_on: bool,
     plugin_id: &str,

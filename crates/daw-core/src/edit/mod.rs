@@ -3,6 +3,7 @@
 //! half-edited, so callers must discard the state on error (the session does).
 
 mod clip;
+mod container;
 mod device;
 mod drum;
 mod midi;
@@ -10,7 +11,7 @@ mod placement;
 mod recording;
 mod track;
 
-pub(crate) use device::chain_owner;
+pub(crate) use device::track_of;
 pub(crate) use drum::{drum_kit_mut, new_layer_start};
 pub(crate) use recording::{RecordedTake, add_recording};
 
@@ -20,6 +21,15 @@ use clip::audio_clip_mut;
 use clip::import_clip;
 use clip::remove_clip;
 use clip::set_clip_trim;
+use container::add_chain;
+use container::add_container;
+use container::chain_entry;
+use container::move_chain;
+use container::remove_chain;
+use container::set_chain_mixer;
+use container::set_chain_part;
+use container::unwrap_container;
+use container::wrap_devices;
 use daw_model::{
     DeviceKind, DeviceTarget, EditCommand, GAIN_DB_RANGE, MidiClip, MidiController, MidiNote,
     OutputTarget, ParamError, ParamId, PluginParamInfo, ProjectState, StockDevice, TimeSignature,
@@ -337,11 +347,15 @@ pub(crate) fn execute(
             name,
             device,
         } => return insert_device(state, target, index, name, device),
-        EditCommand::GeneratorReplace { track, device } => {
-            return replace_generator(state, track, device);
+        EditCommand::GeneratorReplace { target, device } => {
+            return replace_generator(state, target, device);
         }
         EditCommand::DeviceRemove { device } => remove_device(state, device)?,
-        EditCommand::DeviceMove { device, index } => move_device(state, device, index)?,
+        EditCommand::DeviceMove {
+            device,
+            index,
+            target,
+        } => move_device(state, device, index, target)?,
         EditCommand::DeviceSetBypass { device, bypassed } => {
             device_mut(state, device)?.bypassed = bypassed;
         }
@@ -360,6 +374,7 @@ pub(crate) fn execute(
             DeviceKind::Stock(stock) => {
                 set_param(stock, param, value)?;
             }
+            DeviceKind::Container(_) => return Err(ParamError::WrongDevice(param).into()),
             DeviceKind::External(external) => {
                 let ParamId::Plugin(id) = param else {
                     return Err(ParamError::WrongDevice(param).into());
@@ -380,6 +395,34 @@ pub(crate) fn execute(
                 .pinned_params
                 .retain(|id| ParamId::Plugin(*id) != param);
         }
+
+        EditCommand::ContainerAdd {
+            target,
+            index,
+            name,
+        } => return add_container(state, target, index, name),
+        EditCommand::DeviceWrap { devices, name } => return wrap_devices(state, &devices, name),
+        EditCommand::ContainerUnwrap { container } => unwrap_container(state, container)?,
+        EditCommand::ChainAdd {
+            container,
+            name,
+            part,
+            device,
+        } => return add_chain(state, container, name, part, device),
+        EditCommand::ChainRemove { chain } => remove_chain(state, chain)?,
+        EditCommand::ChainMove { chain, index } => move_chain(state, chain, index)?,
+        EditCommand::ChainRename { chain, name } => {
+            let name = non_empty(name)?;
+            chain_entry(state, chain)?.name = name;
+        }
+        EditCommand::ChainSetMixer {
+            chain,
+            gain_db,
+            pan,
+            mute,
+            solo,
+        } => set_chain_mixer(state, chain, gain_db, pan, mute, solo)?,
+        EditCommand::ChainSetPart { chain, part } => set_chain_part(state, chain, part)?,
 
         EditCommand::RoutingAddSend {
             from_track,

@@ -7,8 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use daw_model::{
-    ClipId, MidiClip, MidiController, MidiNote, MidiPart, NoteId, PPQN, PartNumber, ProjectState,
-    Tick,
+    ClipId, DeviceKind, MidiClip, MidiController, MidiNote, MidiPart, NoteId, PPQN, PartNumber,
+    ProjectState, Tick, TrackId,
 };
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
@@ -127,13 +127,21 @@ fn note(start: Tick, end: Tick, pitch: u8, velocity: u8, channel: u8) -> MidiNot
 /// time signature.
 ///
 /// A clip with one part, or none, becomes a single track. A clip with more becomes a tempo
-/// track followed by one track per part in number order, named "Part N".
+/// track followed by one track per part in number order, named after the instruments that play
+/// the part on `track`, or "Part N" when none does. Without a `track`, the first one the clip
+/// is on is used.
 ///
 /// # Errors
 ///
-/// Fails when the clip does not exist or is not a MIDI clip, when two events are too far
-/// apart for the file format, or when the file cannot be written.
-pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(), CoreError> {
+/// Fails when the clip does not exist or is not a MIDI clip, when `track` does not exist or
+/// the clip is not on it, when two events are too far apart for the file format, or when the
+/// file cannot be written.
+pub fn export_midi(
+    state: &ProjectState,
+    clip: ClipId,
+    track: Option<TrackId>,
+    out: &Path,
+) -> Result<(), CoreError> {
     let midi = state
         .clips
         .get(&clip)
@@ -144,10 +152,15 @@ pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(),
             expected: "a MIDI clip",
         })?;
 
+    let track = named_after(state, clip, track)?;
     let names: Vec<String> = midi
         .parts
         .keys()
-        .map(|number| format!("Part {number}"))
+        .map(|number| {
+            track
+                .and_then(|track| instruments_of(state, track, *number))
+                .unwrap_or_else(|| format!("Part {number}"))
+        })
         .collect();
     let timing = Timing::Metrical(u15::new(PPQN as u16));
     let mut file;
@@ -176,6 +189,54 @@ pub fn export_midi(state: &ProjectState, clip: ClipId, out: &Path) -> Result<(),
         file.tracks.push(track);
     }
     file.save(out).map_err(io_error(out))
+}
+
+/// The track whose instruments name the parts of `clip`: `wanted`, or the first one the clip is
+/// on. `None` for a clip that is on no track.
+fn named_after(
+    state: &ProjectState,
+    clip: ClipId,
+    wanted: Option<TrackId>,
+) -> Result<Option<TrackId>, CoreError> {
+    let is_on = |track: TrackId| {
+        let mut placements = state.placements.values();
+        placements.any(|placement| placement.clip == clip && placement.track == track)
+    };
+    let Some(track) = wanted else {
+        let mut tracks = state.track_order.iter().copied();
+        return Ok(tracks.find(|track| is_on(*track)));
+    };
+    if !state.tracks.contains_key(&track) {
+        return Err(CoreError::not_found(EntityKind::Track, track.get()));
+    }
+    if !is_on(track) {
+        return Err(CoreError::ClipNotOnTrack {
+            clip: clip.get(),
+            track: track.get(),
+        });
+    }
+    Ok(Some(track))
+}
+
+/// The names of the instruments that play part `number` on `track`, or `None` when none does.
+fn instruments_of(state: &ProjectState, track: TrackId, number: PartNumber) -> Option<String> {
+    if !state.parts_played(track).contains(&number) {
+        return None;
+    }
+    let instrument = state.tracks.get(&track)?.device_chain.first()?;
+    let instrument = state.devices.get(instrument)?;
+    let DeviceKind::Container(container) = &instrument.kind else {
+        return Some(instrument.name.clone());
+    };
+    let chains = container
+        .chains
+        .iter()
+        .filter_map(|id| state.chains.get(id));
+    let names: Vec<&str> = chains
+        .filter(|chain| chain.part == Some(number))
+        .map(|chain| chain.name.as_str())
+        .collect();
+    Some(names.join(" + "))
 }
 
 /// The events of one part up to the clip's `length`, ending the track there.

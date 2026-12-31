@@ -5,7 +5,7 @@ use crate::engine::EngineHandle;
 use crate::engine::devices;
 use crate::error::CoreError;
 use daw_model::{
-    AudioOutputSettings, DeviceId, DeviceKind, EditCommand, ParamId, TrackId, get_param,
+    AudioOutputSettings, ChainId, DeviceId, DeviceKind, EditCommand, ParamId, TrackId, get_param,
 };
 
 /// What the engine needs to hear about after an edit.
@@ -15,6 +15,7 @@ pub(super) enum EngineNotice {
         param: ParamId,
     },
     TrackMixer(TrackId),
+    ChainMixer(ChainId),
     MasterGain,
     /// Anything that changes the graph: the engine rebuilds from the project state.
     Resync,
@@ -35,6 +36,12 @@ impl EngineNotice {
                 solo: None,
                 ..
             } => Self::TrackMixer(*track),
+            EditCommand::ChainSetMixer {
+                chain,
+                mute: None,
+                solo: None,
+                ..
+            } => Self::ChainMixer(*chain),
             EditCommand::MasterSetMixer { mute: None, .. } => Self::MasterGain,
             _ => Self::Resync,
         }
@@ -145,6 +152,7 @@ impl Session {
                                 ParamId::Plugin(id) => external.params.get(id)?.value,
                                 _ => None,
                             },
+                            DeviceKind::Container(_) => None,
                         });
                 match value {
                     Some(value) => engine.controller().set_param(*device, *param, value),
@@ -156,6 +164,14 @@ impl Session {
                     engine
                         .controller()
                         .set_track_mixer(*track, found.gain_db, found.pan)
+                }
+                None => engine.sync(&self.state)?,
+            },
+            EngineNotice::ChainMixer(chain) => match self.state.chains.get(chain) {
+                Some(found) => {
+                    engine
+                        .controller()
+                        .set_chain_mixer(*chain, found.gain_db, found.pan)
                 }
                 None => engine.sync(&self.state)?,
             },

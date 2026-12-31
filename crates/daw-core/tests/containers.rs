@@ -1,0 +1,776 @@
+//! Containers and their chains, edited through `Session::apply`.
+
+mod common;
+
+use daw_core::{ProcessKind, Session};
+use daw_model::{
+    Chain, ChainId, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand,
+    GainParams, OutputTarget, PartNumber, ProjectState, SidechainEdge, StockDevice, Tick, TrackId,
+    TrackKind,
+};
+use tempfile::TempDir;
+
+fn new_session(dir: &TempDir) -> Session {
+    let path = common::project_path(dir, "containers.arc");
+    Session::create(&path, 48_000, 120.0, ProcessKind::Cli).unwrap()
+}
+
+fn created(session: &mut Session, command: EditCommand) -> u64 {
+    session.apply(command).unwrap().created.unwrap()
+}
+
+fn add_track(session: &mut Session, name: &str, kind: TrackKind) -> TrackId {
+    TrackId::new(created(
+        session,
+        EditCommand::TrackAdd {
+            name: name.to_owned(),
+            output: OutputTarget::Master,
+            kind,
+        },
+    ))
+}
+
+fn gain() -> DeviceKind {
+    DeviceKind::Stock(StockDevice::Gain(GainParams::default()))
+}
+
+fn add_gain(session: &mut Session, target: DeviceTarget) -> DeviceId {
+    DeviceId::new(created(
+        session,
+        EditCommand::DeviceInsert {
+            target,
+            index: None,
+            name: None,
+            device: gain(),
+        },
+    ))
+}
+
+fn wrap(session: &mut Session, devices: &[DeviceId]) -> DeviceId {
+    DeviceId::new(created(
+        session,
+        EditCommand::DeviceWrap {
+            devices: devices.to_vec(),
+            name: None,
+        },
+    ))
+}
+
+fn add_chain(session: &mut Session, container: DeviceId, part: Option<PartNumber>) -> ChainId {
+    ChainId::new(created(
+        session,
+        EditCommand::ChainAdd {
+            container,
+            name: None,
+            part,
+            device: None,
+        },
+    ))
+}
+
+fn chains_of(state: &ProjectState, container: DeviceId) -> Vec<ChainId> {
+    let DeviceKind::Container(container) = &state.devices[&container].kind else {
+        panic!("not a container");
+    };
+    container.chains.clone()
+}
+
+fn chain(session: &Session, id: ChainId) -> &Chain {
+    &session.state().chains[&id]
+}
+
+fn part(number: u16) -> PartNumber {
+    number.to_string().parse().unwrap()
+}
+
+/// An instrument track whose instrument is wrapped in a container.
+fn layered(session: &mut Session) -> (TrackId, DeviceId) {
+    let track = add_track(session, "Keys", TrackKind::Instrument);
+    let synth = session.state().tracks[&track].device_chain[0];
+    (track, wrap(session, &[synth]))
+}
+
+/// A clip on `track` with one note in `part`.
+fn clip_with_note(session: &mut Session, track: TrackId, part: PartNumber) -> ClipId {
+    let clip = ClipId::new(created(
+        session,
+        EditCommand::MidiClipAdd {
+            length: Tick(3_840),
+        },
+    ));
+    session
+        .apply(EditCommand::MidiNoteAdd {
+            clip,
+            part,
+            start: Tick(0),
+            length: Tick(480),
+            pitch: 60,
+            velocity: 100,
+            channel: 0,
+        })
+        .unwrap();
+    session
+        .apply(EditCommand::PlacementAdd {
+            clip,
+            track,
+            start: Tick(0),
+            end: None,
+        })
+        .unwrap();
+    clip
+}
+
+#[track_caller]
+fn refused(session: &mut Session, command: EditCommand, reason: &str) {
+    let before = session.state().clone();
+    let error = session.apply(command).unwrap_err().to_string();
+    assert!(error.contains(reason), "{error}");
+    assert_eq!(session.state(), &before);
+}
+
+#[test]
+fn adding_an_instrument_is_one_undo_step() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let track = add_track(&mut session, "Keys", TrackKind::Instrument);
+    let effect = add_gain(&mut session, DeviceTarget::Track(track));
+    let synth = session.state().tracks[&track].device_chain[0];
+    let before = session.state().clone();
+
+    session.begin_transaction("Add instrument").unwrap();
+    let container = wrap(&mut session, &[synth, effect]);
+    let second = add_chain(&mut session, container, None);
+    session.commit_transaction().unwrap();
+
+    let state = session.state();
+    assert_eq!(state.tracks[&track].device_chain, [container]);
+    let first = chains_of(state, container)[0];
+    assert_eq!(state.chains[&first].devices, [synth, effect]);
+    assert_eq!(state.chains[&first].name, "Basic Synth");
+    assert_eq!(state.chains[&first].part, Some(PartNumber::FIRST));
+    assert_eq!(state.chains[&second].part, Some(part(2)));
+    assert_eq!(state.chains[&second].devices.len(), 1);
+    assert_eq!(
+        state.devices[&container].category(),
+        DeviceCategory::Generator
+    );
+    assert_eq!(state.devices[&container].name, "Instrument container");
+
+    assert!(session.undo().unwrap());
+    let undone = session.state();
+    assert_eq!(undone.devices, before.devices);
+    assert_eq!(undone.chains, before.chains);
+    assert_eq!(undone.tracks, before.tracks);
+}
+
+#[test]
+fn a_new_chain_skips_a_part_that_only_a_clip_uses() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, container) = layered(&mut session);
+    clip_with_note(&mut session, track, part(5));
+
+    let added = add_chain(&mut session, container, None);
+
+    assert_eq!(chain(&session, added).part, Some(part(6)));
+}
+
+#[test]
+fn layering_shares_a_part_until_it_is_stopped() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (_, container) = layered(&mut session);
+    let layer = add_chain(&mut session, container, Some(PartNumber::FIRST));
+    assert_eq!(chain(&session, layer).part, Some(PartNumber::FIRST));
+
+    session
+        .apply(EditCommand::ChainSetPart {
+            chain: layer,
+            part: None,
+        })
+        .unwrap();
+
+    assert_eq!(chain(&session, layer).part, Some(part(2)));
+}
+
+#[test]
+fn chains_are_moved_renamed_and_filled() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let container = DeviceId::new(created(
+        &mut session,
+        EditCommand::ContainerAdd {
+            target: DeviceTarget::Master,
+            index: None,
+            name: None,
+        },
+    ));
+    let first = chains_of(session.state(), container)[0];
+    let second = add_chain(&mut session, container, None);
+    assert_eq!(chain(&session, second).name, "Chain 2");
+    assert!(chain(&session, second).devices.is_empty());
+
+    let device = add_gain(&mut session, DeviceTarget::Chain(second));
+    let other = add_gain(&mut session, DeviceTarget::Chain(second));
+    session
+        .apply(EditCommand::DeviceMove {
+            device: other,
+            index: 0,
+            target: None,
+        })
+        .unwrap();
+    session
+        .apply(EditCommand::ChainMove {
+            chain: second,
+            index: 0,
+        })
+        .unwrap();
+    session
+        .apply(EditCommand::ChainRename {
+            chain: first,
+            name: "Dry".to_owned(),
+        })
+        .unwrap();
+
+    assert_eq!(chain(&session, second).devices, [other, device]);
+    assert_eq!(chains_of(session.state(), container), [second, first]);
+    assert_eq!(chain(&session, first).name, "Dry");
+}
+
+#[test]
+fn removing_a_chain_keeps_the_notes_of_its_part() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, container) = layered(&mut session);
+    let second = add_chain(&mut session, container, None);
+    let clip = clip_with_note(&mut session, track, part(2));
+    let clips = session.state().clips.clone();
+
+    session
+        .apply(EditCommand::ChainRemove { chain: second })
+        .unwrap();
+
+    assert!(!session.state().chains.contains_key(&second));
+    assert_eq!(session.state().clips, clips);
+    assert!(session.state().clips.contains_key(&clip));
+}
+
+#[test]
+fn removing_a_container_or_its_track_leaves_nothing_behind() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, _) = layered(&mut session);
+    let effect = add_gain(&mut session, DeviceTarget::Track(track));
+    let outer = wrap(&mut session, &[effect]);
+    let inner = wrap(&mut session, &[effect]);
+    assert_ne!(outer, inner);
+    let master_gain = add_gain(&mut session, DeviceTarget::Master);
+    let on_master = wrap(&mut session, &[master_gain]);
+
+    session
+        .apply(EditCommand::DeviceRemove { device: on_master })
+        .unwrap();
+    assert!(!session.state().devices.contains_key(&master_gain));
+    session.apply(EditCommand::TrackRemove { track }).unwrap();
+
+    assert!(session.state().devices.is_empty());
+    assert!(session.state().chains.is_empty());
+}
+
+#[test]
+fn removing_a_chain_drops_the_sidechains_into_it() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let source = add_track(&mut session, "Kick", TrackKind::Audio);
+    let gain = add_gain(&mut session, DeviceTarget::Master);
+    let container = wrap(&mut session, &[gain]);
+    let first = chains_of(session.state(), container)[0];
+    add_chain(&mut session, container, None);
+    session.save().unwrap();
+    let path = common::project_path(&dir, "containers.arc");
+    drop(session);
+    // No command makes a sidechain yet.
+    common::edit_project_json(&path, |project| {
+        project["routing"]["sidechains"] = serde_json::to_value([SidechainEdge {
+            from_track: source,
+            to_device: gain,
+            port: 0,
+        }])
+        .unwrap();
+    });
+    let mut session = Session::open(&path, ProcessKind::Cli).unwrap().0;
+    assert_eq!(session.state().routing.sidechains.len(), 1);
+
+    session
+        .apply(EditCommand::ChainRemove { chain: first })
+        .unwrap();
+
+    assert!(session.state().routing.sidechains.is_empty());
+}
+
+#[test]
+fn refusals_give_their_reason_and_change_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, container) = layered(&mut session);
+    let only = chains_of(session.state(), container)[0];
+    let first = add_gain(&mut session, DeviceTarget::Track(track));
+    let second = add_gain(&mut session, DeviceTarget::Track(track));
+    let third = add_gain(&mut session, DeviceTarget::Track(track));
+    let on_master = add_gain(&mut session, DeviceTarget::Master);
+    let wrap_of = |devices: &[DeviceId]| EditCommand::DeviceWrap {
+        devices: devices.to_vec(),
+        name: None,
+    };
+    let session = &mut session;
+
+    refused(
+        session,
+        EditCommand::ChainRemove { chain: only },
+        "at least one chain",
+    );
+    refused(session, wrap_of(&[]), "no devices");
+    refused(session, wrap_of(&[first, first]), "listed twice");
+    refused(session, wrap_of(&[first, third]), "next to each other");
+    refused(session, wrap_of(&[first, on_master]), "next to each other");
+    refused(
+        session,
+        wrap_of(&[container]),
+        "cannot go in another container",
+    );
+    let inserted = DeviceKind::Container(daw_model::Container {
+        category: DeviceCategory::Effect,
+        chains: Vec::new(),
+    });
+    let insert = EditCommand::DeviceInsert {
+        target: DeviceTarget::Master,
+        index: None,
+        name: None,
+        device: inserted,
+    };
+    refused(session, insert, "its own command");
+    let replace = EditCommand::GeneratorReplace {
+        target: DeviceTarget::Track(track),
+        device: DeviceKind::Stock(StockDevice::generators().swap_remove(0)),
+    };
+    refused(session, replace, "name one of its chains");
+    refused(
+        session,
+        EditCommand::DeviceRemove { device: container },
+        "only be unwrapped",
+    );
+    let effect_first = EditCommand::ChainAdd {
+        container,
+        name: None,
+        part: None,
+        device: Some(gain()),
+    };
+    refused(session, effect_first, "starts with an instrument");
+    let not_a_container = EditCommand::ChainAdd {
+        container: second,
+        name: None,
+        part: None,
+        device: None,
+    };
+    refused(session, not_a_container, "not a container");
+
+    let effects = wrap(session, &[first]);
+    let inner = chains_of(session.state(), effects)[0];
+    let with_part = EditCommand::ChainAdd {
+        container: effects,
+        name: None,
+        part: Some(PartNumber::FIRST),
+        device: None,
+    };
+    refused(session, with_part, "have parts");
+    let set_part = EditCommand::ChainSetPart {
+        chain: inner,
+        part: None,
+    };
+    refused(session, set_part, "have parts");
+}
+
+#[test]
+fn containers_nest_eight_deep_at_most() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let gain = add_gain(&mut session, DeviceTarget::Master);
+    for _ in 0..8 {
+        wrap(&mut session, &[gain]);
+    }
+
+    let ninth = EditCommand::DeviceWrap {
+        devices: vec![gain],
+        name: None,
+    };
+
+    refused(&mut session, ninth, "8 deep");
+}
+
+#[test]
+fn a_live_gain_drag_is_one_undo_step_and_is_saved() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (_, container) = layered(&mut session);
+    let chain_id = chains_of(session.state(), container)[0];
+    let drag = |gain_db| EditCommand::ChainSetMixer {
+        chain: chain_id,
+        gain_db: Some(gain_db),
+        pan: None,
+        mute: None,
+        solo: None,
+    };
+
+    session.begin_transaction("Chain gain").unwrap();
+    session.apply_live(drag(-3.0)).unwrap();
+    session.apply_live(drag(-200.0)).unwrap();
+    assert!(session.apply_live(drag(f32::NAN)).is_err());
+    session.commit_transaction().unwrap();
+    assert_eq!(chain(&session, chain_id).gain_db, -100.0);
+
+    session.save().unwrap();
+    let path = common::project_path(&dir, "containers.arc");
+    let saved = daw_core::read_project(&path).unwrap();
+    assert_eq!(&saved, session.state());
+
+    assert!(session.undo().unwrap());
+    assert_eq!(chain(&session, chain_id).gain_db, 0.0);
+}
+
+fn move_to(device: DeviceId, target: DeviceTarget, index: usize) -> EditCommand {
+    EditCommand::DeviceMove {
+        device,
+        index,
+        target: Some(target),
+    }
+}
+
+fn unwrap_it(session: &mut Session, container: DeviceId) {
+    session
+        .apply(EditCommand::ContainerUnwrap { container })
+        .unwrap();
+}
+
+/// The parts of a clip that hold a note.
+fn parts_of(session: &Session, clip: ClipId) -> Vec<PartNumber> {
+    let midi = session.state().clips[&clip].as_midi().unwrap();
+    midi.parts.keys().copied().collect()
+}
+
+#[test]
+fn an_effect_moves_between_chains_tracks_and_the_master() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (keys, container) = layered(&mut session);
+    let first = chains_of(session.state(), container)[0];
+    let audio = add_track(&mut session, "Audio", TrackKind::Audio);
+    let resident = add_gain(&mut session, DeviceTarget::Track(audio));
+    let effect = add_gain(&mut session, DeviceTarget::Track(keys));
+    let before = session.state().clone();
+
+    session
+        .apply(move_to(effect, DeviceTarget::Chain(first), 1))
+        .unwrap();
+    assert_eq!(session.state().tracks[&keys].device_chain, [container]);
+    assert_eq!(chain(&session, first).devices[1], effect);
+    assert!(session.undo().unwrap());
+    assert_eq!(session.state().tracks, before.tracks);
+    assert_eq!(session.state().chains, before.chains);
+
+    session
+        .apply(move_to(effect, DeviceTarget::Track(audio), 0))
+        .unwrap();
+    assert_eq!(
+        session.state().tracks[&audio].device_chain,
+        [effect, resident]
+    );
+    session
+        .apply(move_to(effect, DeviceTarget::Master, 0))
+        .unwrap();
+    assert_eq!(session.state().master.device_chain, [effect]);
+    // Naming the chain it is in is the same as naming none.
+    refused(
+        &mut session,
+        move_to(effect, DeviceTarget::Master, 1),
+        "out of range",
+    );
+}
+
+#[test]
+fn a_moved_device_keeps_its_sidechain() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let source = add_track(&mut session, "Kick", TrackKind::Audio);
+    let gain = add_gain(&mut session, DeviceTarget::Master);
+    session.save().unwrap();
+    drop(session);
+    let path = common::project_path(&dir, "containers.arc");
+    common::edit_project_json(&path, |project| {
+        project["routing"]["sidechains"] =
+            serde_json::json!([{ "from_track": source, "to_device": gain, "port": 0 }]);
+    });
+    let mut session = Session::open(&path, ProcessKind::Cli).unwrap().0;
+
+    session
+        .apply(move_to(gain, DeviceTarget::Track(source), 0))
+        .unwrap();
+
+    assert_eq!(session.state().routing.sidechains[0].to_device, gain);
+}
+
+#[test]
+fn moves_that_break_a_rule_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let session = &mut session;
+    let (keys, container) = layered(session);
+    let first = chains_of(session.state(), container)[0];
+    let synth = chain(session, first).devices[0];
+    let effect = add_gain(session, DeviceTarget::Track(keys));
+    let gain = add_gain(session, DeviceTarget::Master);
+    let mut outermost = gain;
+    for _ in 0..8 {
+        outermost = wrap(session, &[gain]);
+    }
+    // Each wrap goes around the gain, so the last container is the deepest.
+    let deepest = chains_of(session.state(), outermost)[0];
+    let top = session.state().master.device_chain[0];
+    let top_chain = chains_of(session.state(), top)[0];
+
+    for target in [
+        DeviceTarget::Track(keys),
+        DeviceTarget::Chain(deepest),
+        DeviceTarget::Master,
+    ] {
+        refused(session, move_to(synth, target, 0), "stays in its place");
+    }
+    refused(
+        session,
+        move_to(container, DeviceTarget::Master, 0),
+        "stays in its place",
+    );
+    for inside in [top_chain, deepest] {
+        let into_itself = move_to(top, DeviceTarget::Chain(inside), 0);
+        refused(session, into_itself, "inside itself");
+    }
+    refused(
+        session,
+        move_to(effect, DeviceTarget::Chain(first), 0),
+        "comes first",
+    );
+    refused(
+        session,
+        move_to(effect, DeviceTarget::Chain(first), 2),
+        "out of range",
+    );
+    let wrapped = wrap(session, &[effect]);
+    refused(
+        session,
+        move_to(wrapped, DeviceTarget::Chain(deepest), 0),
+        "8 deep",
+    );
+}
+
+#[test]
+fn an_instrument_is_replaced_inside_its_chain() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (_, container) = layered(&mut session);
+    let second = add_chain(&mut session, container, None);
+    let effect = add_gain(&mut session, DeviceTarget::Chain(second));
+    session
+        .apply(EditCommand::ChainSetMixer {
+            chain: second,
+            gain_db: Some(-6.0),
+            pan: None,
+            mute: None,
+            solo: None,
+        })
+        .unwrap();
+    let before = chain(&session, second).clone();
+    let replace = |target| EditCommand::GeneratorReplace {
+        target,
+        device: DeviceKind::Stock(StockDevice::DrumKit(Default::default())),
+    };
+
+    let new = DeviceId::new(created(&mut session, replace(DeviceTarget::Chain(second))));
+
+    let expected = Chain {
+        devices: vec![new, effect],
+        ..before.clone()
+    };
+    assert_eq!(chain(&session, second), &expected);
+    assert!(!session.state().devices.contains_key(&before.devices[0]));
+
+    refused(&mut session, replace(DeviceTarget::Master), "generator");
+    wrap(&mut session, &[new]);
+    refused(
+        &mut session,
+        replace(DeviceTarget::Chain(second)),
+        "name one of its chains",
+    );
+}
+
+#[test]
+fn unwrapping_puts_the_devices_where_the_container_was() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let devices: Vec<DeviceId> = (0..4)
+        .map(|_| add_gain(&mut session, DeviceTarget::Master))
+        .collect();
+    let outer = wrap(&mut session, &devices[1..3]);
+    let inner = wrap(&mut session, &devices[1..2]);
+    let outer_chain = chains_of(session.state(), outer)[0];
+
+    let second = add_chain(&mut session, outer, None);
+    refused(
+        &mut session,
+        EditCommand::ContainerUnwrap { container: outer },
+        "one chain left",
+    );
+    session
+        .apply(EditCommand::ChainRemove { chain: second })
+        .unwrap();
+    refused(
+        &mut session,
+        EditCommand::ContainerUnwrap {
+            container: devices[0],
+        },
+        "not a container",
+    );
+
+    unwrap_it(&mut session, inner);
+    assert_eq!(chain(&session, outer_chain).devices, devices[1..3]);
+    unwrap_it(&mut session, outer);
+    assert_eq!(session.state().master.device_chain, devices);
+    assert!(session.state().chains.is_empty());
+
+    let empty = DeviceId::new(created(
+        &mut session,
+        EditCommand::ContainerAdd {
+            target: DeviceTarget::Master,
+            index: Some(1),
+            name: None,
+        },
+    ));
+    unwrap_it(&mut session, empty);
+    assert_eq!(session.state().master.device_chain, devices);
+}
+
+#[test]
+fn unwrapping_a_bypassed_container_leaves_its_devices_off() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let gain = add_gain(&mut session, DeviceTarget::Master);
+    let container = wrap(&mut session, &[gain]);
+    session
+        .apply(EditCommand::DeviceSetBypass {
+            device: container,
+            bypassed: true,
+        })
+        .unwrap();
+
+    unwrap_it(&mut session, container);
+
+    assert!(session.state().devices[&gain].bypassed);
+}
+
+#[test]
+fn unwrapping_an_instrument_makes_its_part_the_first() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, container) = layered(&mut session);
+    let first = chains_of(session.state(), container)[0];
+    let second = add_chain(&mut session, container, None);
+    let other_track = add_track(&mut session, "Other", TrackKind::Instrument);
+    let own = clip_with_note(&mut session, track, part(2));
+    session
+        .apply(EditCommand::MidiNoteAdd {
+            clip: own,
+            part: PartNumber::FIRST,
+            start: Tick(960),
+            length: Tick(480),
+            pitch: 72,
+            velocity: 100,
+            channel: 0,
+        })
+        .unwrap();
+    let shared = clip_with_note(&mut session, track, part(2));
+    let unrelated = clip_with_note(&mut session, track, part(3));
+    session
+        .apply(EditCommand::PlacementAdd {
+            clip: shared,
+            track: other_track,
+            start: Tick(0),
+            end: None,
+        })
+        .unwrap();
+    session
+        .apply(EditCommand::ChainRemove { chain: first })
+        .unwrap();
+    let instrument = chain(&session, second).devices[0];
+    let before = session.state().clone();
+
+    unwrap_it(&mut session, container);
+
+    let state = session.state();
+    assert_eq!(state.tracks[&track].device_chain, [instrument]);
+    // The two parts of the clip changed places, and nothing is lost.
+    let old = before.clips[&own].as_midi().unwrap();
+    let new = state.clips[&own].as_midi().unwrap();
+    assert_eq!(new.part(PartNumber::FIRST), old.part(part(2)));
+    assert_eq!(new.part(part(2)), old.part(PartNumber::FIRST));
+    assert_eq!(parts_of(&session, unrelated), [part(3)]);
+    // The other track keeps the clip as it was, and this one plays a copy.
+    assert_eq!(state.clips[&shared], before.clips[&shared]);
+    let copies: Vec<ClipId> = state
+        .placements
+        .values()
+        .filter(|placement| placement.track == track)
+        .map(|placement| placement.clip)
+        .filter(|clip| !before.clips.contains_key(clip))
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(parts_of(&session, copies[0]), [PartNumber::FIRST]);
+    assert!(
+        state
+            .placements
+            .values()
+            .any(|placement| placement.track == other_track && placement.clip == shared)
+    );
+
+    assert!(session.undo().unwrap());
+    assert_eq!(session.state().clips, before.clips);
+    assert_eq!(session.state().placements, before.placements);
+}
+
+#[test]
+fn unwrapping_around_a_layered_sound_puts_its_layers_on_part_one() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (track, container) = layered(&mut session);
+    let first = chains_of(session.state(), container)[0];
+    let second = add_chain(&mut session, container, None);
+    session
+        .apply(EditCommand::ChainRemove { chain: first })
+        .unwrap();
+    let instrument = chain(&session, second).devices[0];
+    let inner = wrap(&mut session, &[instrument]);
+    add_chain(&mut session, inner, None);
+    let clip = clip_with_note(&mut session, track, part(2));
+    let before = session.state().clone();
+
+    unwrap_it(&mut session, container);
+
+    let state = session.state();
+    assert_eq!(state.tracks[&track].device_chain, [inner]);
+    for layer in chains_of(state, inner) {
+        assert_eq!(state.chains[&layer].part, Some(PartNumber::FIRST));
+    }
+    assert_eq!(parts_of(&session, clip), [PartNumber::FIRST]);
+
+    assert!(session.undo().unwrap());
+    assert_eq!(session.state().devices, before.devices);
+    assert_eq!(session.state().chains, before.chains);
+    assert_eq!(session.state().clips, before.clips);
+}

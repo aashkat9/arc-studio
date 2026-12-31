@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+- Projects from 0.2.0 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 13).arc`.
+- One track can now hold several instruments, layered sounds and parallel effects, using containers. A container holds chains, each with its own devices, volume, pan, mute and solo, and in an instrument container the part it plays. Make and edit them with the new `arc container` and `arc chain` commands.
+- The Devices tab shows what is in a container. It cannot create or edit one yet. The piano roll and `.mid` import work on the part of the track's first instrument.
+- `arc` warns when an edit leaves notes without an instrument to play them.
+- `.mid` export names its tracks after instruments, and `arc export-midi --track` picks which track's instruments give the names.
+- `arc batch` scripts: `generator_replace` now takes `target` (a track or a chain) in place of `track`.
+- A plugin effect that takes notes, placed after a Drum Kit, now gets a note that playback starts in the middle of.
+- `arc device bypass <id> true|false` works.
+
 ## 0.2.0
 
 - Projects from 0.1.0 and 0.1.1 open in the new project format. Before the first change to such a file, Arc keeps the original beside it as `<name> (format 12).arc`.

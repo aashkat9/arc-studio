@@ -22,6 +22,7 @@ pub(super) fn check_ids(state: &ProjectState) -> Result<(), CoreError> {
         state.clips.get_max().map(|(id, _)| id.get()),
         state.placements.get_max().map(|(id, _)| id.get()),
         state.devices.get_max().map(|(id, _)| id.get()),
+        state.chains.get_max().map(|(id, _)| id.get()),
         state.tracks.get_max().map(|(id, _)| id.get()),
     ]
     .into_iter()
