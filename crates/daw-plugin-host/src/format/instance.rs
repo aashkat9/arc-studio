@@ -6,13 +6,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use daw_dsp::ProcessConfig;
+use daw_model::NoteSupport;
 
 use crate::PluginHostError;
 use crate::clap::instance::ClapInstance;
 use crate::format::{Activation, EditorKind, Module, NodeRequest, Processor};
 #[cfg(target_os = "linux")]
-use daw_model::NoteSupport;
-
 use crate::platform::Ready;
 use crate::platform::{ResizeHints, Size, WindowId};
 use crate::requests::{MainRequests, SharedRequests};
