@@ -180,7 +180,11 @@ impl Setup {
         let mut out = vec![0.0_f32; 4096];
         let mut peak = 0.0_f32;
         for _ in 0..4 {
-            self.session.poll_audio().unwrap();
+            // Shown when a level is wrong: a plugin that failed says so here.
+            let events = self.session.poll_audio().unwrap();
+            if !events.is_empty() {
+                println!("{events:?}");
+            }
             engine.fill(&mut out, 2);
             peak = out.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
         }
@@ -199,6 +203,7 @@ pub fn centred(level: f32) -> f32 {
     level * std::f32::consts::FRAC_1_SQRT_2
 }
 
+#[track_caller]
 pub fn assert_level(actual: f32, expected: f32) {
     assert!(
         (actual - expected).abs() < 0.01,
