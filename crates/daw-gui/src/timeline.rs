@@ -56,6 +56,8 @@ const CLIP_NAME_HEIGHT: f32 = 18.0;
 const CLIP_BOTTOM_MARGIN: f32 = 4.0;
 const CLIP_CONTENT_HEIGHT: f32 = CLIP_HEIGHT - CLIP_NAME_HEIGHT - CLIP_BOTTOM_MARGIN;
 const UNSELECTED_ALPHA: f32 = 0.24;
+/// Around a selected clip whose body stays dark.
+const SELECTED_OUTLINE: f32 = 1.5;
 const MIDI_EDGE_HEIGHT: f32 = 3.0;
 /// The dragged clip over a row that cannot take it.
 const GHOST_ALPHA: f32 = 0.4;

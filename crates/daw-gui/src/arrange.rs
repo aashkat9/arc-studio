@@ -83,6 +83,8 @@ impl App {
         if drop_refusal(session.state(), placement, track).is_some() {
             return;
         }
+        let origin = current.track;
+        self.drag_origins.entry(placement).or_insert(origin);
         self.drag_edit(
             "Move placement".to_owned(),
             EditCommand::PlacementMove {
@@ -522,6 +524,7 @@ impl App {
     pub(crate) fn cancel_text_edits(&mut self) {
         self.view.renaming = None;
         self.view.renaming_device = None;
+        self.view.instrument_list.renaming = None;
         self.view.tempo_text = None;
         self.view.signature_text = None;
         self.view.tempo_edit_playhead = None;

@@ -3,11 +3,13 @@
 use std::time::Instant;
 
 use daw_model::{
-    DeviceKind, DrumKit, MidiNote, ProjectState, StockDevice, Tick, TickRange, TrackId,
+    DeviceId, DeviceKind, DrumKit, MidiNote, PartNumber, ProjectState, StockDevice, Tick,
+    TickRange, TrackId,
 };
 use iced::widget::canvas::{self, Path, Stroke, Text};
 use iced::{Color, Point, Rectangle, Size, Vector};
 
+use super::instruments::{self, InstrumentRow, instrument_container};
 use super::{PianoRoll, ShownClip};
 use crate::app::ClipFadeKind;
 use crate::piano_roll_math::{
@@ -25,6 +27,8 @@ const BLACK_KEY_WIDTH: f32 = 50.0;
 const OUTSIDE_SHADE: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.35);
 const OUTSIDE_NOTE_ALPHA: f32 = 0.4;
 const REPEAT_NOTE_ALPHA: f32 = 0.6;
+/// The notes of the instruments not being written for.
+const FAINT_NOTE_ALPHA: f32 = 0.42;
 const LOOP_LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.6);
 const LOOP_LINE_WIDTH: f32 = 1.0;
 const CLIP_BAR_HEIGHT: f32 = 3.0;
@@ -96,18 +100,40 @@ fn small_text(content: String, position: Point, color: Color) -> Text {
     }
 }
 
-/// The Drum Kit that is the first instrument of `track`, in containers or not, if it is one.
-fn drum_kit(state: &ProjectState, track: TrackId) -> Option<&DrumKit> {
-    let mut chain = &state.tracks.get(&track)?.device_chain;
+/// The Drum Kit that plays `part` on `track`, in containers or not, if there is one.
+fn drum_kit(state: &ProjectState, track: TrackId, part: PartNumber) -> Option<&DrumKit> {
+    let Some((_, container)) = instrument_container(state, track) else {
+        let chain = &state.tracks.get(&track)?.device_chain;
+        return first_kit(state, chain.first()?);
+    };
+    container
+        .chains
+        .iter()
+        .filter_map(|id| state.chains.get(id))
+        .filter(|chain| chain.part == Some(part))
+        .find_map(|chain| first_kit(state, chain.devices.first()?))
+}
+
+/// `device` if it is a Drum Kit, or the one that starts its first chain.
+fn first_kit<'a>(state: &'a ProjectState, device: &DeviceId) -> Option<&'a DrumKit> {
+    let mut device = state.devices.get(device)?;
     loop {
-        match &state.devices.get(chain.first()?)?.kind {
+        match &device.kind {
             DeviceKind::Container(container) => {
-                chain = &state.chains.get(container.chains.first()?)?.devices;
+                let chain = state.chains.get(container.chains.first()?)?;
+                device = state.devices.get(chain.devices.first()?)?;
             }
             DeviceKind::Stock(StockDevice::DrumKit(kit)) => return Some(kit),
             DeviceKind::Stock(_) | DeviceKind::External(_) => return None,
         }
     }
+}
+
+/// The colour of the instrument that plays `part`; grey for a part nothing plays.
+fn part_color(rows: &[InstrumentRow], part: Option<PartNumber>) -> Color {
+    rows.iter()
+        .find(|row| Some(row.part) == part)
+        .map_or(theme::TEXT_MUTED, |row| row.color)
 }
 
 impl PianoRoll<'_> {
@@ -283,7 +309,8 @@ impl PianoRoll<'_> {
             ..grid_area(axes.size)
         };
         let session = self.app.session.as_ref();
-        let kit = session.and_then(|session| drum_kit(session.state(), self.shown.track));
+        let kit = session
+            .and_then(|session| drum_kit(session.state(), self.shown.track, self.shown.part));
         frame.with_clip(keys, |frame| {
             for pitch in visible_pitches(axes) {
                 let y = axes.pitch_to_y(pitch);
@@ -321,7 +348,11 @@ impl PianoRoll<'_> {
         let Some(session) = self.app.session.as_ref() else {
             return;
         };
-        let color = track_color(session.state(), self.shown.track);
+        let rows = instruments::rows(session.state(), self.shown.track);
+        // The other instruments' notes go under the ones being edited.
+        for clip in self.clips_on_track() {
+            self.draw_faint_notes(frame, axes, &clip, &rows);
+        }
         for clip in self.clips_on_track() {
             let edited = clip.placement == self.shown.placement;
             let selected = self.selected_in(&clip);
@@ -341,10 +372,13 @@ impl PianoRoll<'_> {
                     if !heard && !shows_unplayed {
                         return None;
                     }
-                    let fill = if selected.contains(id) {
+                    // In All a selected note keeps its colour, and takes an outline.
+                    let fill = if clip.all {
+                        part_color(&rows, clip.part_of(*id))
+                    } else if selected.contains(id) {
                         theme::TEXT
                     } else {
-                        color
+                        part_color(&rows, Some(clip.part))
                     };
                     let alpha = if !heard {
                         OUTSIDE_NOTE_ALPHA
@@ -360,12 +394,98 @@ impl PianoRoll<'_> {
                         drawn.start = Tick(start);
                         drawn.length = Tick(end.min(played.end) - start);
                     }
-                    Some((drawn, Color { a: alpha, ..fill }))
+                    Some((*id, drawn, Color { a: alpha, ..fill }))
                 });
-                self.draw_note_blocks(frame, &axes, notes.clone());
-                self.draw_stems(frame, &axes, notes);
+                let painted = notes.clone().map(|(_, note, color)| (note, color));
+                self.draw_note_blocks(frame, &axes, painted.clone(), true);
+                if !clip.all {
+                    self.draw_stems(frame, &axes, painted);
+                    continue;
+                }
+                // In All only the selected notes are outlined and show their velocity.
+                let picked = notes.filter(|(id, ..)| selected.contains(id));
+                self.draw_outlines(frame, &axes, picked.clone().map(|(_, note, _)| note));
+                let stems = picked.map(|(_, note, color)| (note, color));
+                self.draw_stems(frame, &axes, stems);
             }
         }
+    }
+
+    /// The notes of `clip` that are not edited: see-through, with no names or stems.
+    fn draw_faint_notes(
+        &self,
+        frame: &mut canvas::Frame,
+        axes: &RollAxes,
+        clip: &ShownClip,
+        rows: &[InstrumentRow],
+    ) {
+        let edited = clip.placement == self.shown.placement;
+        let shows_unplayed = edited && !clip.looped();
+        for (index, (origin, played)) in clip.passes().enumerate() {
+            let axes = RollAxes { origin, ..*axes };
+            if axes.tick_to_x(played.start) > axes.size.width {
+                break;
+            }
+            for (&number, part) in &clip.clip.parts {
+                let solid = if clip.all {
+                    rows.iter().any(|row| row.part == number)
+                } else {
+                    number == clip.part
+                };
+                if solid {
+                    continue;
+                }
+                let color = part_color(rows, Some(number));
+                let notes = part.notes.values().filter_map(|note| {
+                    let end = note.start.0 + note.length.0;
+                    let heard = note.start.0 < played.end && end > played.start;
+                    if !heard && !shows_unplayed {
+                        return None;
+                    }
+                    let alpha = if !heard {
+                        OUTSIDE_NOTE_ALPHA
+                    } else if index > 0 {
+                        REPEAT_NOTE_ALPHA
+                    } else {
+                        1.0
+                    };
+                    let mut drawn = *note;
+                    if !shows_unplayed {
+                        let start = note.start.0.max(played.start);
+                        drawn.start = Tick(start);
+                        drawn.length = Tick(end.min(played.end) - start);
+                    }
+                    let fill = Color {
+                        a: alpha * FAINT_NOTE_ALPHA,
+                        ..color
+                    };
+                    Some((drawn, fill))
+                });
+                self.draw_note_blocks(frame, &axes, notes, false);
+            }
+        }
+    }
+
+    fn draw_outlines(
+        &self,
+        frame: &mut canvas::Frame,
+        axes: &RollAxes,
+        notes: impl Iterator<Item = MidiNote>,
+    ) {
+        frame.with_clip(grid_area(axes.size), |frame| {
+            for note in notes {
+                let (left, right, top, bottom) = axes.note_bounds(&note);
+                let body = Path::rounded_rectangle(
+                    Point::new(left, top),
+                    Size::new((right - left - 1.0).max(1.0), bottom - top - 1.0),
+                    2.0.into(),
+                );
+                frame.stroke(
+                    &body,
+                    Stroke::default().with_width(1.0).with_color(theme::TEXT),
+                );
+            }
+        });
     }
 
     /// Erased notes, shrinking towards their centres wherever they were shown.
@@ -373,13 +493,14 @@ impl PianoRoll<'_> {
         let Some(session) = self.app.session.as_ref() else {
             return;
         };
-        let color = track_color(session.state(), self.shown.track);
+        let rows = instruments::rows(session.state(), self.shown.track);
         let now = Instant::now();
         for fade in &self.app.clip_fades {
-            let ClipFadeKind::Note { clip, note } = &fade.kind else {
+            let ClipFadeKind::Note { clip, part, note } = &fade.kind else {
                 continue;
             };
             let scale = exit_scale(fade.seconds(now));
+            let color = part_color(&rows, Some(*part));
             for shown in self.clips_on_track() {
                 if shown.clip_id != *clip {
                     continue;
@@ -432,6 +553,7 @@ impl PianoRoll<'_> {
         frame: &mut canvas::Frame,
         axes: &RollAxes,
         notes: impl Iterator<Item = (MidiNote, Color)>,
+        named: bool,
     ) {
         let size = axes.size;
         frame.with_clip(grid_area(size), |frame| {
@@ -451,7 +573,7 @@ impl PianoRoll<'_> {
                     2.0.into(),
                 );
                 frame.fill(&body, fill);
-                if width >= NAMED_NOTE_WIDTH && axes.row_height >= NAMED_ROW_HEIGHT {
+                if named && width >= NAMED_NOTE_WIDTH && axes.row_height >= NAMED_ROW_HEIGHT {
                     frame.fill_text(small_text(
                         key_name(note.pitch),
                         Point::new(left.max(KEYS_WIDTH) + 4.0, top + 1.0),
@@ -589,7 +711,7 @@ mod tests {
         let track = app.view.selected_track.unwrap();
         let found = |app: &crate::app::App| {
             let state = app.session.as_ref().unwrap().state();
-            drum_kit(state, track).is_some()
+            drum_kit(state, track, PartNumber::FIRST).is_some()
         };
         assert!(!found(&app));
 

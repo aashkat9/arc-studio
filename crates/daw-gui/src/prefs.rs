@@ -28,6 +28,7 @@ pub struct ViewPrefs {
     pub preview_on: bool,
     pub preview_volume_db: f32,
     pub browser_width: f32,
+    pub instrument_list_narrow: bool,
 }
 
 impl Default for ViewPrefs {
@@ -38,6 +39,7 @@ impl Default for ViewPrefs {
             preview_on: true,
             preview_volume_db: browser::DEFAULT_VOLUME_DB,
             browser_width: layout::DEFAULT_BROWSER_WIDTH,
+            instrument_list_narrow: false,
         }
     }
 }
@@ -181,6 +183,7 @@ mod tests {
             preview_on: false,
             preview_volume_db: -12.0,
             browser_width: 300.0,
+            instrument_list_narrow: true,
         };
         save_to(&file, &chosen).unwrap();
         assert_eq!(load_view_prefs_from(&file), chosen);

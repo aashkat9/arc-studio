@@ -135,6 +135,69 @@ impl ProjectState {
         }
         parts
     }
+
+    /// The chain that lists `device`: the master's, a track's or a container's.
+    #[must_use]
+    pub fn chain_owner(&self, device: DeviceId) -> Option<DeviceTarget> {
+        if self.master.device_chain.contains(&device) {
+            return Some(DeviceTarget::Master);
+        }
+        let track = self
+            .tracks
+            .iter()
+            .find(|(_, track)| track.device_chain.contains(&device))
+            .map(|(id, _)| DeviceTarget::Track(*id));
+        track.or_else(|| {
+            self.chains
+                .iter()
+                .find(|(_, chain)| chain.devices.contains(&device))
+                .map(|(id, _)| DeviceTarget::Chain(*id))
+        })
+    }
+
+    /// The container that lists `chain`.
+    #[must_use]
+    pub fn container_of(&self, chain: ChainId) -> Option<DeviceId> {
+        self.devices
+            .iter()
+            .find(|(_, device)| {
+                matches!(&device.kind, DeviceKind::Container(found) if found.chains.contains(&chain))
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// The track `device` is on, however deep in containers. `None` on the master.
+    #[must_use]
+    pub fn track_of_device(&self, mut device: DeviceId) -> Option<TrackId> {
+        loop {
+            match self.chain_owner(device)? {
+                DeviceTarget::Track(track) => return Some(track),
+                DeviceTarget::Master => return None,
+                DeviceTarget::Chain(chain) => device = self.container_of(chain)?,
+            }
+        }
+    }
+
+    /// The part played by the chain of the track's own instrument container that `device` is
+    /// in, however deep. `None` for a device outside that container.
+    #[must_use]
+    pub fn part_of_device(&self, mut device: DeviceId) -> Option<PartNumber> {
+        let mut part = None;
+        // Only the outermost container's chains have parts that count.
+        while let DeviceTarget::Chain(chain) = self.chain_owner(device)? {
+            part = self.chains.get(&chain)?.part;
+            device = self.container_of(chain)?;
+        }
+        part
+    }
+
+    /// The parts of `clip` that nothing on `track` plays.
+    #[must_use]
+    pub fn parts_not_played(&self, track: TrackId, clip: &MidiClip) -> Vec<PartNumber> {
+        let played = self.parts_played(track);
+        let numbers = clip.parts.keys().copied();
+        numbers.filter(|part| !played.contains(part)).collect()
+    }
 }
 
 /// An imported audio file. Immutable once registered.
@@ -395,7 +458,7 @@ pub struct MasterTrack {
 }
 
 /// Where a device lives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceTarget {
     /// A track's chain.
@@ -479,6 +542,51 @@ mod tests {
         }
     }
     use crate::{GainParams, StockDevice, Tick};
+
+    #[test]
+    fn a_device_is_found_in_its_chain_however_deep() {
+        use crate::device::{Chain, Container, DeviceInstance};
+
+        let mut state = ProjectState::new(48_000, 120.0).expect("a valid project");
+        let [top, on_master, in_chain, nested, deepest] = [1, 2, 3, 4, 5].map(DeviceId::new);
+        let [outer, inner] = [1, 2].map(ChainId::new);
+        let track = TrackId::new(1);
+
+        state.master.device_chain.push(on_master);
+        let mut found = Track::new("Keys".to_owned(), OutputTarget::Master);
+        found.kind = TrackKind::Instrument;
+        found.device_chain.push(top);
+        state.tracks.insert(track, found);
+        let container = |id, chain| DeviceInstance {
+            id,
+            name: "Container".to_owned(),
+            bypassed: false,
+            kind: DeviceKind::Container(Container {
+                category: DeviceCategory::Generator,
+                chains: vec![chain],
+            }),
+        };
+        state.devices.insert(top, container(top, outer));
+        state.devices.insert(nested, container(nested, inner));
+        let mut chain = Chain::new("Bass".to_owned());
+        chain.part = Some(PartNumber::FIRST);
+        chain.devices = vec![in_chain, nested];
+        state.chains.insert(outer, chain);
+        let mut chain = Chain::new("Deep".to_owned());
+        chain.devices = vec![deepest];
+        state.chains.insert(inner, chain);
+
+        assert_eq!(state.chain_owner(on_master), Some(DeviceTarget::Master));
+        assert_eq!(state.chain_owner(top), Some(DeviceTarget::Track(track)));
+        assert_eq!(state.chain_owner(deepest), Some(DeviceTarget::Chain(inner)));
+        assert_eq!(state.container_of(inner), Some(nested));
+        assert_eq!(state.track_of_device(on_master), None);
+        for device in [top, in_chain, deepest] {
+            assert_eq!(state.track_of_device(device), Some(track));
+        }
+        assert_eq!(state.part_of_device(top), None);
+        assert_eq!(state.part_of_device(deepest), Some(PartNumber::FIRST));
+    }
 
     #[test]
     fn a_track_plays_the_parts_of_its_chains() {

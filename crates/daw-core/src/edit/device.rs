@@ -82,38 +82,18 @@ pub(super) fn chain_owner(
     state: &ProjectState,
     device: DeviceId,
 ) -> Result<DeviceTarget, CoreError> {
-    if state.master.device_chain.contains(&device) {
-        return Ok(DeviceTarget::Master);
-    }
-    let track = state
-        .tracks
-        .iter()
-        .find(|(_, track)| track.device_chain.contains(&device))
-        .map(|(id, _)| DeviceTarget::Track(*id));
-    let chain = || {
-        state
-            .chains
-            .iter()
-            .find(|(_, chain)| chain.devices.contains(&device))
-            .map(|(id, _)| DeviceTarget::Chain(*id))
-    };
-    track
-        .or_else(chain)
+    state
+        .chain_owner(device)
         .ok_or_else(|| CoreError::not_found(EntityKind::Device, device.get()))
 }
 
 /// The track a device is on, however deep in containers. `None` on the master.
 pub(crate) fn track_of(
     state: &ProjectState,
-    mut device: DeviceId,
+    device: DeviceId,
 ) -> Result<Option<TrackId>, CoreError> {
-    loop {
-        match chain_owner(state, device)? {
-            DeviceTarget::Track(track) => return Ok(Some(track)),
-            DeviceTarget::Master => return Ok(None),
-            DeviceTarget::Chain(chain) => device = container_holding(state, chain)?,
-        }
-    }
+    chain_owner(state, device)?;
+    Ok(state.track_of_device(device))
 }
 
 pub(super) fn remove_device(state: &mut ProjectState, device: DeviceId) -> Result<(), CoreError> {

@@ -6,8 +6,6 @@ use daw_model::{
     TrackKind,
 };
 
-use crate::parts::without_instrument;
-
 /// A short human-readable summary. `daw inspect --json` prints everything.
 pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<()> {
     writeln!(out, "sample rate  {} Hz", state.project_sample_rate)?;
@@ -183,7 +181,8 @@ fn silent_note(state: &ProjectState, placement: &Placement) -> String {
     let Some(Clip::Midi(clip)) = state.clips.get(&placement.clip) else {
         return String::new();
     };
-    without_instrument(state, placement.track, clip)
+    state
+        .parts_not_played(placement.track, clip)
         .iter()
         .map(|part| format!(", no instrument for part {part}"))
         .collect()

@@ -325,6 +325,28 @@ pub enum EditCommand {
         /// Its controller number.
         controller: u8,
     },
+    /// Moves the notes and controllers of one part into another. Both sets of notes are kept.
+    /// Where both parts set the same controller at the same tick, the moved value wins.
+    MidiPartMove {
+        /// The clip.
+        clip: ClipId,
+        /// The part to empty.
+        from: PartNumber,
+        /// The part that takes what it held.
+        to: PartNumber,
+        /// Change only this track's placements: a clip that is also on another track is copied
+        /// for this one first.
+        track: Option<TrackId>,
+    },
+    /// Removes a part with its notes and controllers.
+    MidiPartClear {
+        /// The clip.
+        clip: ClipId,
+        /// The part.
+        part: PartNumber,
+        /// Change only this track's placements, as for [`EditCommand::MidiPartMove`].
+        track: Option<TrackId>,
+    },
 
     /// `end` defaults to the clip's own length.
     PlacementAdd {

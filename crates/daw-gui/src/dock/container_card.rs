@@ -1,244 +1,289 @@
-//! The card of a container: its chains and what is in them. It can only be read, because the
-//! CLI is what edits chains for now.
+//! The card of a container: a row for each chain, with its mixer, and a button that adds one.
+//! The open chain's devices are shown beside the card (see `row_layout`).
 
 use std::collections::BTreeMap;
 
-use daw_model::brand::CLI_NAME;
 use daw_model::{
-    Chain, Container, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget,
-    ExternalDeviceStatus, PartNumber, ProjectState,
+    ChainId, Container, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, EditCommand,
+    ExternalDeviceStatus, ProjectState,
 };
-use iced::widget::{Space, column, container, row, text};
-use iced::{Color, Element, Length};
+use iced::widget::{
+    Space, button, column, container, mouse_area, row, slider, text_input, tooltip,
+};
+use iced::{Alignment, Color, Element, Length};
 
-use crate::app::{App, Message};
-use crate::inspector::{gain_text, pan_text};
-use crate::theme;
-use crate::track_style::instrument_color;
+use crate::app::{App, Message, MeterKey};
+use crate::layout;
+use crate::theme::{self, Icon};
+use crate::track_style::{chain_color, chain_number};
+use crate::tracks::mute_solo_button;
+use crate::widgets::knob::knob;
+use crate::widgets::meter::stereo_bar_meter;
 
-use super::external_card::problem;
+use super::DockMessage;
+use super::add_beside;
+use super::external_card::{clipped, problem};
+use super::piano_roll::instruments::{InstrumentMessage, RenameTarget, rename_field_id};
 
-const CHAIN_GAP: f32 = 12.0;
-/// How much further in the chains of a nested container are.
-const NESTED_INDENT: f32 = 12.0;
+pub(super) const CHAIN_ROW_HEIGHT: f32 = 43.0;
+const ROW_GAP: f32 = 4.0;
 const BAR_WIDTH: f32 = 3.0;
 const NUMBER_WIDTH: f32 = 14.0;
+const METER_WIDTH: f32 = 44.0;
 
 /// One chain as the card lists it.
 #[derive(Debug, PartialEq)]
-struct ChainRow<'a> {
-    /// How many containers deep it is inside this card's container.
-    depth: u8,
+struct ChainRow {
+    chain: ChainId,
     /// Which of the track's instruments it is, counted from 1. Layered chains share a number,
     /// and only the chains of a track's own instrument container have one.
     number: Option<usize>,
     color: Color,
-    name: &'a str,
-    /// Its mixer settings that are not at their default.
-    settings: String,
-    devices: String,
+    open: bool,
+    /// Whether a container is among its devices.
+    has_container: bool,
+    /// Why a plugin in it makes no sound.
+    trouble: Option<String>,
 }
 
-/// What the rows are read from, besides the container itself.
-struct Source<'a> {
-    state: &'a ProjectState,
-    /// What each plugin is doing. `None` while the audio is off, when none is loaded, which says
-    /// nothing about any one of them.
-    plugins: Option<&'a BTreeMap<DeviceId, ExternalDeviceStatus>>,
-    /// The parts the track plays. A chain's number is the place of its part.
-    parts: Vec<PartNumber>,
+fn chain_rows(app: &App, state: &ProjectState, id: DeviceId, found: &Container) -> Vec<ChainRow> {
+    let open = app.open_chain(id);
+    let plugins = app.telemetry.as_ref().map(|telemetry| &telemetry.plugins);
+    found
+        .chains
+        .iter()
+        .filter_map(|id| Some((*id, state.chains.get(id)?)))
+        .map(|(chain_id, chain)| {
+            let has_container = chain.devices.iter().any(|device| {
+                matches!(
+                    state.devices.get(device).map(|device| &device.kind),
+                    Some(DeviceKind::Container(_))
+                )
+            });
+            ChainRow {
+                chain: chain_id,
+                number: chain_number(state, chain_id),
+                color: chain_color(state, chain_id),
+                open: open == Some(chain_id),
+                has_container,
+                trouble: trouble_in(state, plugins, &chain.devices),
+            }
+        })
+        .collect()
 }
 
-impl<'a> Source<'a> {
-    /// The rows of `found` and of the containers in it. `color` is for instrument chains that
-    /// have no number.
-    fn add_rows(
-        &self,
-        rows: &mut Vec<ChainRow<'a>>,
-        found: &'a Container,
-        color: Color,
-        depth: u8,
-    ) {
-        for chain in found
+/// The first plugin among `devices`, or inside them, that makes no sound, and why. `plugins`
+/// is `None` while the audio is off, when none is loaded, which says nothing about any one.
+fn trouble_in(
+    state: &ProjectState,
+    plugins: Option<&BTreeMap<DeviceId, ExternalDeviceStatus>>,
+    devices: &[DeviceId],
+) -> Option<String> {
+    let devices = devices.iter().filter_map(|id| state.devices.get(id));
+    devices
+        .filter(|device| !device.bypassed)
+        .find_map(|device| trouble_of(state, plugins, device))
+}
+
+fn trouble_of(
+    state: &ProjectState,
+    plugins: Option<&BTreeMap<DeviceId, ExternalDeviceStatus>>,
+    device: &DeviceInstance,
+) -> Option<String> {
+    match &device.kind {
+        DeviceKind::External(external) => {
+            let found = problem(plugins?.get(&device.id), true, &external.plugin_id)?;
+            Some(format!("{}: {}", device.name, found.title.to_lowercase()))
+        }
+        DeviceKind::Container(found) => found
             .chains
             .iter()
-            .filter_map(|id| self.state.chains.get(id))
-        {
-            let place = chain
-                .part
-                .and_then(|part| self.parts.iter().position(|played| *played == part));
-            let color = match (found.category, place) {
-                (DeviceCategory::Effect, _) => theme::EFFECT,
-                (DeviceCategory::Generator, Some(place)) => instrument_color(place),
-                (DeviceCategory::Generator, None) => color,
-            };
-            let devices: Vec<&DeviceInstance> = chain
-                .devices
-                .iter()
-                .filter_map(|id| self.state.devices.get(id))
-                .collect();
-            rows.push(ChainRow {
-                depth,
-                number: place.map(|place| place + 1),
-                color,
-                name: &chain.name,
-                settings: settings_text(chain),
-                devices: self.devices_text(&devices),
-            });
-            for device in devices {
-                if let DeviceKind::Container(nested) = &device.kind {
-                    self.add_rows(rows, nested, color, depth + 1);
-                }
-            }
-        }
+            .filter_map(|id| state.chains.get(id))
+            .find_map(|chain| trouble_in(state, plugins, &chain.devices)),
+        DeviceKind::Stock(_) => None,
     }
-
-    fn devices_text(&self, devices: &[&DeviceInstance]) -> String {
-        if devices.is_empty() {
-            return "No devices".to_owned();
-        }
-        let names: Vec<String> = devices
-            .iter()
-            .map(|device| self.device_text(device))
-            .collect();
-        names.join(", ")
-    }
-
-    /// The device's name, and why it makes no sound if it does not.
-    fn device_text(&self, device: &DeviceInstance) -> String {
-        if device.bypassed {
-            return format!("{} (off)", device.name);
-        }
-        let trouble = match (&device.kind, self.plugins) {
-            (DeviceKind::External(external), Some(plugins)) => {
-                problem(plugins.get(&device.id), true, &external.plugin_id)
-            }
-            _ => None,
-        };
-        match trouble {
-            Some(trouble) => format!("{} ({})", device.name, trouble.title.to_lowercase()),
-            None => device.name.clone(),
-        }
-    }
-}
-
-fn settings_text(chain: &Chain) -> String {
-    let mut settings = Vec::new();
-    if chain.mute {
-        settings.push("Muted".to_owned());
-    }
-    if chain.solo {
-        settings.push("Solo".to_owned());
-    }
-    if chain.gain_db != 0.0 {
-        settings.push(gain_text(chain.gain_db));
-    }
-    if chain.pan != 0.0 {
-        settings.push(pan_text(chain.pan));
-    }
-    settings.join(" \u{b7} ")
 }
 
 pub(super) fn body<'a>(
     app: &'a App,
     state: &'a ProjectState,
+    id: DeviceId,
     found: &'a Container,
-    accent: Color,
 ) -> Element<'a, Message> {
-    let parts = match app.view.dock_target {
-        Some(DeviceTarget::Track(track)) => state.parts_played(track),
-        _ => Vec::new(),
-    };
-    let source = Source {
-        state,
-        plugins: app.telemetry.as_ref().map(|telemetry| &telemetry.plugins),
-        parts,
-    };
-    let mut rows = Vec::new();
-    source.add_rows(&mut rows, found, accent, 0);
-    column(rows.into_iter().map(chain_view))
-        .spacing(CHAIN_GAP)
+    let rows = chain_rows(app, state, id, found);
+    column(rows.into_iter().map(|found| chain_view(app, state, found)))
+        .spacing(ROW_GAP)
         .into()
 }
 
-/// Where chains are edited, kept at the bottom of the card.
-pub(super) fn footer<'a>() -> Element<'a, Message> {
-    theme::small(format!("Edit with the {CLI_NAME} command for now.")).into()
+/// The button that adds to the container, kept at the bottom of the card.
+pub(super) fn footer<'a>(
+    state: &ProjectState,
+    id: DeviceId,
+    found: &Container,
+) -> Element<'a, Message> {
+    let (label, message) = match found.category {
+        DeviceCategory::Generator => {
+            let message = add_beside(state, id).unwrap_or(DockMessage::AddLayer(id));
+            let label = if matches!(message, DockMessage::AddLayer(_)) {
+                "Layer"
+            } else {
+                "Instrument"
+            };
+            (label, message)
+        }
+        DeviceCategory::Effect => ("Chain", DockMessage::AddChain(id)),
+    };
+    let content = row![
+        theme::icon(Icon::Plus).size(theme::SMALL_GLYPH_SIZE),
+        theme::body(label)
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    button(container(content).center(Length::Fill))
+        .width(Length::Fill)
+        .height(layout::CARD_BUTTON_HEIGHT)
+        .padding(0)
+        .style(theme::flat_button(true))
+        .on_press(Message::Dock(message))
+        .into()
 }
 
-fn chain_view(chain: ChainRow<'_>) -> Element<'_, Message> {
+fn chain_view<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Element<'a, Message> {
+    let id = found.chain;
+    let Some(chain) = state.chains.get(&id) else {
+        return Space::new().into();
+    };
+    let mixer = move |gain_db, pan, mute, solo| EditCommand::ChainSetMixer {
+        chain: id,
+        gain_db,
+        pan,
+        mute,
+        solo,
+    };
     let bar = container(Space::new())
         .width(BAR_WIDTH)
         .height(Length::Fill)
-        .style(theme::rounded(chain.color, BAR_WIDTH / 2.0));
-    // Long names wrap, so that nothing in the chain is cut off.
-    let wrapped = |content: iced::widget::Text<'static>| {
-        content
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::WordOrGlyph)
-    };
-    let title = row![
-        wrapped(theme::label(chain.name.to_owned()).color(theme::TEXT)),
-        theme::small(chain.settings),
-    ]
-    .spacing(6);
-    let lines = column![title, wrapped(theme::small(chain.devices))].spacing(2);
-    let number = chain
+        .style(theme::rounded(found.color, BAR_WIDTH / 2.0));
+    let number = found
         .number
         .map(|number| theme::small(number.to_string()).width(NUMBER_WIDTH));
-    let indent = Space::new().width(f32::from(chain.depth) * NESTED_INDENT);
-    let entry = row![bar].extend(number.map(Element::from)).push(lines);
-    // The bar fills the height of the text. Without this the entry would fill the card, which
-    // comes to nothing in a list that scrolls.
-    let entry = entry.spacing(6).height(Length::Shrink);
-    row![indent, entry].into()
+    let nested = found
+        .has_container
+        .then(|| theme::icon(Icon::Boxes).size(theme::SMALL_GLYPH_SIZE));
+    let renaming = app
+        .view
+        .instrument_list
+        .renaming
+        .as_ref()
+        .filter(|(target, _)| *target == RenameTarget::Chain(id));
+    let name: Element<'a, Message> = match renaming {
+        Some((_, text)) => text_input("Chain name", text)
+            .id(rename_field_id())
+            .on_input(|text| Message::Instrument(InstrumentMessage::RenameChanged(text)))
+            .on_submit(Message::Instrument(InstrumentMessage::RenameCommit))
+            .size(theme::LABEL_SIZE)
+            .padding([0, 2])
+            .width(Length::Fill)
+            .into(),
+        None => clipped(theme::label(chain.name.as_str()).color(theme::TEXT)),
+    };
+    let trouble = found.trouble.map(|reason| {
+        tooltip(
+            theme::icon(Icon::TriangleAlert).color(theme::MUTE),
+            container(theme::small(reason))
+                .padding(6)
+                .style(theme::card(theme::RAISED, 6.0)),
+            tooltip::Position::Top,
+        )
+    });
+    let mute = mute_solo_button(
+        "M",
+        chain.mute,
+        theme::MUTE,
+        theme::RAISED,
+        Message::Edit(mixer(None, None, Some(!chain.mute), None)),
+    );
+    let solo = mute_solo_button(
+        "S",
+        chain.solo,
+        theme::CYCLE,
+        theme::RAISED,
+        Message::Edit(mixer(None, None, None, Some(!chain.solo))),
+    );
+    let title = row![]
+        .extend(number.map(Element::from))
+        .extend(nested.map(Element::from))
+        .push(name)
+        .extend(trouble.map(Element::from))
+        .push(mute)
+        .push(solo)
+        .spacing(layout::TOGGLE_GAP)
+        .align_y(Alignment::Center);
+
+    let (low, high) = layout::VOLUME_RANGE_DB;
+    let gain = slider(low..=high, chain.gain_db.clamp(low, high), move |gain| {
+        Message::DragEdit(
+            "Chain volume".to_owned(),
+            mixer(Some(gain), None, None, None),
+        )
+    })
+    .step(0.1_f32)
+    .on_release(Message::EndGesture)
+    .style(theme::thin_slider(theme::RAISED))
+    .width(Length::Fill);
+    let levels = app
+        .meters
+        .get(&MeterKey::Chain(id))
+        .copied()
+        .unwrap_or_default();
+    let pan = knob(
+        chain.pan,
+        theme::RAISED,
+        move |pan| Message::DragEdit("Chain pan".to_owned(), mixer(None, Some(pan), None, None)),
+        Message::EndGesture,
+        Message::Edit(mixer(None, Some(0.0), None, None)),
+    );
+    let controls = row![gain, stereo_bar_meter(levels, METER_WIDTH), pan]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+    let lines = column![title, controls].width(Length::Fill);
+    // Lit while open, and while a dragged card would drop on it.
+    let dropping =
+        app.view.device_drag.is_some() && app.view.hovered_chain_row == Some(found.chain);
+    let fill = if found.open || dropping {
+        theme::RAISED
+    } else {
+        Color::TRANSPARENT
+    };
+    let entry = container(row![bar, lines].spacing(6))
+        .height(CHAIN_ROW_HEIGHT)
+        .style(theme::rounded(fill, 4.0));
+    mouse_area(entry)
+        .on_press(Message::Dock(DockMessage::OpenChain(id)))
+        .on_enter(Message::Dock(DockMessage::ChainRowEnter(id)))
+        .on_exit(Message::Dock(DockMessage::ChainRowExit(id)))
+        .into()
 }
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{EditCommand, ExternalDevice, PluginFormat, StockDevice};
+    use daw_model::DeviceTarget;
+    use daw_model::{ExternalDevice, PartNumber, PluginFormat, StockDevice};
     use tempfile::TempDir;
 
     use super::*;
     use crate::app::tests::{add_chain, app_with_project, edit, wrap};
 
-    /// The rows of the first device on the only track.
-    fn rows_of<'a>(
-        state: &'a ProjectState,
-        plugins: &'a BTreeMap<DeviceId, ExternalDeviceStatus>,
-    ) -> Vec<ChainRow<'a>> {
-        let track = state.track_order[0];
-        let device = &state.devices[&state.tracks[&track].device_chain[0]];
-        let DeviceKind::Container(found) = &device.kind else {
-            panic!("{} is not a container", device.name);
-        };
-        let source = Source {
-            state,
-            plugins: Some(plugins),
-            parts: state.parts_played(track),
-        };
-        let mut rows = Vec::new();
-        source.add_rows(&mut rows, found, theme::PLAY, 0);
-        rows
-    }
-
     #[test]
-    fn the_card_lists_every_chain_and_why_a_device_is_silent() {
+    fn the_card_numbers_its_chains_and_says_why_one_is_silent() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         let (container, first) = wrap(&mut app);
-        edit(
-            &mut app,
-            EditCommand::ChainRename {
-                chain: first,
-                name: "Bass".to_owned(),
-            },
-        );
         let kit = DeviceKind::Stock(StockDevice::DrumKit(Default::default()));
         let drums = add_chain(&mut app, container, "Drums", None, Some(kit));
-        let one = PartNumber::FIRST;
-        add_chain(&mut app, container, "Sub", Some(one), None);
-        // A plugin, and an effect container with an empty chain, after the Drum Kit.
+        let sub = add_chain(&mut app, container, "Sub", Some(PartNumber::FIRST), None);
         let plugin = ExternalDevice {
             format: PluginFormat::Clap,
             plugin_id: "org.example.verb".to_owned(),
@@ -253,73 +298,49 @@ mod tests {
             overlapping_notes: None,
         };
         let target = DeviceTarget::Chain(drums);
-        let verb = edit(
-            &mut app,
-            EditCommand::DeviceInsert {
-                target,
-                index: None,
-                device: DeviceKind::External(plugin),
-                name: None,
-            },
-        );
-        let verb = DeviceId::new(verb.unwrap());
-        edit(
-            &mut app,
-            EditCommand::ContainerAdd {
-                target,
-                index: None,
-                name: Some("Parallel".to_owned()),
-            },
-        );
-        edit(
-            &mut app,
-            EditCommand::ChainSetMixer {
-                chain: drums,
-                gain_db: Some(-6.0),
-                pan: Some(-0.5),
-                mute: Some(true),
-                solo: None,
-            },
-        );
-        let state = app.session.as_ref().unwrap().state();
-        let synth = state.chains[&first].devices[0];
-        edit(
-            &mut app,
-            EditCommand::DeviceSetBypass {
-                device: synth,
-                bypassed: true,
-            },
-        );
+        // The plugin is one container further in.
+        let command = EditCommand::ContainerAdd {
+            target,
+            index: None,
+            name: None,
+        };
+        let nested = DeviceId::new(edit(&mut app, command).unwrap());
+        let inner = app.open_chain(nested).unwrap();
+        let command = EditCommand::DeviceInsert {
+            target: DeviceTarget::Chain(inner),
+            index: None,
+            device: DeviceKind::External(plugin),
+            name: None,
+        };
+        let verb = DeviceId::new(edit(&mut app, command).unwrap());
         let missing = BTreeMap::from([(verb, ExternalDeviceStatus::Missing)]);
 
         let state = app.session.as_ref().unwrap().state();
-        let rows = rows_of(state, &missing);
+        let DeviceKind::Container(found) = &state.devices[&container].kind else {
+            panic!("a container");
+        };
+        let rows = chain_rows(&app, state, container, found);
 
-        let texts: Vec<_> = rows
+        let listed: Vec<_> = rows
             .iter()
-            .map(|row| {
-                let (settings, devices) = (row.settings.as_str(), row.devices.as_str());
-                (row.depth, row.number, row.name, settings, devices)
-            })
+            .map(|row| (row.chain, row.number, row.has_container, row.open))
             .collect();
         assert_eq!(
-            texts,
+            listed,
             [
-                (0, Some(1), "Bass", "", "Basic Synth (off)"),
-                (
-                    0,
-                    Some(2),
-                    "Drums",
-                    "Muted \u{b7} -6.0 dB \u{b7} L 50",
-                    "Drum Kit, Verb (not installed), Parallel"
-                ),
-                (1, None, "Chain 1", "", "No devices"),
-                // Layered with the first instrument.
-                (0, Some(1), "Sub", "", "Basic Synth"),
+                (first, Some(1), false, true),
+                (drums, Some(2), true, false),
+                (sub, Some(1), false, false),
             ]
         );
-        assert_eq!(rows[0].color, rows[3].color);
+        assert_eq!(rows[0].color, rows[2].color);
         assert_ne!(rows[0].color, rows[1].color);
-        assert_eq!(rows[2].color, theme::EFFECT);
+        let devices = &state.chains[&drums].devices;
+        assert_eq!(
+            trouble_in(state, Some(&missing), devices).as_deref(),
+            Some("Verb: not installed")
+        );
+        // With the audio off, nothing is loaded and nothing is wrong with it.
+        assert_eq!(trouble_in(state, None, devices), None);
     }
 }

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use daw_core::drum_kit_commands;
 use daw_core::{SoundGroup, sound_groups};
 use daw_model::{
-    DRUM_CHOKE_GROUPS, DRUM_FIRST_NOTE, DeviceId, DeviceKind, DeviceTarget, DrumKit, DrumParam,
-    EditCommand, Pad, ParamId, StockDevice, TrackId,
+    DRUM_CHOKE_GROUPS, DRUM_FIRST_NOTE, DeviceId, DeviceKind, DrumKit, DrumParam, EditCommand, Pad,
+    ParamId, StockDevice,
 };
 use iced::widget::canvas::Canvas;
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -24,6 +24,7 @@ use crate::widgets::waveform::{self, Waveform};
 
 use super::external_card::clipped;
 use super::param_dial::param_dial;
+use super::piano_roll::first_part;
 use super::{DockMessage, DockTab};
 
 /// The pads in one bank, four to a row.
@@ -493,12 +494,18 @@ impl App {
         }
     }
 
-    fn track_of(&self, device: DeviceId) -> Option<TrackId> {
-        let tracks = &self.session.as_ref()?.state().tracks;
-        let (id, _) = tracks
-            .iter()
-            .find(|(_, track)| track.device_chain.contains(&device))?;
-        Some(*id)
+    /// Plays a pad with the part its own kit plays, whichever the piano roll writes for.
+    fn audition_pad(&mut self, device: DeviceId, note: u8, velocity: u8) {
+        let Some(state) = self.session.as_ref().map(|session| session.state()) else {
+            return;
+        };
+        let Some(track) = state.track_of_device(device) else {
+            return;
+        };
+        let part = state
+            .part_of_device(device)
+            .unwrap_or_else(|| first_part(state, track));
+        self.audition(track, part, note, velocity);
     }
 
     fn select_pad(&mut self, device: DeviceId, note: u8) {
@@ -524,8 +531,8 @@ impl App {
             .drum_kit(device)
             .and_then(|kit| kit.pads.get(&note))
             .map(|pad| pad.layer_top(layer));
-        if let (Some(track), Some(velocity)) = (self.track_of(device), velocity) {
-            self.audition(track, note, velocity);
+        if let Some(velocity) = velocity {
+            self.audition_pad(device, note, velocity);
         }
     }
 
@@ -627,8 +634,8 @@ impl App {
         if filled {
             self.browser.drag.press_pad(device, note);
         }
-        if let Some(track) = self.track_of(device).filter(|_| filled) {
-            self.audition(track, note, CLICK_VELOCITY);
+        if filled {
+            self.audition_pad(device, note, CLICK_VELOCITY);
         }
     }
 
@@ -686,12 +693,11 @@ impl App {
         if self.view.dock_tab != DockTab::Devices || self.view.dock_collapsed {
             return None;
         }
-        let Some(DeviceTarget::Track(track)) = self.view.dock_target else {
-            return None;
-        };
-        let state = self.session.as_ref()?.state();
-        let device = *state.tracks.get(&track)?.device_chain.first()?;
-        self.drum_kit(device)?;
+        let row = self.device_row()?;
+        let device = row
+            .cards()
+            .map(|(device, _)| device)
+            .find(|&device| self.drum_kit(device).is_some())?;
         Some((device, self.pad_view(device).selected))
     }
 
@@ -730,7 +736,7 @@ mod tests {
 mod app_tests {
     use std::fs;
 
-    use daw_model::{OutputTarget, TrackKind};
+    use daw_model::{DeviceTarget, OutputTarget, TrackKind};
     use tempfile::TempDir;
 
     use super::*;

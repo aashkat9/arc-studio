@@ -1,6 +1,8 @@
 //! What the timeline paints: the grid, the placements and the overlay on top.
 
-use daw_model::{Clip, frames_to_project_samples};
+use daw_model::{Clip, PartNumber, frames_to_project_samples};
+
+use crate::track_style::{UNPLAYED_COLOR, part_colors};
 
 use super::*;
 use crate::timeline_math::Snap;
@@ -87,6 +89,12 @@ impl Timeline<'_> {
             .map(|(index, id)| (*id, index))
             .collect();
         let colors = track_colors(state);
+        // Worked out once for each track, not once for each clip.
+        let parts: HashMap<TrackId, PartColors> = state
+            .track_order
+            .iter()
+            .map(|&id| (id, part_colors(state, id)))
+            .collect();
         let view = self.viewport();
         let now = Instant::now();
         let fade_in_alpha = |id: &PlacementId| {
@@ -118,7 +126,12 @@ impl Timeline<'_> {
                 placement,
                 place,
                 size.width,
-                (color, selected, alpha),
+                Look {
+                    color,
+                    parts: &parts[&placement.track],
+                    selected,
+                    alpha,
+                },
             );
             if let Some(title) = clip_title(state, placement) {
                 let is_empty = matches!(state.clips.get(&placement.clip), Some(Clip::Empty(_)));
@@ -140,8 +153,14 @@ impl Timeline<'_> {
         placement: &Placement,
         (x0, x1, top): (f32, f32, f32),
         canvas_width: f32,
-        (color, selected, alpha): (Color, bool, f32),
+        look: Look<'_>,
     ) {
+        let Look {
+            color,
+            parts,
+            selected,
+            alpha,
+        } = look;
         let body = Path::rounded_rectangle(
             Point::new(x0, top),
             Size::new(x1 - x0, CLIP_HEIGHT),
@@ -151,25 +170,51 @@ impl Timeline<'_> {
             draw_empty_clip_body(frame, &body, selected, alpha);
             return;
         }
-        let (fill, wave) = if selected {
-            (color, TEXT_ON_COLOR)
-        } else {
-            let fill = Color {
-                a: UNSELECTED_ALPHA,
-                ..color
-            };
-            (fill, color)
-        };
-        frame.fill(&body, with_alpha(fill, alpha));
-        let wave = with_alpha(wave, alpha);
-        self.draw_waveform(frame, state, placement, (x0, x1, top), canvas_width, wave);
-        self.draw_notes(frame, state, placement, (x0, x1, top), wave);
         let midi = state.clips.get(&placement.clip).and_then(Clip::as_midi);
+        // A selected clip with several instruments' notes keeps its body dark, so their
+        // colors stay readable.
+        let several = midi.is_some_and(|clip| {
+            let with_notes = clip.parts.values().filter(|part| !part.notes.is_empty());
+            with_notes.count() > 1
+        });
+        let solid = selected && !several;
+        let dim = Color {
+            a: UNSELECTED_ALPHA,
+            ..color
+        };
+        frame.fill(&body, with_alpha(if solid { color } else { dim }, alpha));
+        let wave = with_alpha(if solid { TEXT_ON_COLOR } else { color }, alpha);
+        self.draw_waveform(frame, state, placement, (x0, x1, top), canvas_width, wave);
+        let note_color = |part| {
+            if solid {
+                return wave;
+            }
+            let color = parts.get(&part).copied().unwrap_or(UNPLAYED_COLOR);
+            with_alpha(color, alpha)
+        };
+        self.draw_notes(frame, state, placement, (x0, x1, top), note_color);
         if midi.is_some() && !selected {
             frame.fill_rectangle(
                 Point::new(x0 + 2.0, top),
                 Size::new((x1 - x0 - 4.0).max(0.0), MIDI_EDGE_HEIGHT),
                 with_alpha(color, alpha),
+            );
+        }
+        if selected && several {
+            frame.with_clip(
+                Rectangle {
+                    x: x0.max(0.0),
+                    y: top,
+                    width: (x1 - x0.max(0.0)).max(0.0),
+                    height: CLIP_NAME_HEIGHT,
+                },
+                |frame| frame.fill(&body, with_alpha(color, alpha)),
+            );
+            frame.stroke(
+                &body,
+                Stroke::default()
+                    .with_width(SELECTED_OUTLINE)
+                    .with_color(with_alpha(color, alpha)),
             );
         }
     }
@@ -207,7 +252,13 @@ impl Timeline<'_> {
                 width: x1 - x0,
                 height: CLIP_HEIGHT,
             };
-            let look = (colors[&placement.track], *selected, 1.0);
+            let parts = part_colors(state, placement.track);
+            let look = Look {
+                color: colors[&placement.track],
+                parts: &parts,
+                selected: *selected,
+                alpha: 1.0,
+            };
             shrunk(frame, area, exit_scale(fade.seconds(now)), |frame| {
                 self.draw_clip(frame, state, placement, (x0, x1, top), size.width, look);
                 if let Some(title) = clip_title(state, placement) {
@@ -254,7 +305,7 @@ impl Timeline<'_> {
         state: &ProjectState,
         placement: &Placement,
         (x0, x1, top): (f32, f32, f32),
-        color: Color,
+        color: impl Fn(PartNumber) -> Color,
     ) {
         let Some(clip) = state.clips.get(&placement.clip).and_then(Clip::as_midi) else {
             return;
@@ -267,12 +318,12 @@ impl Timeline<'_> {
         };
         let offset = Tick(placement.source_offset_ticks);
         let visible = Tick(placement.range.length());
-        for note in note_rects(clip, offset, visible, area) {
-            frame.fill_rectangle(note.position(), note.size(), color);
+        for (note, part) in note_rects(clip, offset, visible, area) {
+            frame.fill_rectangle(note.position(), note.size(), color(part));
         }
         // A thin line wherever the clip starts again.
         let view = self.viewport();
-        let line = with_alpha(theme::TEXT, color.a);
+        let line = with_alpha(theme::TEXT, color(PartNumber::FIRST).a);
         for pass in loop_passes(offset.0, visible.0, clip.length).skip(1) {
             let x = view.tick_to_x(Tick(placement.range.start.0 + pass.at));
             frame.fill_rectangle(
@@ -840,6 +891,18 @@ fn draw_empty_clip_body(frame: &mut canvas::Frame, body: &Path, selected: bool, 
         },
     );
 }
+
+/// How one clip is drawn.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    color: Color,
+    parts: &'a PartColors,
+    selected: bool,
+    alpha: f32,
+}
+
+/// The color of each part a track plays.
+type PartColors = HashMap<PartNumber, Color>;
 
 /// The bar on one side of a placement that shows it can be dragged.
 fn clip_title(state: &ProjectState, placement: &Placement) -> Option<String> {

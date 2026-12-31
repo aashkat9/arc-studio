@@ -1,0 +1,431 @@
+//! Where everything in the row of device cards is: the cards, the gaps a dragged card can
+//! land in, the frames of the open chains and their + slots. Drawing, dragging, scrolling,
+//! menus and the picker all read it, so they cannot disagree. It holds no widgets.
+
+use daw_model::{ChainId, DeviceId, DeviceKind, DeviceTarget, ProjectState};
+
+use crate::app::App;
+use crate::layout;
+
+use super::{card_width, chain_of, generator_of};
+
+/// The narrow + at the end of an open chain.
+pub(crate) const SLOT_WIDTH: f32 = 28.0;
+/// Around the cards of an outermost frame. Each frame inside is this much smaller, down to it.
+const FRAME_PADDING: f32 = 6.0;
+const FRAME_STEP: f32 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Item {
+    Card {
+        device: DeviceId,
+        /// The chain that lists the device, and its place there.
+        owner: DeviceTarget,
+        index: usize,
+    },
+    /// The space before the card at `index` of `owner`, or after its last one.
+    Gap { owner: DeviceTarget, index: usize },
+    /// The + that adds an effect to an open chain.
+    Slot(ChainId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Placed {
+    pub item: Item,
+    pub left: f32,
+    pub width: f32,
+}
+
+impl Placed {
+    pub(crate) fn right(&self) -> f32 {
+        self.left + self.width
+    }
+}
+
+/// The frame around the devices of an open chain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Frame {
+    pub chain: ChainId,
+    pub container: DeviceId,
+    pub left: f32,
+    pub right: f32,
+    /// How far it reaches around its cards.
+    pub padding: f32,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct DeviceRow {
+    pub items: Vec<Placed>,
+    /// Outer frames come before the ones inside them.
+    pub frames: Vec<Frame>,
+    /// Where the Add effect card after the last device starts.
+    pub add_left: f32,
+}
+
+impl DeviceRow {
+    /// The width of everything in the row, with the padding at both ends.
+    pub(crate) fn width(&self) -> f32 {
+        self.add_left + layout::ADD_CARD_WIDTH + layout::DOCK_PADDING
+    }
+
+    pub(crate) fn card(&self, device: DeviceId) -> Option<Placed> {
+        self.items.iter().copied().find(
+            |placed| matches!(placed.item, Item::Card { device: found, .. } if found == device),
+        )
+    }
+
+    pub(crate) fn cards(&self) -> impl Iterator<Item = (DeviceId, Placed)> + '_ {
+        self.items.iter().filter_map(|placed| match placed.item {
+            Item::Card { device, .. } => Some((device, *placed)),
+            Item::Gap { .. } | Item::Slot(_) => None,
+        })
+    }
+
+    /// The right edge of a card, or of the frame that follows it when it is an open container.
+    fn block_right(&self, device: DeviceId, card: Placed) -> f32 {
+        self.frames
+            .iter()
+            .find(|frame| frame.container == device)
+            .map_or(card.right(), |frame| frame.right)
+    }
+
+    /// Where a dragged card would go with the pointer at `x`: the chain of the innermost frame
+    /// under it, else `top`, and the place there counted without the dragged card. A container
+    /// is never offered a place inside itself, and nothing lands before an instrument.
+    pub(crate) fn landing(
+        &self,
+        state: &ProjectState,
+        top: DeviceTarget,
+        dragged: DeviceId,
+        x: f32,
+    ) -> (DeviceTarget, usize) {
+        let own = self.card(dragged).map(|card| {
+            let right = self.block_right(dragged, card);
+            (card.left, right)
+        });
+        let inside_dragged = |frame: &Frame| {
+            own.is_some_and(|(left, right)| frame.left >= left && frame.right <= right)
+        };
+        let owner = self
+            .frames
+            .iter()
+            .rfind(|frame| x >= frame.left && x < frame.right && !inside_dragged(frame))
+            .map_or(top, |frame| DeviceTarget::Chain(frame.chain));
+        let passed = self
+            .items
+            .iter()
+            .filter(|placed| match placed.item {
+                Item::Card {
+                    device,
+                    owner: found,
+                    ..
+                } => {
+                    found == owner
+                        && device != dragged
+                        && (placed.left + self.block_right(device, **placed)) / 2.0 < x
+                }
+                Item::Gap { .. } | Item::Slot(_) => false,
+            })
+            .count();
+        let first =
+            usize::from(generator_of(state, owner).is_some_and(|generator| generator != dragged));
+        (owner, passed.max(first))
+    }
+}
+
+/// The row for `target`. `open` gives the chain shown beside a container, or `None` for a
+/// folded one.
+pub(crate) fn layout(
+    state: &ProjectState,
+    target: DeviceTarget,
+    open: &dyn Fn(DeviceId) -> Option<ChainId>,
+) -> DeviceRow {
+    let mut builder = Builder {
+        state,
+        open,
+        row: DeviceRow::default(),
+        x: 0.0,
+    };
+    builder.gap(target, 0, layout::DOCK_PADDING);
+    builder.chain(target, 0);
+    builder.row.add_left = builder.x;
+    builder.row
+}
+
+struct Builder<'a> {
+    state: &'a ProjectState,
+    open: &'a dyn Fn(DeviceId) -> Option<ChainId>,
+    row: DeviceRow,
+    x: f32,
+}
+
+impl Builder<'_> {
+    fn push(&mut self, item: Item, width: f32) {
+        self.row.items.push(Placed {
+            item,
+            left: self.x,
+            width,
+        });
+        self.x += width;
+    }
+
+    fn gap(&mut self, owner: DeviceTarget, index: usize, width: f32) {
+        self.push(Item::Gap { owner, index }, width);
+    }
+
+    /// The cards of `owner`, each followed by its open chain, then the gap after the last.
+    fn chain(&mut self, owner: DeviceTarget, depth: u8) {
+        let Some(devices) = chain_of(self.state, owner) else {
+            return;
+        };
+        let devices: Vec<_> = devices
+            .iter()
+            .filter_map(|id| self.state.devices.get(id))
+            .collect();
+        for (index, device) in devices.iter().enumerate() {
+            if index > 0 {
+                self.gap(owner, index, layout::CARD_GAP);
+            }
+            let card = Item::Card {
+                device: device.id,
+                owner,
+                index,
+            };
+            self.push(card, card_width(device));
+            if matches!(device.kind, DeviceKind::Container(_))
+                && let Some(chain) = (self.open)(device.id)
+            {
+                self.frame(device.id, chain, depth);
+            }
+        }
+        if !devices.is_empty() {
+            self.gap(owner, devices.len(), layout::CARD_GAP);
+        }
+    }
+
+    fn frame(&mut self, container: DeviceId, chain: ChainId, depth: u8) {
+        let owner = DeviceTarget::Chain(chain);
+        let padding = (FRAME_PADDING - FRAME_STEP * f32::from(depth)).max(FRAME_STEP);
+        let is_empty = chain_of(self.state, owner).is_none_or(<[DeviceId]>::is_empty);
+        // The first gap of a chain with devices is the one before its first card. An empty
+        // chain has only the gap before its slot.
+        self.gap(owner, 0, layout::CARD_GAP);
+        let at = self.row.frames.len();
+        self.row.frames.push(Frame {
+            chain,
+            container,
+            left: self.x - padding,
+            right: self.x,
+            padding,
+        });
+        if !is_empty {
+            self.chain(owner, depth + 1);
+        }
+        self.push(Item::Slot(chain), SLOT_WIDTH);
+        self.row.frames[at].right = self.x + padding;
+    }
+}
+
+impl App {
+    /// The chain shown beside `container`, whether or not it is folded. In a track's own
+    /// instrument container it plays the part the piano roll writes for, and the stored
+    /// choice only decides between layered chains.
+    pub(crate) fn open_chain(&self, container: DeviceId) -> Option<ChainId> {
+        let state = self.session.as_ref()?.state();
+        let DeviceKind::Container(found) = &state.devices.get(&container)?.kind else {
+            return None;
+        };
+        let stored = self
+            .view
+            .open_chains
+            .get(&container)
+            .copied()
+            .filter(|chain| found.chains.contains(chain));
+        let own_track = match state.chain_owner(container) {
+            Some(DeviceTarget::Track(track))
+                if generator_of(state, DeviceTarget::Track(track)) == Some(container) =>
+            {
+                Some(track)
+            }
+            _ => None,
+        };
+        if let Some(track) = own_track {
+            let part = self.instrument_pick(track).part;
+            let plays = |chain: &ChainId| {
+                state
+                    .chains
+                    .get(chain)
+                    .is_some_and(|chain| chain.part == Some(part))
+            };
+            if let Some(chain) = stored
+                .filter(plays)
+                .or_else(|| found.chains.iter().copied().find(plays))
+            {
+                return Some(chain);
+            }
+        }
+        stored.or_else(|| found.chains.first().copied())
+    }
+
+    /// The row the Devices tab shows, or `None` without a project or a target.
+    pub(crate) fn device_row(&self) -> Option<DeviceRow> {
+        let state = self.session.as_ref()?.state();
+        let target = self.view.dock_target?;
+        chain_of(state, target)?;
+        let open = |container: DeviceId| {
+            if self.view.folded_containers.contains(&container) {
+                return None;
+            }
+            self.open_chain(container)
+        };
+        Some(layout(state, target, &open))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daw_model::{EditCommand, GainParams, StockDevice};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::app::tests::{add_chain, app_with_project, edit, wrap};
+
+    fn gain(app: &mut App, target: DeviceTarget) -> DeviceId {
+        let command = EditCommand::DeviceInsert {
+            target,
+            index: None,
+            name: None,
+            device: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
+        };
+        DeviceId::new(edit(app, command).unwrap())
+    }
+
+    fn spans(row: &DeviceRow) -> Vec<(f32, f32)> {
+        row.cards()
+            .map(|(_, card)| (card.left, card.right()))
+            .collect()
+    }
+
+    #[test]
+    fn a_row_without_containers_has_its_cards_a_gap_apart() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        let [first, second] = [gain(&mut app, master), gain(&mut app, master)];
+
+        let row = app.device_row().unwrap();
+
+        assert_eq!(spans(&row), [(10.0, 180.0), (196.0, 366.0)]);
+        assert_eq!(row.width(), 10.0 + 2.0 * (170.0 + 16.0) + 100.0 + 10.0);
+        assert!(row.frames.is_empty());
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(row.landing(state, master, second, 90.0), (master, 0));
+        assert_eq!(row.landing(state, master, first, 500.0), (master, 1));
+    }
+
+    #[test]
+    fn an_open_container_is_followed_by_the_frame_of_its_chain() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, chain) = wrap(&mut app);
+        let target = app.view.dock_target.unwrap();
+        let inside = gain(&mut app, DeviceTarget::Chain(chain));
+        let after = gain(&mut app, target);
+
+        let row = app.device_row().unwrap();
+
+        let [frame] = row.frames[..] else {
+            panic!("one open chain");
+        };
+        let head = row.card(container).unwrap();
+        let state = app.session.as_ref().unwrap().state();
+        let card = row.card(state.chains[&chain].devices[0]).unwrap();
+        assert_eq!(frame.left, card.left - 6.0);
+        assert!(frame.left > head.right());
+        assert!(row.card(after).unwrap().left > frame.right);
+        let state = app.session.as_ref().unwrap().state();
+        // Over the frame it goes into the chain, never ahead of its instrument.
+        assert_eq!(
+            row.landing(state, target, after, frame.left + 1.0),
+            (DeviceTarget::Chain(chain), 1)
+        );
+        // Past the frame it is back on the track, after the container.
+        assert_eq!(
+            row.landing(state, target, after, frame.right + 1.0),
+            (target, 1)
+        );
+        // A container is not offered its own chains.
+        assert_eq!(row.landing(state, target, container, card.left).0, target);
+
+        app.view.folded_containers.insert(container);
+        let folded = app.device_row().unwrap();
+        assert!(folded.frames.is_empty() && folded.card(inside).is_none());
+    }
+
+    #[test]
+    fn nested_frames_are_smaller_and_an_empty_chain_keeps_its_slot() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        let mut target = master;
+        let mut containers = Vec::new();
+        for _ in 0..2 {
+            let command = EditCommand::ContainerAdd {
+                target,
+                index: None,
+                name: None,
+            };
+            let container = DeviceId::new(edit(&mut app, command).unwrap());
+            containers.push(container);
+            target = DeviceTarget::Chain(app.open_chain(container).unwrap());
+        }
+
+        let row = app.device_row().unwrap();
+
+        let padding: Vec<f32> = row.frames.iter().map(|frame| frame.padding).collect();
+        assert_eq!(padding, [6.0, 4.0]);
+        let slots = row
+            .items
+            .iter()
+            .filter(|placed| matches!(placed.item, Item::Slot(_)))
+            .count();
+        assert_eq!(slots, 2);
+        let other = add_chain(&mut app, containers[0], "Dry", None, None);
+        app.view.open_chains.insert(containers[0], other);
+        assert_eq!(app.device_row().unwrap().frames.len(), 1);
+    }
+
+    #[test]
+    fn the_open_chain_follows_the_instrument_and_shows_its_pads() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, first) = wrap(&mut app);
+        let track = app.view.selected_track.unwrap();
+        let kit = DeviceKind::Stock(StockDevice::DrumKit(Default::default()));
+        let drums = add_chain(&mut app, container, "Drums", None, Some(kit));
+        let state = app.session.as_ref().unwrap().state();
+        let (kit, part) = (state.chains[&drums].devices[0], state.chains[&drums].part);
+        let part = part.unwrap();
+        app.view.dock_tab = crate::dock::DockTab::Devices;
+        assert_eq!(app.open_chain(container), Some(first));
+        assert_eq!(app.shown_pad(), None);
+
+        let chosen = crate::dock::piano_roll::InstrumentPick { part, all: true };
+        app.choose_instrument(track, chosen);
+
+        assert_eq!(app.open_chain(container), Some(drums));
+        assert_eq!(app.shown_pad().map(|(device, _)| device), Some(kit));
+        // A chain layered on the same part is opened by the stored choice.
+        let layer = add_chain(&mut app, container, "Layer", Some(part), None);
+        assert_eq!(app.open_chain(container), Some(drums));
+        app.view.open_chains.insert(container, layer);
+        assert_eq!(app.open_chain(container), Some(layer));
+        // A removed chain, and one brought back, need no clean-up.
+        edit(&mut app, EditCommand::ChainRemove { chain: layer });
+        assert_eq!(app.open_chain(container), Some(drums));
+        app.undo();
+        assert_eq!(app.open_chain(container), Some(layer));
+    }
+}

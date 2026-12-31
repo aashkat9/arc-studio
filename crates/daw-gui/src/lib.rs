@@ -3,8 +3,10 @@
 
 pub mod app;
 mod arrange;
+mod arrivals;
 mod browser;
 mod commands;
+mod context_menu;
 mod control_bar;
 mod dialogs;
 mod dock;

@@ -1428,3 +1428,53 @@ fn an_unwrap_that_drops_a_chains_mixer_settings_warns() {
     );
     assert_eq!(warnings(&in_batch, &["batch", &script]), expected);
 }
+
+#[test]
+fn a_part_is_moved_and_cleared_from_the_command_line_and_a_batch() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let keys = ok(
+        &project_file,
+        &["track", "add", "--name", "Keys", "--kind", "instrument"],
+    );
+    let other = ok(
+        &project_file,
+        &["track", "add", "--name", "Other", "--kind", "instrument"],
+    );
+    let clip = ok(&project_file, &["clip", "add-midi", "3840"]);
+    ok(
+        &project_file,
+        &["note", "add", &clip, "0", "480", "60", "--part", "2"],
+    );
+    ok(&project_file, &["place", "add", &clip, &keys, "0"]);
+    ok(&project_file, &["place", "add", &clip, &other, "0"]);
+
+    let copy = ok(
+        &project_file,
+        &["part", "move", &clip, "2", "3", "--track", &keys],
+    );
+    ok(&project_file, &["part", "clear", &clip, "2"]);
+
+    let project = inspect_json(&project_file);
+    assert_eq!(
+        project["clips"][&clip]["midi"]["parts"],
+        serde_json::json!({})
+    );
+    assert!(project["clips"][&copy]["midi"]["parts"]["3"].is_object());
+
+    let copy: u64 = copy.parse().unwrap();
+    let script = write_script(
+        &dir,
+        &serde_json::json!([
+            {"cmd": "midi_part_move", "clip": copy, "from": 3, "to": 1},
+            {"cmd": "midi_part_clear", "clip": copy, "part": 1},
+        ]),
+    );
+    ok(&project_file, &["batch", &script]);
+
+    let project = inspect_json(&project_file);
+    assert_eq!(
+        project["clips"][copy.to_string()]["midi"]["parts"],
+        serde_json::json!({})
+    );
+}

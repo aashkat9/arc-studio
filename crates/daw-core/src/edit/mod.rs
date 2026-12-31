@@ -51,8 +51,10 @@ use drum::split_layers;
 use drum::swap_pads;
 use midi::add_midi_clip;
 use midi::add_note;
+use midi::clear_part;
 use midi::import_midi;
 use midi::midi_clip_mut;
+use midi::move_part;
 use midi::note_ref;
 use midi::remove_controller;
 use midi::set_controller;
@@ -306,6 +308,15 @@ pub(crate) fn execute(
             channel,
             controller,
         } => remove_controller(state, clip, part, (tick, channel, controller))?,
+        EditCommand::MidiPartMove {
+            clip,
+            from,
+            to,
+            track,
+        } => return move_part(state, clip, from, to, track),
+        EditCommand::MidiPartClear { clip, part, track } => {
+            return clear_part(state, clip, part, track);
+        }
 
         EditCommand::PlacementAdd {
             clip,
