@@ -15,6 +15,7 @@ use crate::context_menu::MenuSubject;
 use crate::inspector::{
     chain_list_height, chain_list_id, chain_row_start, chain_rows_height, listed_instruments,
 };
+use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
 use crate::layout;
 use crate::prefs::{self, ViewPrefs};
@@ -512,7 +513,7 @@ impl App {
             | PickerPurpose::ForPart(_) => None,
         }
         .unwrap_or_default();
-        let (rows, _) = instruments::rows(&self.plugin_catalog, "");
+        let (rows, _) = instruments::rows(&self.plugin_catalog, "", InstrumentFilter::All);
         let follow = instruments::follow(&rows, &choice);
         self.view.generator_picker = Some(GeneratorPicker {
             track,
@@ -534,7 +535,8 @@ impl App {
             return Task::none();
         };
         picker.search = search;
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &picker.search);
+        let (rows, _) =
+            instruments::rows(&self.plugin_catalog, &picker.search, InstrumentFilter::All);
         picker.choice = instruments::keep(&rows, picker.choice.clone());
         instruments::follow(&rows, &picker.choice)
     }
@@ -544,7 +546,8 @@ impl App {
         let Some(picker) = self.view.generator_picker.as_mut() else {
             return Task::none();
         };
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &picker.search);
+        let (rows, _) =
+            instruments::rows(&self.plugin_catalog, &picker.search, InstrumentFilter::All);
         picker.choice = instruments::step(&rows, picker.choice.clone(), by);
         instruments::follow(&rows, &picker.choice)
     }
@@ -553,7 +556,8 @@ impl App {
         let Some(picker) = &self.view.generator_picker else {
             return;
         };
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &picker.search);
+        let (rows, _) =
+            instruments::rows(&self.plugin_catalog, &picker.search, InstrumentFilter::All);
         if instruments::is_listed(&rows, &picker.choice) {
             self.choose_generator(&picker.choice.clone());
         }

@@ -305,6 +305,8 @@ impl Message {
                 | Message::CloseRequested
                 | Message::PluginsScanned(_)
                 | Message::InstrumentStep(_)
+                // Ctrl+Enter in a card's text field is told from Enter by this.
+                | Message::ModifiersChanged(_)
         )
     }
 }
@@ -1892,6 +1894,10 @@ pub(crate) fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
 /// With a card up, Enter presses its primary button. A held key is ignored, so it cannot walk
 /// from one card into the next.
 pub(crate) fn dialog_shortcut(key: &Key, modifiers: Modifiers, repeat: bool) -> Option<Message> {
+    // Ctrl+Enter makes the track while Enter picks its layers.
+    if matches!(key, Key::Named(Named::Enter)) && modifiers == Modifiers::COMMAND {
+        return (!repeat).then_some(Message::Dialog(DialogMessage::CreateTrack));
+    }
     if matches!(key, Key::Named(Named::Enter)) && modifiers.is_empty() {
         return (!repeat).then_some(Message::Dialog(DialogMessage::Confirm));
     }
@@ -4021,6 +4027,157 @@ pub(crate) mod tests {
 
         assert_eq!(state(&app).layout, before.layout);
         assert_eq!(state(&app).devices, before.devices);
+    }
+
+    fn open_layered_card(app: &mut App) {
+        open_instrument_card(app);
+        dialog(app, DialogMessage::LayeredPicked(true));
+    }
+
+    /// The instruments of the last track's rack, one per layer, with their parts.
+    fn layers_of_last_track(app: &App) -> Vec<(String, Option<daw_model::PartNumber>)> {
+        let track = *state(app).tracks_in_order().last().unwrap();
+        let [rack] = chain(app, track)[..] else {
+            panic!("the track holds one rack");
+        };
+        let DeviceKind::Container(container) = &state(app).devices[&rack].kind else {
+            panic!("not a rack");
+        };
+        container
+            .chains
+            .iter()
+            .map(|id| {
+                let chain = &state(app).chains[id];
+                let device = &state(app).devices[&chain.devices[0]];
+                (device.kind.default_name().to_owned(), chain.part)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_layered_track_needs_an_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        open_layered_card(&mut app);
+        assert!(card(&app).can_create(&app.plugin_catalog));
+
+        dialog(
+            &mut app,
+            DialogMessage::LayerToggled(InstrumentChoice::default()),
+        );
+
+        assert!(card(&app).layers.is_empty());
+        assert!(!card(&app).can_create(&app.plugin_catalog));
+    }
+
+    #[test]
+    fn clicking_a_picked_layer_removes_it() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        open_layered_card(&mut app);
+        dialog(&mut app, DialogMessage::LayerToggled(wobble()));
+        assert_eq!(card(&app).layers, [InstrumentChoice::default(), wobble()]);
+        assert_eq!(card(&app).name(), "Layers");
+
+        dialog(
+            &mut app,
+            DialogMessage::LayerToggled(InstrumentChoice::default()),
+        );
+
+        assert_eq!(card(&app).layers, [wobble()]);
+    }
+
+    #[test]
+    fn switching_to_layered_keeps_the_picked_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        open_instrument_card(&mut app);
+        dialog(&mut app, DialogMessage::InstrumentPicked(wobble()));
+
+        dialog(&mut app, DialogMessage::LayeredPicked(true));
+
+        assert_eq!(card(&app).layers, [wobble()]);
+    }
+
+    #[test]
+    fn a_layer_gone_after_a_rescan_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        open_layered_card(&mut app);
+        dialog(&mut app, DialogMessage::LayerToggled(wobble()));
+
+        app.plugin_catalog = Default::default();
+        app.drop_missing_layers();
+
+        assert_eq!(card(&app).layers, [InstrumentChoice::default()]);
+    }
+
+    #[test]
+    fn enter_picks_layers_and_ctrl_enter_creates_the_track() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        open_layered_card(&mut app);
+        let tracks = state(&app).tracks.len();
+
+        dialog(&mut app, DialogMessage::Confirm);
+        assert!(card(&app).layers.is_empty());
+        send(&mut app, Message::ModifiersChanged(Modifiers::COMMAND));
+        dialog(&mut app, DialogMessage::Confirm);
+        assert!(app.dialog.is_some(), "no layer, no track");
+
+        send(&mut app, Message::ModifiersChanged(Modifiers::empty()));
+        dialog(&mut app, DialogMessage::Confirm);
+        send(&mut app, Message::ModifiersChanged(Modifiers::COMMAND));
+        dialog(&mut app, DialogMessage::SubmitPick);
+
+        assert!(app.dialog.is_none());
+        assert_eq!(state(&app).tracks.len(), tracks + 1);
+    }
+
+    #[test]
+    fn a_layered_track_is_a_container_of_layers_on_part_one() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let first = Some(daw_model::PartNumber::FIRST);
+        let synth = ("Basic Synth".to_owned(), first);
+        let drums = ("Drum Kit".to_owned(), first);
+
+        open_layered_card(&mut app);
+        dialog(&mut app, DialogMessage::CreateTrack);
+        assert_eq!(layers_of_last_track(&app), std::slice::from_ref(&synth));
+
+        install_plugins(&mut app);
+        open_layered_card(&mut app);
+        for choice in [InstrumentChoice::Stock(1), wobble()] {
+            dialog(&mut app, DialogMessage::LayerToggled(choice));
+        }
+        drop(app.view());
+        dialog(&mut app, DialogMessage::CreateTrack);
+
+        let wobble = ("Wobble".to_owned(), first);
+        assert_eq!(layers_of_last_track(&app), [synth, drums, wobble]);
+    }
+
+    #[test]
+    fn undo_removes_the_whole_layered_track() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let before = state(&app).clone();
+        open_layered_card(&mut app);
+        dialog(
+            &mut app,
+            DialogMessage::LayerToggled(InstrumentChoice::Stock(1)),
+        );
+        dialog(&mut app, DialogMessage::CreateTrack);
+
+        send(&mut app, Message::Undo);
+
+        assert_eq!(state(&app).layout, before.layout);
+        assert_eq!(state(&app).devices, before.devices);
+        assert_eq!(state(&app).chains, before.chains);
     }
 
     #[test]

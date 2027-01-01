@@ -313,7 +313,7 @@ mod tests {
             scanned.plugins.push(vst3);
         }
 
-        let (instruments, _) = crate::instruments::rows(&scanned, "later");
+        let (instruments, _) = crate::instruments::rows(&scanned, "later", Default::default());
 
         assert_eq!(instruments.len(), 1);
         assert_eq!(found_effects(&scanned, "later").count(), 1);

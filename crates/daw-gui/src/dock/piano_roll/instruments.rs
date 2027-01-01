@@ -604,7 +604,10 @@ impl App {
         };
         let existing = instrument_container(state, track).map(|(id, _)| id);
         let devices = found.device_chain.to_vec();
-        self.begin_gesture("Add instrument".to_owned());
+        let owns_gesture = self.gesture.is_none();
+        if owns_gesture {
+            self.begin_gesture("Add instrument".to_owned());
+        }
         if self.gesture.is_none() {
             return;
         }
@@ -624,7 +627,9 @@ impl App {
             };
             self.apply_edit(add)?.created.map(ChainId::new)
         });
-        self.end_gesture();
+        if owns_gesture {
+            self.end_gesture();
+        }
         if let (Some(container), Some(added)) = (container, added) {
             // A layer plays a part that another chain already does: open the new one.
             self.view.open_chains.insert(container, added);
@@ -632,7 +637,7 @@ impl App {
         let Some(added) = added else {
             // No half-made container stays. Without the wrap the step is empty, and there is
             // nothing to take back.
-            if existing.is_none() && container.is_some() {
+            if owns_gesture && existing.is_none() && container.is_some() {
                 self.undo();
             }
             return;
@@ -644,6 +649,22 @@ impl App {
         if let Some(new_part) = new_part {
             self.show_instrument(track, new_part);
         }
+    }
+
+    /// Puts a new track's only instrument in a rack, ready for more layers.
+    pub(crate) fn wrap_in_rack(&mut self, track: TrackId) {
+        let Some(devices) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.state().tracks.get(&track))
+            .map(|track| track.device_chain.to_vec())
+        else {
+            return;
+        };
+        self.apply_edit(EditCommand::DeviceWrap {
+            devices,
+            name: Some(CONTAINER_NAME.to_owned()),
+        });
     }
 
     fn start_instrument_rename(&mut self, target: RenameTarget) -> Task<Message> {

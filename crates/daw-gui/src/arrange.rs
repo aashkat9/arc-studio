@@ -402,6 +402,10 @@ impl App {
             instrument_name: self.free_track_name(StockDevice::generators()[0].default_name()),
             instrument: InstrumentChoice::default(),
             search: String::new(),
+            filter: Default::default(),
+            layered: false,
+            layers: Vec::new(),
+            layers_name: self.free_track_name("Layers"),
         }));
     }
 

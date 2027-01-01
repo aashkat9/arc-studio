@@ -8,6 +8,7 @@ use iced::{Alignment, Color, Element, Length, Padding, Theme};
 use crate::app::{App, Message, window_height};
 use crate::dock::piano_roll::instruments::instrument_container;
 use crate::dock::{DockTab, generator_of};
+use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
 use crate::layout;
 use crate::theme::{self, Icon};
@@ -101,17 +102,21 @@ fn open_layer(app: &App) -> Option<Element<'_, Message>> {
     ]
     .align_y(Alignment::Center);
 
-    let list = instruments::view(instruments::List {
+    let list = instruments::List {
         catalog: &app.plugin_catalog,
         search: &picker.search,
+        filter: InstrumentFilter::All,
         picked: &picker.choice,
+        picks: None,
+        color,
         in_use,
         scanning: app.scanning,
         height: list_height(app),
         on_search: |text| Message::Dock(DockMessage::SearchGenerators(text)),
         on_pick: |choice| Message::Dock(DockMessage::ChooseGenerator(choice)),
         on_submit: Message::Dock(DockMessage::ConfirmGenerator),
-    });
+    };
+    let list = instruments::view(list, None);
 
     let rescan = button(theme::body("Rescan"))
         .padding([5, 14])

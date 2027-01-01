@@ -90,6 +90,7 @@ impl App {
             return;
         }
         self.reread_plugin_list();
+        self.drop_missing_layers();
         let reread = self
             .session
             .as_mut()

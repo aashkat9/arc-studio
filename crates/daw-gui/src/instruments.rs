@@ -7,7 +7,7 @@ use daw_model::{
 };
 use iced::widget::{self, button, column, container, row, scrollable, text_input};
 use iced::widget::{operation, scrollable::AbsoluteOffset};
-use iced::{Alignment, Element, Length, Task};
+use iced::{Alignment, Color, Element, Length, Task};
 
 use crate::app::Message;
 use crate::dock::external_card::clipped;
@@ -36,6 +36,25 @@ impl Default for InstrumentChoice {
     }
 }
 
+/// Which part of the list is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InstrumentFilter {
+    #[default]
+    All,
+    BuiltIn,
+    Plugins,
+}
+
+impl InstrumentFilter {
+    fn allows(self, choice: &InstrumentChoice) -> bool {
+        match self {
+            Self::All => true,
+            Self::BuiltIn => matches!(choice, InstrumentChoice::Stock(_)),
+            Self::Plugins => matches!(choice, InstrumentChoice::Plugin(..)),
+        }
+    }
+}
+
 pub struct Row<'a> {
     pub choice: InstrumentChoice,
     pub name: &'a str,
@@ -46,9 +65,13 @@ pub struct Row<'a> {
     bridged: bool,
 }
 
-/// The rows that match `search`, built in first and then the plugins by name, and how many
+/// The rows that match `search` and `filter`, built in first and then the plugins by name, and how many
 /// more there are than are drawn.
-pub fn rows<'a>(catalog: &'a PluginCatalog, search: &str) -> (Vec<Row<'a>>, usize) {
+pub fn rows<'a>(
+    catalog: &'a PluginCatalog,
+    search: &str,
+    filter: InstrumentFilter,
+) -> (Vec<Row<'a>>, usize) {
     let stock = StockDevice::generators()
         .into_iter()
         .enumerate()
@@ -75,6 +98,7 @@ pub fn rows<'a>(catalog: &'a PluginCatalog, search: &str) -> (Vec<Row<'a>>, usiz
     capped(
         stock
             .chain(plugins)
+            .filter(|row| filter.allows(&row.choice))
             .filter(|row| matches(&format!("{} {}", row.name, row.maker), search)),
     )
 }
@@ -130,6 +154,15 @@ pub fn device(choice: &InstrumentChoice, catalog: &PluginCatalog) -> Option<Devi
     }
 }
 
+/// The place of a layer, counted from 1.
+pub(crate) fn number_badge<'a>(number: usize, color: Color) -> Element<'a, Message> {
+    let number = theme::small(number.to_string()).color(theme::TEXT_ON_COLOR);
+    container(number)
+        .center(20)
+        .style(theme::rounded(color, 10.0))
+        .into()
+}
+
 /// Marks a Windows plugin that runs through a bridge.
 pub(crate) fn bridge_tag<'a>() -> Element<'a, Message> {
     container(theme::small("Windows \u{b7} bridged"))
@@ -158,7 +191,12 @@ pub fn follow(rows: &[Row], choice: &InstrumentChoice) -> Task<Message> {
 pub struct List<'a> {
     pub catalog: &'a PluginCatalog,
     pub search: &'a str,
+    pub filter: InstrumentFilter,
     pub picked: &'a InstrumentChoice,
+    /// The layers of a layered track in pick order. Each row then shows its place or a plus.
+    pub picks: Option<&'a [InstrumentChoice]>,
+    /// The tile of a picked row.
+    pub color: Color,
     /// The instrument the track plays now. Without one, the picked row is ticked instead.
     pub in_use: Option<InstrumentChoice>,
     pub scanning: bool,
@@ -168,8 +206,8 @@ pub struct List<'a> {
     pub on_submit: Message,
 }
 
-/// The search field over the rows.
-pub fn view(list: List<'_>) -> Element<'_, Message> {
+/// The search field over the rows, with `filters` between them.
+pub fn view<'a>(list: List<'a>, filters: Option<Element<'a, Message>>) -> Element<'a, Message> {
     let field = text_input("Search instruments\u{2026}", list.search)
         .id(search_id())
         .on_input(list.on_search)
@@ -177,7 +215,7 @@ pub fn view(list: List<'_>) -> Element<'_, Message> {
         .size(theme::BODY_SIZE)
         .padding([5, 8]);
 
-    let (found, more) = rows(list.catalog, list.search);
+    let (found, more) = rows(list.catalog, list.search, list.filter);
     let has_plugin = found
         .iter()
         .any(|row| matches!(row.choice, InstrumentChoice::Plugin(..)));
@@ -196,7 +234,7 @@ pub fn view(list: List<'_>) -> Element<'_, Message> {
             "No instrument matches \u{201c}{}\u{201d}.",
             list.search
         ))
-    } else if !has_plugin && list.search.is_empty() {
+    } else if !has_plugin && list.search.is_empty() && list.filter != InstrumentFilter::BuiltIn {
         Some("No instrument plugins found. Installed one? Rescan.".to_owned())
     } else {
         None
@@ -207,30 +245,44 @@ pub fn view(list: List<'_>) -> Element<'_, Message> {
     }
     let rows = scrollable(lines).id(list_id()).height(Length::Fill);
 
-    column![
-        field,
-        container(rows)
-            .height(list.height)
-            .padding(4)
-            .style(theme::rounded(theme::WINDOW, 8.0)),
-    ]
-    .spacing(GAP)
-    .into()
+    column![field]
+        .push(filters)
+        .push(
+            container(rows)
+                .height(list.height)
+                .padding(4)
+                .style(theme::rounded(theme::WINDOW, 8.0)),
+        )
+        .spacing(GAP)
+        .into()
 }
 
 fn line<'a>(list: &List<'a>, instrument: &Row<'a>) -> Element<'a, Message> {
-    let picked = instrument.choice == *list.picked;
+    let highlighted = instrument.choice == *list.picked;
+    let place = list
+        .picks
+        .and_then(|picks| picks.iter().position(|pick| *pick == instrument.choice));
+    // In the generator picker the instrument in use keeps the quiet tile.
+    let marked = match list.picks {
+        Some(_) => place.is_some(),
+        None => highlighted && list.in_use.is_none(),
+    };
+    let tile_color = if marked { list.color } else { theme::PANEL };
     let tile = container(theme::icon(Icon::Piano))
         .center(28)
-        .style(theme::rounded(theme::PANEL, 6.0));
+        .style(theme::rounded(tile_color, 6.0));
     let names = column![
         clipped(theme::body(instrument.name)),
         clipped(theme::small(instrument.maker)),
     ]
     .width(Length::Fill);
-    let mark: Option<Element<'a, Message>> = match &list.in_use {
-        Some(in_use) if *in_use == instrument.choice => Some(theme::small("In use").into()),
-        None if picked => Some(theme::icon(Icon::Check).into()),
+    let mark: Option<Element<'a, Message>> = match (&list.in_use, list.picks) {
+        (_, Some(_)) => Some(match place {
+            Some(place) => number_badge(place + 1, list.color),
+            None => theme::small("+").into(),
+        }),
+        (Some(in_use), None) if *in_use == instrument.choice => Some(theme::small("In use").into()),
+        (None, None) if highlighted => Some(theme::icon(Icon::Check).into()),
         _ => None,
     };
     let format = instrument
@@ -246,7 +298,7 @@ fn line<'a>(list: &List<'a>, instrument: &Row<'a>) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(ROW_HEIGHT)
         .padding([4, 8])
-        .style(theme::flat_button(picked))
+        .style(theme::flat_button(highlighted || place.is_some()))
         .on_press((list.on_pick)(instrument.choice.clone()))
         .into()
 }
@@ -278,13 +330,25 @@ pub(crate) mod tests {
 
     fn names(search: &str) -> Vec<String> {
         let catalog = catalog();
-        let (found, _) = rows(&catalog, search);
+        let (found, _) = rows(&catalog, search, InstrumentFilter::All);
         found.iter().map(|row| row.name.to_owned()).collect()
     }
 
     #[test]
     fn built_in_instruments_come_first_then_plugins_by_name() {
         assert_eq!(names(""), ["Basic Synth", "Drum Kit", "organ", "Wobble"]);
+    }
+
+    #[test]
+    fn built_in_filter_lists_no_plugin() {
+        let catalog = catalog();
+        let list = |filter| {
+            let (found, _) = rows(&catalog, "", filter);
+            found.iter().map(|row| row.name).collect::<Vec<_>>()
+        };
+
+        assert_eq!(list(InstrumentFilter::BuiltIn), ["Basic Synth", "Drum Kit"]);
+        assert_eq!(list(InstrumentFilter::Plugins), ["organ", "Wobble"]);
     }
 
     #[test]
@@ -297,7 +361,7 @@ pub(crate) mod tests {
     #[test]
     fn stepping_stops_at_both_ends_and_starts_at_the_top() {
         let catalog = catalog();
-        let (found, _) = rows(&catalog, "");
+        let (found, _) = rows(&catalog, "", InstrumentFilter::All);
         let synth = InstrumentChoice::Stock(0);
         let wobble = InstrumentChoice::Plugin(PluginFormat::Clap, "Wobble".to_owned());
 
