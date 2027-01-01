@@ -9,6 +9,10 @@ use crate::theme;
 pub const SLOT_HEIGHT: f32 = 22.0;
 const EDGE_WIDTH: f32 = 3.0;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's look, each set by its caller"
+)]
 pub fn effect_slot<'a, Message: Clone + 'a>(
     name: &str,
     bypassed: bool,
@@ -16,6 +20,7 @@ pub fn effect_slot<'a, Message: Clone + 'a>(
     width: f32,
     edge: Color,
     rest: Color,
+    text_size: f32,
     on_press: Message,
 ) -> Element<'a, Message> {
     let dot_color = if bypassed { theme::LINE } else { theme::PLAY };
@@ -29,7 +34,7 @@ pub fn effect_slot<'a, Message: Clone + 'a>(
         .style(theme::rounded(edge, EDGE_WIDTH / 2.0));
     let label = container(
         text(name.to_owned())
-            .size(theme::LABEL_SIZE)
+            .size(text_size)
             .font(theme::BODY_FONT)
             .wrapping(text::Wrapping::None),
     )

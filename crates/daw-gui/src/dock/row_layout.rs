@@ -14,8 +14,8 @@ use super::{chain_of, generator_of};
 
 /// The narrow + at the end of an open chain.
 pub(crate) const SLOT_WIDTH: f32 = 28.0;
-/// The "+ Layer" tab and the card edges between it and the instrument's card.
-pub(crate) const LAYER_TAB_WIDTH: f32 = 60.0;
+/// The "+ Layer" tab and the space between it and the instrument's card.
+pub(crate) const LAYER_TAB_WIDTH: f32 = 46.0;
 /// Around the cards of an outermost frame. Each frame inside is this much smaller, down to it.
 const FRAME_PADDING: f32 = 6.0;
 const FRAME_STEP: f32 = 2.0;
@@ -37,7 +37,7 @@ pub(crate) enum Item {
     },
     /// The + that adds an effect to an open chain.
     Slot(ChainId),
-    /// "+ Layer" and the edges behind a track's only instrument.
+    /// "+ Layer" beside a track's only instrument.
     LayerTab(TrackId),
 }
 
@@ -94,6 +94,24 @@ impl DeviceRow {
             Item::Card { device, .. } => Some((device, *placed)),
             Item::Gap { .. } | Item::Slot(_) | Item::LayerTab(_) => None,
         })
+    }
+
+    /// How far below a card's usual top, and above its usual bottom, `placed` sits. Each open
+    /// effect container around it takes a header, and its well a little more.
+    pub(crate) fn insets(&self, placed: Placed) -> (f32, f32) {
+        let (mut top, mut bottom) = (0.0, 0.0);
+        for frame in &self.frames {
+            let Some((card_left, card_right)) = frame.head else {
+                continue;
+            };
+            if placed.left == card_left {
+                top += layout::FRAME_HEADER_HEIGHT;
+            } else if placed.left >= card_right && placed.right() <= frame.right {
+                top += layout::FRAME_HEADER_HEIGHT + layout::WELL_PADDING;
+                bottom += layout::WELL_PADDING;
+            }
+        }
+        (top, bottom)
     }
 
     /// The right edge of a card, or of the frame that follows it when it is an open container.

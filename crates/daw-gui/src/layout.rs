@@ -43,7 +43,13 @@ pub const DEFAULT_BROWSER_WIDTH: f32 = 208.0;
 pub const MIN_BROWSER_WIDTH: f32 = 200.0;
 pub const MAX_BROWSER_WIDTH: f32 = 360.0;
 pub const DOCK_BAR_HEIGHT: f32 = 32.0;
-pub const DEFAULT_DOCK_HEIGHT: f32 = 288.0;
+pub const DEFAULT_DOCK_HEIGHT: f32 = 318.0;
+/// The header across an open effect container's frame, which the cards inside it give up.
+pub const FRAME_HEADER_HEIGHT: f32 = 22.0;
+/// Between the cards in an open chain and the top and bottom of its well.
+pub const WELL_PADDING: f32 = 4.0;
+/// An open effect container's list of chains.
+pub const CHAIN_LIST_WIDTH: f32 = 200.0;
 pub const MIN_DOCK_HEIGHT: f32 = 240.0;
 /// The gutter around the dock's cards and between them. Cards use it inside too, so every
 /// background/foreground pair in the dock is inset by the same 10 px.
@@ -140,7 +146,9 @@ mod tests {
 
     #[test]
     fn every_stock_card_fits_at_the_default_dock_height() {
-        let room = card_height(DEFAULT_DOCK_HEIGHT) - CARD_HEADER_HEIGHT;
+        // A card in an open effect container still holds its controls without scrolling.
+        let framed = FRAME_HEADER_HEIGHT + 2.0 * WELL_PADDING;
+        let room = card_height(DEFAULT_DOCK_HEIGHT) - framed - CARD_HEADER_HEIGHT;
         assert_eq!(room, MIN_CARD_BODY_HEIGHT);
         assert!(crate::dock::drum_card::BODY_HEIGHT <= room);
         assert!(crate::dock::synth_card::BODY_HEIGHT <= room);

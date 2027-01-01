@@ -30,6 +30,8 @@ const BAR_WIDTH: f32 = 3.0;
 const NUMBER_WIDTH: f32 = 14.0;
 const NUMBER_TILE: f32 = 20.0;
 const METER_WIDTH: f32 = 44.0;
+/// Narrower in an effect chain's row, which also holds its mute and solo.
+const EFFECT_METER_WIDTH: f32 = 24.0;
 
 /// One chain as the card lists it.
 #[derive(Debug, PartialEq)]
@@ -115,31 +117,20 @@ pub(super) fn body<'a>(
     id: DeviceId,
     found: &'a Container,
 ) -> Element<'a, Message> {
-    let rows = chain_rows(app, state, id, found);
     let tabs = found.category == DeviceCategory::Effect;
-    column(
-        rows.into_iter()
-            .map(|found| chain_view(app, state, found, tabs)),
-    )
-    .spacing(ROW_GAP)
-    .into()
-}
-
-/// The button that adds a chain, kept at the bottom of an effect container's card.
-pub(super) fn footer<'a>(id: DeviceId) -> Element<'a, Message> {
-    let content = row![
-        theme::icon(Icon::Plus).size(theme::SMALL_GLYPH_SIZE),
-        theme::body("Chain")
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    button(container(content).center(Length::Fill))
-        .width(Length::Fill)
-        .height(layout::CARD_BUTTON_HEIGHT)
-        .padding(0)
-        .style(theme::flat_button(true))
-        .on_press(Message::Dock(DockMessage::AddChain(id)))
-        .into()
+    let rows = chain_rows(app, state, id, found);
+    let rows = rows.into_iter().enumerate().map(|(place, mut found)| {
+        // An effect chain is numbered by its place in the list.
+        if tabs {
+            found.number = Some(place + 1);
+        }
+        chain_view(app, state, found, tabs)
+    });
+    let add = button(theme::body("+ Chain").color(theme::EFFECT))
+        .padding([4, 9])
+        .style(theme::flat_button(false))
+        .on_press(Message::Dock(DockMessage::AddChain(id)));
+    column(rows).push(add).spacing(ROW_GAP).into()
 }
 
 /// With `tab`, the open row takes the well's fill and runs into it.
@@ -171,11 +162,17 @@ pub(super) fn chain_view<'a>(
             .center(NUMBER_TILE)
             .style(theme::rounded(fill, 4.0))
     });
+    // Only the open effect chain has its bar, and the others keep the room for it.
     let bar = tile.is_none().then(|| {
+        let color = if found.open {
+            found.color
+        } else {
+            Color::TRANSPARENT
+        };
         container(Space::new())
             .width(BAR_WIDTH)
             .height(Length::Fill)
-            .style(theme::rounded(found.color, BAR_WIDTH / 2.0))
+            .style(theme::rounded(color, BAR_WIDTH / 2.0))
     });
     let number = found
         .number
@@ -210,29 +207,40 @@ pub(super) fn chain_view<'a>(
             tooltip::Position::Top,
         )
     });
+    let rest = if tab {
+        Color::TRANSPARENT
+    } else {
+        theme::RAISED
+    };
     let mute = mute_solo_button(
         "M",
         chain.mute,
         theme::MUTE,
-        theme::RAISED,
+        rest,
         Message::Edit(mixer(None, None, Some(!chain.mute), None)),
     );
     let solo = mute_solo_button(
         "S",
         chain.solo,
         theme::CYCLE,
-        theme::RAISED,
+        rest,
         Message::Edit(mixer(None, None, None, Some(!chain.solo))),
     );
-    let title = row![]
+    let mut title = row![]
         .extend(number.map(Element::from))
         .extend(nested.map(Element::from))
         .push(name)
         .extend(trouble.map(Element::from))
-        .push(mute)
-        .push(solo)
         .spacing(layout::TOGGLE_GAP)
         .align_y(Alignment::Center);
+    let toggles = row![mute, solo].spacing(layout::TOGGLE_GAP);
+    // A rack's row has them beside the name, an effect chain's ahead of its volume.
+    let mut controls = row![].spacing(6).align_y(Alignment::Center);
+    if tab {
+        controls = controls.push(toggles);
+    } else {
+        title = title.push(toggles);
+    }
 
     let (low, high) = layout::VOLUME_RANGE_DB;
     let gain = slider(low..=high, chain.gain_db.clamp(low, high), move |gain| {
@@ -250,22 +258,31 @@ pub(super) fn chain_view<'a>(
         .get(&MeterKey::Chain(id))
         .copied()
         .unwrap_or_default();
-    let pan = knob(
-        chain.pan,
-        theme::RAISED,
-        move |pan| Message::DragEdit("Chain pan".to_owned(), mixer(None, Some(pan), None, None)),
-        Message::EndGesture,
-        Message::Edit(mixer(None, Some(0.0), None, None)),
-    );
     let gain_db = theme::small(format!("{:.0} dB", chain.gain_db));
-    let gain = row![gain]
-        .push((!tab).then_some(gain_db))
+    let gain = row![gain, gain_db]
         .spacing(4)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-    let controls = row![gain, level_meter(levels, METER_WIDTH), pan]
-        .spacing(6)
-        .align_y(Alignment::Center);
+    // An effect chain's pan is on its strip in the Mixer.
+    let controls = if tab {
+        controls
+            .push(gain)
+            .push(level_meter(levels, EFFECT_METER_WIDTH))
+    } else {
+        let pan = knob(
+            chain.pan,
+            theme::RAISED,
+            move |pan| {
+                Message::DragEdit("Chain pan".to_owned(), mixer(None, Some(pan), None, None))
+            },
+            Message::EndGesture,
+            Message::Edit(mixer(None, Some(0.0), None, None)),
+        );
+        controls
+            .push(gain)
+            .push(level_meter(levels, METER_WIDTH))
+            .push(pan)
+    };
 
     let lines = column![title, controls].width(Length::Fill);
     // Lit while open, and while a dragged card would drop on it.

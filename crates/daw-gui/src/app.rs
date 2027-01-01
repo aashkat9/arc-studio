@@ -5532,7 +5532,11 @@ pub(crate) mod tests {
         resize_window(&mut app, 900.0);
 
         drag_dock_edge(&mut app, 500.0, 450.0);
-        assert_eq!(app.dock_height(), 338.0, "the first move sets the anchor");
+        assert_eq!(
+            app.dock_height(),
+            layout::DEFAULT_DOCK_HEIGHT + 50.0,
+            "the first move sets the anchor"
+        );
         drag_dock_edge(&mut app, 500.0, -1_000.0);
         assert_eq!(app.dock_height(), layout::max_dock_height(900.0));
         drag_dock_edge(&mut app, 500.0, 5_000.0);
@@ -5549,11 +5553,11 @@ pub(crate) mod tests {
         resize_window(&mut app, 800.0);
         assert_eq!(app.dock_height(), layout::max_dock_height(800.0));
         resize_window(&mut app, 900.0);
-        assert_eq!(app.dock_height(), 628.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 340.0);
 
         send(&mut app, Message::Dock(DockMessage::ToggleCollapsed));
         send(&mut app, Message::Dock(DockMessage::ToggleCollapsed));
-        assert_eq!(app.dock_height(), 628.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 340.0);
         send(&mut app, Message::Dock(DockMessage::ResizeReset));
         assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT);
     }
@@ -5569,7 +5573,7 @@ pub(crate) mod tests {
 
         drag_dock_edge(&mut app, 700.0, 690.0);
 
-        assert_eq!(app.dock_height(), 398.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 110.0);
     }
 
     #[test]
@@ -5624,7 +5628,7 @@ pub(crate) mod tests {
         app.open(&file);
 
         assert_eq!(app.view.window_size.height, 900.0);
-        assert_eq!(app.dock_height(), 388.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 100.0);
     }
 
     #[test]
@@ -5638,7 +5642,8 @@ pub(crate) mod tests {
         drag_dock_edge(&mut app, 500.0, 400.0);
 
         let saved = std::fs::read_to_string(file).unwrap();
-        assert!(saved.contains("388"), "{saved}");
+        let height = (layout::DEFAULT_DOCK_HEIGHT + 100.0).to_string();
+        assert!(saved.contains(&height), "{saved}");
     }
 
     #[test]

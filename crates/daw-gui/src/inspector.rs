@@ -856,6 +856,7 @@ fn effect_list<'a>(
             CHAIN_ROW_WIDTH,
             instrument.color,
             theme::RAISED,
+            theme::LABEL_SIZE,
             Message::Dock(DockMessage::OpenChain(chain)),
         ));
     }
@@ -867,6 +868,7 @@ fn effect_list<'a>(
             CHAIN_ROW_WIDTH,
             slot_edge(state, device, target),
             theme::RAISED,
+            theme::LABEL_SIZE,
             show_device(target, device),
         ));
     }

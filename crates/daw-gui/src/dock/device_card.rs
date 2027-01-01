@@ -44,6 +44,7 @@ pub fn view<'a>(
     app: &'a App,
     state: &'a ProjectState,
     device: &'a DeviceInstance,
+    full_height: f32,
     accent: Color,
     lift: f32,
     dimmed: bool,
@@ -55,7 +56,6 @@ pub fn view<'a>(
         }
         _ => None,
     };
-    let full_height = layout::card_height(app.dock_height());
     let height = full_height - stacked.map_or(0.0, stack_card::depth);
     // A container of instruments, which is drawn outlined.
     let rack = match &device.kind {
@@ -63,6 +63,8 @@ pub fn view<'a>(
         _ => None,
     };
     let mixer = app.is_mixer(device);
+    // An open effect container's header and outline are its frame's.
+    let framed = app.is_framed(device);
     // The header and footer stay while the controls between them scroll in a short dock.
     let room = height - layout::CARD_HEADER_HEIGHT;
     let body_height = match &device.kind {
@@ -127,23 +129,18 @@ pub fn view<'a>(
         DeviceKind::Container(_) if mixer => (Length::Fixed(strip_height), None),
         DeviceKind::Container(_) => (
             Length::Shrink,
-            // A split has its "+ Chain" under the boxes.
-            (!app.is_split(device) && stacked.is_none()).then(|| match rack {
-                Some(_) => instrument_rack::footer(state, device.id, accent),
-                None => container_card::footer(device.id),
-            }),
+            // An effect container's "+ Chain" is under its rows or its boxes.
+            rack.filter(|_| stacked.is_none())
+                .map(|_| instrument_rack::footer(state, device.id, accent)),
         ),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
-    // An open effect chain's row runs to the card's edge, into the well beside it.
-    let mut inset = iced::Padding::new(layout::CARD_PADDING);
-    if matches!(device.kind, DeviceKind::Container(_))
-        && device.category() == DeviceCategory::Effect
-        && !app.is_split(device)
-        && stacked.is_none()
-    {
-        inset.right = 0.0;
-    }
+    // An open chain's row lines up with the top of the well and runs into it.
+    let inset = if framed {
+        iced::Padding::ZERO.left(2.0).bottom(layout::CARD_PADDING)
+    } else {
+        iced::Padding::new(layout::CARD_PADDING)
+    };
     let controls = container(controls)
         .padding(inset)
         .width(Length::Fill)
@@ -189,6 +186,7 @@ pub fn view<'a>(
             ];
             (content.into(), generator_colors(device, accent).0)
         }
+        DeviceCategory::Effect if framed => (controls.into(), Color::TRANSPARENT),
         DeviceCategory::Effect => (effect_content(app, device, controls.into()), theme::PANEL),
     };
     let card = container::<Message, Theme, Renderer>(content)
@@ -206,7 +204,7 @@ pub fn view<'a>(
     // Pressing anywhere that is not a control selects the card.
     let card = mouse_area(card).on_press(Message::Dock(DockMessage::SelectDevice(device.id)));
     let mut layers = stack![card];
-    if selected_devices(app).contains(&device.id) {
+    if !framed && selected_devices(app).contains(&device.id) {
         let outline = container(Space::new())
             .width(width)
             .height(height)
@@ -379,7 +377,7 @@ fn generator_bar(content: Row<'_, Message>, background: Color) -> Element<'_, Me
 }
 
 /// Opens the card's menu, which holds what a container can do.
-pub(super) fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
+fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
     button(center(theme::label("\u{22ef}").color(ink)))
         .width(layout::CARD_ICON_BUTTON_SIZE)
         .height(layout::CARD_ICON_BUTTON_SIZE)
@@ -441,10 +439,7 @@ fn effect_content<'a>(
     };
     let meter = is_container.then(|| container_meter(app, device));
     let fold = is_container.then(|| fold_button(app, device, theme::TEXT));
-    // While a chain is open, the menu is at the top right of its frame.
-    let menu = (is_container
-        && (app.is_split(device) || app.view.folded_containers.contains(&device.id)))
-    .then(|| menu_button(device, theme::TEXT));
+    let menu = is_container.then(|| menu_button(device, theme::TEXT));
     let content = row![
         power_button(device, background),
         theme::icon(icon).color(theme::EFFECT),
@@ -478,6 +473,35 @@ fn effect_content<'a>(
         header = header.interaction(mouse::Interaction::Grab);
     }
     column![header, controls].into()
+}
+
+/// The header across an open effect container's frame. It is the container's drag handle.
+pub(super) fn frame_header<'a>(
+    app: &'a App,
+    device: &'a DeviceInstance,
+    width: f32,
+    height: f32,
+) -> Element<'a, Message> {
+    let reorder = Message::Dock(DockMessage::ReorderStart(device.id));
+    let content = row![
+        power_button(device, theme::CANVAS),
+        fold_button(app, device, theme::TEXT),
+        name(app, device, theme::TEXT, Some(reorder.clone())),
+        container_meter(app, device),
+        menu_button(device, theme::TEXT),
+    ]
+    .spacing(HEADER_MARGIN)
+    .align_y(Alignment::Center);
+    let header = container(content)
+        .padding([0.0, HEADER_MARGIN])
+        .width(width)
+        .height(height)
+        .align_y(Alignment::Center);
+    let mut header = mouse_area(header).on_press(reorder);
+    if app.view.device_drag.is_none() {
+        header = header.interaction(mouse::Interaction::Grab);
+    }
+    header.into()
 }
 
 /// The device's name; a double-click swaps it for a text field.

@@ -25,9 +25,17 @@ pub(super) struct StackEntry {
     pub chain: ChainId,
 }
 
+/// A card for each chain, up to `MAX_EDGES`. One instrument alone is not a stack.
+fn edges(found: &Container) -> usize {
+    if found.category == DeviceCategory::Generator && found.chains.len() < 2 {
+        return 0;
+    }
+    found.chains.len().min(MAX_EDGES)
+}
+
 /// The room the peeking cards take, to the right of the front card and above it.
 pub(super) fn depth(found: &Container) -> f32 {
-    found.chains.len().min(MAX_EDGES) as f32 * STEP
+    edges(found) as f32 * STEP
 }
 
 pub(super) fn entries(state: &ProjectState, found: &Container) -> Vec<StackEntry> {
@@ -37,7 +45,7 @@ pub(super) fn entries(state: &ProjectState, found: &Container) -> Vec<StackEntry
         .filter_map(|id| Some((*id, state.chains.get(id)?)));
     let mut entries: Vec<StackEntry> = chains
         .enumerate()
-        .take(MAX_EDGES)
+        .take(edges(found))
         .map(|(place, (id, chain))| {
             let mut names = chain
                 .devices
@@ -172,6 +180,18 @@ mod tests {
         assert_eq!(labels.len(), MAX_EDGES);
         assert_eq!(labels[1], "2 B");
         assert_eq!(labels[2], "+3 more");
+    }
+
+    #[test]
+    fn a_rack_of_one_instrument_is_not_a_stack() {
+        let mut rack = Container {
+            category: DeviceCategory::Generator,
+            chains: vec![ChainId::new(1)],
+        };
+        assert_eq!(depth(&rack), 0.0);
+
+        rack.chains.push(ChainId::new(2));
+        assert_eq!(depth(&rack), 2.0 * STEP);
     }
 
     #[test]
