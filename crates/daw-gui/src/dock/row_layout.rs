@@ -533,6 +533,25 @@ mod tests {
     }
 
     #[test]
+    fn no_gap_opens_while_a_card_is_dragged() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        let first = gain(&mut app, master);
+        gain(&mut app, master);
+        app.view.hovered_gap = Some((master, 1));
+        let _ = app.update(Message::Dock(DockMessage::ReorderStart(first)));
+
+        let row = app.device_row().unwrap();
+
+        let opened = row.items.iter().any(|placed| {
+            matches!(placed.item, Item::Gap { .. }) && placed.width == layout::OPEN_GAP
+        });
+        assert!(!opened);
+    }
+
+    #[test]
     fn no_gap_opens_ahead_of_an_instrument() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
