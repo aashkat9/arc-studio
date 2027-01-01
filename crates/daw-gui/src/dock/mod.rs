@@ -24,6 +24,7 @@ mod plugin_actions;
 pub mod plugin_popup;
 mod row_layout;
 mod split_view;
+mod stack_card;
 pub(crate) mod synth_card;
 
 use std::fmt;
@@ -305,6 +306,9 @@ impl App {
         match &device.kind {
             DeviceKind::Container(found) if self.is_split(device) => {
                 split_view::split_card_width(state, found)
+            }
+            DeviceKind::Container(found) if self.view.folded_containers.contains(&device.id) => {
+                card_width(device) + stack_card::depth(found)
             }
             _ => card_width(device),
         }

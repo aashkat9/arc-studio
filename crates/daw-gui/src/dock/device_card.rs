@@ -19,8 +19,8 @@ use crate::widgets::meter::level_meter;
 
 use super::external_card::clipped;
 use super::{
-    DockMessage, container_card, drum_card, eq_card, external_card, gain_card, rename_device_id,
-    selected_devices, split_view, synth_card,
+    DockMessage, card_width, container_card, drum_card, eq_card, external_card, gain_card,
+    rename_device_id, selected_devices, split_view, stack_card, synth_card,
 };
 
 /// Around a button in the header, the same on all four sides.
@@ -48,7 +48,15 @@ pub fn view<'a>(
     lift: f32,
     dimmed: bool,
 ) -> Element<'a, Message> {
-    let height = layout::card_height(app.dock_height());
+    // A folded container is a stack: its own card, shorter by the cards peeking above it.
+    let stacked = match &device.kind {
+        DeviceKind::Container(found) if app.view.folded_containers.contains(&device.id) => {
+            Some(found)
+        }
+        _ => None,
+    };
+    let full_height = layout::card_height(app.dock_height());
+    let height = full_height - stacked.map_or(0.0, stack_card::depth);
     // The header and footer stay while the controls between them scroll in a short dock.
     let room = height - layout::CARD_HEADER_HEIGHT;
     let body_height = match &device.kind {
@@ -73,6 +81,28 @@ pub fn view<'a>(
             };
             external_card::body(app, device, external, color)
         }
+        DeviceKind::Container(found) if stacked.is_some() => {
+            let count = found.chains.len();
+            let summary = match found.category {
+                DeviceCategory::Generator => {
+                    format!("{count} layer{}", if count == 1 { "" } else { "s" })
+                }
+                DeviceCategory::Effect => {
+                    let effects: usize = found
+                        .chains
+                        .iter()
+                        .filter_map(|id| state.chains.get(id))
+                        .map(|chain| chain.devices.len())
+                        .sum();
+                    format!(
+                        "{count} chain{} \u{b7} {effects} effect{}",
+                        if count == 1 { "" } else { "s" },
+                        if effects == 1 { "" } else { "s" },
+                    )
+                }
+            };
+            theme::label(summary).into()
+        }
         DeviceKind::Container(found) if app.is_split(device) => {
             split_view::body(app, state, device.id, found)
         }
@@ -83,7 +113,8 @@ pub fn view<'a>(
         DeviceKind::Container(found) => (
             Length::Shrink,
             // A split has its "+ Chain" under the boxes.
-            (!app.is_split(device)).then(|| container_card::footer(state, device.id, found)),
+            (!app.is_split(device) && stacked.is_none())
+                .then(|| container_card::footer(state, device.id, found)),
         ),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
@@ -92,6 +123,7 @@ pub fn view<'a>(
     if matches!(device.kind, DeviceKind::Container(_))
         && device.category() == DeviceCategory::Effect
         && !app.is_split(device)
+        && stacked.is_none()
     {
         inset.right = 0.0;
     }
@@ -109,7 +141,10 @@ pub fn view<'a>(
         let inset = iced::Padding::new(layout::CARD_PADDING).top(0.0);
         controls = controls.push(container(footer).padding(inset));
     }
-    let width = app.card_width(state, device);
+    let width = match stacked {
+        Some(_) => card_width(device),
+        None => app.card_width(state, device),
+    };
     let mut radius = iced::border::Radius::from(layout::CARD_RADIUS);
     let (content, fill) = match device.category() {
         // The card is the header's color, and the dark body sits on it, in from the left.
@@ -163,6 +198,17 @@ pub fn view<'a>(
             ));
         layers = layers.push(shade);
     }
+    let layers: Element<'a, Message> = match stacked {
+        Some(found) => {
+            let color = match found.category {
+                DeviceCategory::Generator => accent,
+                DeviceCategory::Effect => theme::EFFECT_LINE,
+            };
+            let entries = stack_card::entries(state, found);
+            stack_card::view(entries, layers.into(), width, height, color)
+        }
+        None => layers.into(),
+    };
     // Every card floats, at rest with no offset, so lifting one rebuilds nothing.
     float(layers)
         .translate(move |_, _| Vector::new(lift, 0.0))
