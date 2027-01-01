@@ -15,6 +15,7 @@ pub mod eq_card;
 pub(crate) mod external_card;
 pub(crate) mod gain_card;
 pub mod generator_picker;
+mod insert_handle;
 mod mixer;
 mod pan_layer;
 mod param_dial;
@@ -35,6 +36,7 @@ use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{self, Space, button, column, container, mouse_area, row, scrollable, stack};
 use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
+use insert_handle::InsertHandle;
 use pan_layer::{CardSpan, PanLayer};
 use row_layout::{Frame, Item};
 
@@ -192,6 +194,9 @@ pub enum DockMessage {
     /// The pointer came onto a chain's row, or left it.
     ChainRowEnter(ChainId),
     ChainRowExit(ChainId),
+    /// The pointer is on the gap at this place of a chain, which opens it.
+    GapEnter(DeviceTarget, usize),
+    GapExit(DeviceTarget, usize),
     /// Adds an empty chain to an effect container.
     AddChain(DeviceId),
     /// Opens the picker that adds a layer to a nested instrument container.
@@ -281,8 +286,6 @@ pub(crate) fn card_width(device: &DeviceInstance) -> f32 {
         DeviceCategory::Effect => controls,
     }
 }
-
-const LANDING_LINE_WIDTH: f32 = 2.5;
 
 /// The dock bar above the cards.
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -581,10 +584,25 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     let mut cards: Vec<Element<'_, Message>> = Vec::new();
     for placed in &device_row.items {
         let element = match placed.item {
-            Item::Gap { owner, index } => {
-                // The lead space of a chain with a generator is never landed in.
-                let marked = landing == Some((owner, index));
-                card_gap(placed.width, card_height, marked)
+            Item::Gap {
+                owner,
+                index,
+                insert,
+            } => {
+                let at = InsertAt {
+                    target: owner,
+                    index: Some(index),
+                };
+                let handle = InsertHandle {
+                    at: (insert && drag.is_none()).then_some(at),
+                    // The lead space of a chain with a generator is never landed in.
+                    marked: landing == Some((owner, index)),
+                    shown: false,
+                };
+                mouse_area(insert_handle::view(handle, placed.width, card_height))
+                    .on_enter(Message::Dock(DockMessage::GapEnter(owner, index)))
+                    .on_exit(Message::Dock(DockMessage::GapExit(owner, index)))
+                    .into()
             }
             Item::Card { device, owner, .. } => {
                 let found = state.devices.get(&device)?;
@@ -596,7 +614,16 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
                 let accent = accent_of(state, owner);
                 device_card::view(app, state, found, accent, lift, dimmed)
             }
-            Item::Slot(chain) => add_slot(chain, placed.width, card_height),
+            Item::Slot(chain) => {
+                let target = DeviceTarget::Chain(chain);
+                let handle = InsertHandle {
+                    at: drag.is_none().then_some(target.into()),
+                    marked: false,
+                    // With no card beside it there is no gap to find, so the + stays.
+                    shown: chain_of(state, target).is_none_or(|chain| chain.is_empty()),
+                };
+                insert_handle::view(handle, placed.width, card_height)
+            }
         };
         cards.push(element);
     }
@@ -659,19 +686,6 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     Some(cursor.into())
 }
 
-/// The narrow + at the end of an open chain.
-fn add_slot<'a>(chain: ChainId, width: f32, height: f32) -> Element<'a, Message> {
-    button(container(theme::icon(Icon::Plus)).center(Length::Fill))
-        .width(width)
-        .height(height)
-        .padding(0)
-        .style(theme::flat_button(false))
-        .on_press(Message::Dock(DockMessage::SlotMenu(
-            DeviceTarget::Chain(chain).into(),
-        )))
-        .into()
-}
-
 /// The frames around the open chains.
 struct Frames {
     frames: Vec<(Frame, iced::Color)>,
@@ -711,19 +725,6 @@ impl canvas::Program<Message> for Frames {
 
 /// The space between two cards, with a rose line down its middle while a dragged card would
 /// land there.
-fn card_gap<'a>(width: f32, height: f32, marked: bool) -> Element<'a, Message> {
-    let line = marked.then(|| {
-        container(Space::new())
-            .width(LANDING_LINE_WIDTH)
-            .height(Length::Fill)
-            .style(theme::rounded(theme::EFFECT, 0.0))
-    });
-    let gap = container(line.map_or_else(|| Element::from(Space::new()), Element::from))
-        .center_x(width)
-        .height(height);
-    gap.into()
-}
-
 /// How far the row of cards is scrolled. The stored offset is stale once the row fits again,
 /// because a scrollable only reports while its content overflows.
 pub(crate) fn device_row_scroll(app: &App) -> f32 {

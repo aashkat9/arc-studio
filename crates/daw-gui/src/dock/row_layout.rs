@@ -24,7 +24,12 @@ pub(crate) enum Item {
         index: usize,
     },
     /// The space before the card at `index` of `owner`, or after its last one.
-    Gap { owner: DeviceTarget, index: usize },
+    Gap {
+        owner: DeviceTarget,
+        index: usize,
+        /// Whether an effect may be added there.
+        insert: bool,
+    },
     /// The + that adds an effect to an open chain.
     Slot(ChainId),
 }
@@ -139,10 +144,12 @@ pub(crate) fn layout(
     state: &ProjectState,
     target: DeviceTarget,
     open: &dyn Fn(DeviceId) -> Option<ChainId>,
+    hovered: Option<(DeviceTarget, usize)>,
 ) -> DeviceRow {
     let mut builder = Builder {
         state,
         open,
+        hovered,
         row: DeviceRow::default(),
         x: 0.0,
     };
@@ -155,6 +162,7 @@ pub(crate) fn layout(
 struct Builder<'a> {
     state: &'a ProjectState,
     open: &'a dyn Fn(DeviceId) -> Option<ChainId>,
+    hovered: Option<(DeviceTarget, usize)>,
     row: DeviceRow,
     x: f32,
 }
@@ -169,8 +177,26 @@ impl Builder<'_> {
         self.x += width;
     }
 
+    /// A gap `width` wide, or wider under the pointer. Nothing goes ahead of an instrument,
+    /// and the strip after an open chain stands for the gap at its end.
     fn gap(&mut self, owner: DeviceTarget, index: usize, width: f32) {
-        self.push(Item::Gap { owner, index }, width);
+        let first = usize::from(generator_of(self.state, owner).is_some());
+        let len = chain_of(self.state, owner).map_or(0, |chain| chain.len());
+        let ends_a_frame = matches!(owner, DeviceTarget::Chain(_)) && index == len;
+        let insert = index >= first && !ends_a_frame;
+        let width = if insert && self.hovered == Some((owner, index)) {
+            layout::OPEN_GAP
+        } else {
+            width
+        };
+        self.push(
+            Item::Gap {
+                owner,
+                index,
+                insert,
+            },
+            width,
+        );
     }
 
     /// The cards of `owner`, each followed by its open chain, then the gap after the last.
@@ -278,7 +304,12 @@ impl App {
             }
             self.open_chain(container)
         };
-        Some(layout(state, target, &open))
+        // A dragged card has its own marker, and the row must not move under it.
+        let hovered = self
+            .view
+            .hovered_gap
+            .filter(|_| self.view.device_drag.is_none());
+        Some(layout(state, target, &open, hovered))
     }
 }
 
@@ -316,8 +347,8 @@ mod tests {
 
         let row = app.device_row().unwrap();
 
-        assert_eq!(spans(&row), [(10.0, 180.0), (196.0, 366.0)]);
-        let cards = 2.0 * (170.0 + 16.0);
+        assert_eq!(spans(&row), [(10.0, 180.0), (188.0, 358.0)]);
+        let cards = 2.0 * (170.0 + layout::CARD_GAP);
         assert_eq!(row.width(), 10.0 + cards + layout::ADD_CARD_WIDTH + 10.0);
         assert!(row.frames.is_empty());
         let state = app.session.as_ref().unwrap().state();
@@ -362,6 +393,57 @@ mod tests {
         app.view.folded_containers.insert(container);
         let folded = app.device_row().unwrap();
         assert!(folded.frames.is_empty() && folded.card(inside).is_none());
+    }
+
+    #[test]
+    fn a_hovered_gap_opens_to_the_right_of_where_it_was() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        gain(&mut app, master);
+        gain(&mut app, master);
+        let gap = |app: &App| {
+            let row = app.device_row().unwrap();
+            row.items
+                .iter()
+                .copied()
+                .find(|placed| {
+                    matches!(placed.item, Item::Gap { owner, index: 1, .. } if owner == master)
+                })
+                .unwrap()
+        };
+        let closed = gap(&app);
+
+        app.view.hovered_gap = Some((master, 1));
+
+        let open = gap(&app);
+        assert_eq!((closed.width, open.width), (8.0, layout::OPEN_GAP));
+        assert_eq!(open.left, closed.left);
+    }
+
+    #[test]
+    fn no_gap_opens_ahead_of_an_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        // An instrument track, whose instrument is in a container.
+        wrap(&mut app);
+        let target = app.view.dock_target.unwrap();
+        gain(&mut app, target);
+        app.view.hovered_gap = Some((target, 0));
+
+        let row = app.device_row().unwrap();
+
+        let lead = row.items[0];
+        assert!(matches!(
+            lead.item,
+            Item::Gap {
+                index: 0,
+                insert: false,
+                ..
+            }
+        ));
+        assert_eq!(lead.width, layout::DOCK_PADDING);
     }
 
     #[test]

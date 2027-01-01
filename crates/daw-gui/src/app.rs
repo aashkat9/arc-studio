@@ -380,6 +380,8 @@ pub struct ViewState {
     pub(crate) open_chains: HashMap<DeviceId, ChainId>,
     /// Containers showing only their list of chains.
     pub(crate) folded_containers: HashSet<DeviceId>,
+    /// The gap in the row of cards under the pointer.
+    pub(crate) hovered_gap: Option<(DeviceTarget, usize)>,
     /// Mixer strips showing their chains.
     pub(crate) unfolded_strips: HashSet<DeviceTarget>,
     /// The chain row of a container card under the pointer, where a dragged device can drop.
@@ -778,6 +780,8 @@ impl App {
                     | DockMessage::ExtendRange(_)
                     | DockMessage::CardMenu { .. }
                     | DockMessage::SlotMenu(_)
+                    | DockMessage::GapEnter(..)
+                    | DockMessage::GapExit(..)
                     | DockMessage::ReorderMove(_)
             )
         );
@@ -912,7 +916,12 @@ impl App {
         // action, so it must not close an open menu.
         if matches!(
             message,
-            Message::Dock(DockMessage::ChainRowEnter(_) | DockMessage::ChainRowExit(_))
+            Message::Dock(
+                DockMessage::ChainRowEnter(_)
+                    | DockMessage::ChainRowExit(_)
+                    | DockMessage::GapEnter(..)
+                    | DockMessage::GapExit(..)
+            )
         ) {
             return self.dispatch(message);
         }

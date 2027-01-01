@@ -296,6 +296,13 @@ impl App {
             }
             DockMessage::ToggleFold(container) => self.toggle_fold(container),
             DockMessage::ChainRowEnter(chain) => self.view.hovered_chain_row = Some(chain),
+            DockMessage::GapEnter(owner, index) => self.view.hovered_gap = Some((owner, index)),
+            DockMessage::GapExit(owner, index) => {
+                // The next gap may report the pointer before this one reports losing it.
+                if self.view.hovered_gap == Some((owner, index)) {
+                    self.view.hovered_gap = None;
+                }
+            }
             // Only forgets the row itself: the next one may have been entered first.
             DockMessage::ChainRowExit(chain) => {
                 if self.view.hovered_chain_row == Some(chain) {
@@ -753,7 +760,7 @@ impl App {
     fn open_slot_menu(&mut self, at: InsertAt) {
         let placed = self.device_row().and_then(|row| {
             row.items.iter().copied().find(|placed| match placed.item {
-                Item::Gap { owner, index } => owner == at.target && Some(index) == at.index,
+                Item::Gap { owner, index, .. } => owner == at.target && Some(index) == at.index,
                 Item::Slot(chain) => at.index.is_none() && at.target == DeviceTarget::Chain(chain),
                 Item::Card { .. } => false,
             })

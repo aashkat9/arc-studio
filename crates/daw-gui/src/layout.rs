@@ -69,7 +69,9 @@ pub const ADD_CARD_WIDTH: f32 = 184.0;
 /// The colored left edge of a generator's card and inspector row.
 pub const GENERATOR_EDGE_WIDTH: f32 = 10.0;
 /// Between two cards.
-pub const CARD_GAP: f32 = 16.0;
+pub const CARD_GAP: f32 = 8.0;
+/// The gap under the pointer, opened to take the + that adds there.
+pub const OPEN_GAP: f32 = 36.0;
 /// The instrument list beside the piano roll, and its narrow form.
 pub const INSTRUMENT_LIST_WIDTH: f32 = 168.0;
 pub const NARROW_INSTRUMENT_LIST_WIDTH: f32 = 44.0;
