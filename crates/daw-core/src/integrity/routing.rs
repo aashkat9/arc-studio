@@ -5,7 +5,9 @@ use super::broken;
 use super::scope::Scope;
 use crate::error::CoreError;
 use daw_model::SendEdge;
-use daw_model::{OutputTarget, ProjectState, TrackId, TrackKind};
+use daw_model::{
+    GroupId, LayoutItem, MixerChannel, OutputTarget, ProjectState, TrackId, TrackKind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn wrong_kind(track: TrackId, reason: &'static str) -> CoreError {
@@ -25,34 +27,79 @@ fn is_instrument(state: &ProjectState, track: TrackId) -> bool {
 }
 
 pub(super) fn check_tracks(state: &ProjectState, scope: &Scope) -> Result<(), CoreError> {
-    if scope.track_order {
-        let ordered: BTreeSet<TrackId> = state.track_order.iter().copied().collect();
-        let registered: BTreeSet<TrackId> = state.tracks.keys().copied().collect();
-        if ordered != registered || state.track_order.len() != state.tracks.len() {
-            return Err(broken(
-                "track_order must list every track exactly once".to_owned(),
-            ));
-        }
+    if scope.layout {
+        check_layout(state)?;
     }
     if scope.sub_tracks {
         check_sub_tracks(state)?;
     }
+    // There are few groups, so all of them are checked every time.
+    for (id, group) in &state.groups {
+        check_output(state, MixerChannel::Group(*id), group.output)?;
+    }
     scope.tracks.visit(&state.tracks, |id, track| {
-        if let OutputTarget::Bus(bus) = track.output
-            && !state.tracks.contains_key(&bus)
-        {
-            return Err(broken(format!("track {id} outputs to missing track {bus}")));
-        }
-        if let OutputTarget::Bus(bus) = track.output
-            && is_instrument(state, bus)
-        {
-            return Err(wrong_kind(bus, NO_SIGNAL_IN));
-        }
+        check_output(state, MixerChannel::Track(id), track.output)?;
         if track.kind == TrackKind::Instrument && track.input.is_some() {
             return Err(wrong_kind(id, "an instrument track has no input"));
         }
         Ok(())
     })
+}
+
+/// A bus output goes to a track that exists and takes a signal.
+fn check_output(
+    state: &ProjectState,
+    from: MixerChannel,
+    output: OutputTarget,
+) -> Result<(), CoreError> {
+    let OutputTarget::Bus(bus) = output else {
+        return Ok(());
+    };
+    if !state.tracks.contains_key(&bus) {
+        return Err(broken(format!("{from} outputs to missing track {bus}")));
+    }
+    if is_instrument(state, bus) {
+        return Err(wrong_kind(bus, NO_SIGNAL_IN));
+    }
+    Ok(())
+}
+
+/// Every track is listed exactly once, at the top level or in one group, and so is every
+/// group at the top level.
+fn check_layout(state: &ProjectState) -> Result<(), CoreError> {
+    let mut tracks = BTreeSet::new();
+    let mut groups = BTreeSet::<GroupId>::new();
+    let mut list_track = |track: TrackId| {
+        if !state.tracks.contains_key(&track) || !tracks.insert(track) {
+            return Err(broken(format!(
+                "the layout lists track {track} twice, or it is missing"
+            )));
+        }
+        Ok(())
+    };
+    for item in &state.layout {
+        match item {
+            LayoutItem::Track(track) => list_track(*track)?,
+            LayoutItem::Group(id) => {
+                let found = state.groups.get(id);
+                let Some(group) = found.filter(|_| groups.insert(*id)) else {
+                    return Err(broken(format!(
+                        "the layout lists group {id} twice, or it is missing"
+                    )));
+                };
+                for track in &group.tracks {
+                    list_track(*track)?;
+                }
+            }
+        }
+    }
+    // Everything listed exists and is listed once, so the counts agree when nothing is left.
+    if tracks.len() != state.tracks.len() || groups.len() != state.groups.len() {
+        return Err(broken(
+            "the layout must list every track and group".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Every sub-track is listed exactly once, by one track, and every listed one exists.
@@ -83,18 +130,23 @@ pub(super) fn check_routing(state: &ProjectState, scope: &Scope) -> Result<(), C
     }
     let mut seen_sends = BTreeSet::new();
     for send in &state.routing.sends {
-        for track in [send.from_track, send.to_bus] {
-            if !state.tracks.contains_key(&track) {
-                return Err(broken(format!("a send uses missing track {track}")));
-            }
+        let has_sender = match send.from {
+            MixerChannel::Track(id) => state.tracks.contains_key(&id),
+            MixerChannel::Group(id) => state.groups.contains_key(&id),
+        };
+        if !has_sender {
+            return Err(broken(format!("a send uses missing {}", send.from)));
+        }
+        if !state.tracks.contains_key(&send.to_bus) {
+            return Err(broken(format!("a send uses missing track {}", send.to_bus)));
         }
         if is_instrument(state, send.to_bus) {
             return Err(wrong_kind(send.to_bus, NO_SIGNAL_IN));
         }
-        if !seen_sends.insert((send.from_track, send.to_bus)) {
+        if !seen_sends.insert((send.from, send.to_bus)) {
             return Err(broken(format!(
-                "two sends go from track {} to track {}",
-                send.from_track, send.to_bus
+                "two sends go from {} to track {}",
+                send.from, send.to_bus
             )));
         }
     }
@@ -115,65 +167,117 @@ pub(super) fn check_routing(state: &ProjectState, scope: &Scope) -> Result<(), C
     check_no_cycle(state)
 }
 
-/// Kahn's algorithm over track outputs and sends: if some tracks can never be reached from
-/// a track with no incoming signal, they feed each other in a circle.
-fn check_no_cycle(state: &ProjectState) -> Result<(), CoreError> {
-    let mut incoming: BTreeMap<TrackId, usize> = state.tracks.keys().map(|id| (*id, 0)).collect();
-    let mut targets: BTreeMap<TrackId, Vec<TrackId>> = BTreeMap::new();
-
-    let output_edges = state
+/// Every connection of the routing graph as (from, to): bus outputs, sends, and each member
+/// to its group. Membership counts even while the track outputs to a bus, so that removing
+/// the bus can never close a loop. A grouped track on `Parent` is covered by it.
+fn edges(state: &ProjectState) -> impl Iterator<Item = (MixerChannel, MixerChannel)> {
+    let track_outputs = state
         .tracks
         .iter()
-        .filter_map(|(id, track)| match track.output {
-            OutputTarget::Bus(bus) => Some((*id, bus)),
-            OutputTarget::Master => None,
+        .map(|(id, track)| (MixerChannel::Track(*id), track.output));
+    let group_outputs = state
+        .groups
+        .iter()
+        .map(|(id, group)| (MixerChannel::Group(*id), group.output));
+    let outputs = track_outputs
+        .chain(group_outputs)
+        .filter_map(|(from, output)| match output {
+            OutputTarget::Bus(bus) => Some((from, MixerChannel::Track(bus))),
+            OutputTarget::Parent => None,
         });
-    let send_edges = state
+    let sends = state
         .routing
         .sends
         .iter()
-        .map(|send| (send.from_track, send.to_bus));
-    for (from, to) in output_edges.chain(send_edges) {
+        .map(|send| (send.from, MixerChannel::Track(send.to_bus)));
+    let members = state.groups.iter().flat_map(|(id, group)| {
+        let group_channel = MixerChannel::Group(*id);
+        group
+            .tracks
+            .iter()
+            .map(move |track| (MixerChannel::Track(*track), group_channel))
+    });
+    outputs.chain(sends).chain(members)
+}
+
+/// Kahn's algorithm: if some channels can never be reached from one with no incoming signal,
+/// they feed each other in a circle.
+fn check_no_cycle(state: &ProjectState) -> Result<(), CoreError> {
+    let tracks = state.tracks.keys().map(|id| MixerChannel::Track(*id));
+    let groups = state.groups.keys().map(|id| MixerChannel::Group(*id));
+    let mut incoming: BTreeMap<MixerChannel, usize> =
+        tracks.chain(groups).map(|channel| (channel, 0)).collect();
+    let mut targets: BTreeMap<MixerChannel, Vec<MixerChannel>> = BTreeMap::new();
+    for (from, to) in edges(state) {
         targets.entry(from).or_default().push(to);
         *incoming.entry(to).or_default() += 1;
     }
 
-    let mut ready: Vec<TrackId> = incoming
+    let mut ready: Vec<MixerChannel> = incoming
         .iter()
         .filter(|(_, count)| **count == 0)
-        .map(|(id, _)| *id)
+        .map(|(channel, _)| *channel)
         .collect();
     let mut visited = 0;
-    while let Some(track) = ready.pop() {
+    while let Some(channel) = ready.pop() {
         visited += 1;
-        for target in targets.get(&track).into_iter().flatten() {
-            let count = incoming.get_mut(target).expect("every target is a track");
+        for target in targets.get(&channel).into_iter().flatten() {
+            let count = incoming.get_mut(target).expect("every target is counted");
             *count -= 1;
             if *count == 0 {
                 ready.push(*target);
             }
         }
     }
-    if visited == state.tracks.len() {
+    if visited == incoming.len() {
         return Ok(());
     }
     Err(CoreError::RoutingCycle)
 }
 
+/// Refuses a track that the group already feeds, because a member feeds its group. `track` and
+/// `group` must be in the project.
+pub fn can_join_group(
+    state: &ProjectState,
+    track: TrackId,
+    group: GroupId,
+) -> Result<(), CoreError> {
+    let channel = MixerChannel::Group(group);
+    if !channels_feeding(state, MixerChannel::Track(track)).contains(&channel) {
+        return Ok(());
+    }
+    let outputs_there = state.output_of(channel) == Some(MixerChannel::Track(track));
+    let mut sends = state.routing.sends.iter();
+    let verb = if outputs_there {
+        "outputs to"
+    } else if sends.any(|send| send.from == channel && send.to_bus == track) {
+        "sends to"
+    } else {
+        "feeds"
+    };
+    Err(CoreError::GroupLoop {
+        group: state.groups[&group].name.clone(),
+        verb,
+        track: state.tracks[&track].name.clone(),
+    })
+}
+
 /// The tracks that `from` may output or send to without making the signal flow in a circle, in
-/// track order. A track that already feeds `from`, directly or through other tracks, is left
+/// display order. A track that `from` is already fed by, directly or through others, is left
 /// out, and so is `from` itself, and so is every instrument track, which takes no signal.
 ///
 /// One list serves both uses: replacing `from`'s output changes only edges that leave `from`,
 /// and a path that leads back into `from` never uses those.
 #[must_use]
-pub fn routing_targets(state: &ProjectState, from: TrackId) -> Vec<TrackId> {
-    let feeders = tracks_feeding(state, from);
+pub fn routing_targets(state: &ProjectState, from: MixerChannel) -> Vec<TrackId> {
+    let feeders = channels_feeding(state, from);
     state
-        .track_order
-        .iter()
-        .copied()
-        .filter(|track| *track != from && !feeders.contains(track))
+        .tracks_in_order()
+        .into_iter()
+        .filter(|track| {
+            let channel = MixerChannel::Track(*track);
+            channel != from && !feeders.contains(&channel)
+        })
         .filter(|track| {
             state
                 .tracks
@@ -183,64 +287,59 @@ pub fn routing_targets(state: &ProjectState, from: TrackId) -> Vec<TrackId> {
         .collect()
 }
 
-/// The tracks that output or send to `bus`, in track order. A track that does both is listed
-/// once.
+/// The tracks and groups that output or send to `bus`, in display order, a group before its
+/// tracks. One that does both is listed once.
 #[must_use]
-pub fn bus_sources(state: &ProjectState, bus: TrackId) -> Vec<TrackId> {
-    state
-        .track_order
-        .iter()
-        .copied()
-        .filter(|track| feeds_directly(state, *track, bus))
-        .collect()
+pub fn bus_sources(state: &ProjectState, bus: TrackId) -> Vec<MixerChannel> {
+    let mut channels = Vec::new();
+    for item in &state.layout {
+        match item {
+            LayoutItem::Track(track) => channels.push(MixerChannel::Track(*track)),
+            LayoutItem::Group(id) => {
+                channels.push(MixerChannel::Group(*id));
+                let tracks = state.groups.get(id).map(|group| group.tracks.as_slice());
+                let tracks = tracks.into_iter().flatten();
+                channels.extend(tracks.map(|track| MixerChannel::Track(*track)));
+            }
+        }
+    }
+    channels.retain(|channel| feeds_directly(state, *channel, bus));
+    channels
 }
 
 /// The sends that leave `from`, in target order, so a list of them does not move when sends
 /// are added in another order.
 #[must_use]
-pub fn sends_from(state: &ProjectState, from: TrackId) -> Vec<&SendEdge> {
+pub fn sends_from(state: &ProjectState, from: MixerChannel) -> Vec<&SendEdge> {
     let mut sends: Vec<&SendEdge> = state
         .routing
         .sends
         .iter()
-        .filter(|send| send.from_track == from)
+        .filter(|send| send.from == from)
         .collect();
     sends.sort_by_key(|send| send.to_bus);
     sends
 }
 
-fn feeds_directly(state: &ProjectState, source: TrackId, destination: TrackId) -> bool {
-    let outputs_there = state
-        .tracks
-        .get(&source)
-        .is_some_and(|track| track.output == OutputTarget::Bus(destination));
-    let sends_there = state
-        .routing
-        .sends
-        .iter()
-        .any(|send| send.from_track == source && send.to_bus == destination);
-    outputs_there || sends_there
+fn feeds_directly(state: &ProjectState, source: MixerChannel, bus: TrackId) -> bool {
+    let output = match source {
+        MixerChannel::Track(id) => state.tracks.get(&id).map(|track| track.output),
+        MixerChannel::Group(id) => state.groups.get(&id).map(|group| group.output),
+    };
+    let mut sends = state.routing.sends.iter();
+    output == Some(OutputTarget::Bus(bus))
+        || sends.any(|send| send.from == source && send.to_bus == bus)
 }
 
-/// Every track whose signal reaches `target` through outputs and sends, however many tracks
-/// it passes through.
-fn tracks_feeding(state: &ProjectState, target: TrackId) -> BTreeSet<TrackId> {
+/// Every channel whose signal reaches `target`, however many it passes through.
+pub(crate) fn channels_feeding(
+    state: &ProjectState,
+    target: MixerChannel,
+) -> BTreeSet<MixerChannel> {
     // Built once, so the walk looks at every edge only once.
-    let outputs = state
-        .tracks
-        .iter()
-        .filter_map(|(id, track)| match track.output {
-            OutputTarget::Bus(bus) => Some((bus, *id)),
-            OutputTarget::Master => None,
-        });
-    let sends = state
-        .routing
-        .sends
-        .iter()
-        .map(|send| (send.to_bus, send.from_track));
-    let mut sources: BTreeMap<TrackId, Vec<TrackId>> = BTreeMap::new();
-    for (bus, source) in outputs.chain(sends) {
-        sources.entry(bus).or_default().push(source);
+    let mut sources: BTreeMap<MixerChannel, Vec<MixerChannel>> = BTreeMap::new();
+    for (from, to) in edges(state) {
+        sources.entry(to).or_default().push(from);
     }
 
     let mut feeders = BTreeSet::new();
@@ -257,7 +356,7 @@ fn tracks_feeding(state: &ProjectState, target: TrackId) -> BTreeSet<TrackId> {
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{DeviceId, DeviceInstance, DeviceKind, StockDevice, Track};
+    use daw_model::{DeviceId, DeviceInstance, DeviceKind, Group, StockDevice, Track};
 
     use super::*;
     use crate::integrity;
@@ -269,8 +368,8 @@ mod tests {
             let id = TrackId::new(state.allocate_id());
             state
                 .tracks
-                .insert(id, Track::new(format!("T{index}"), OutputTarget::Master));
-            state.track_order.push(id);
+                .insert(id, Track::new(format!("T{index}"), OutputTarget::Parent));
+            state.layout.push(LayoutItem::Track(id));
             tracks.push(id);
         }
         (state, tracks)
@@ -278,7 +377,7 @@ mod tests {
 
     fn add_send(state: &mut ProjectState, from: TrackId, to: TrackId) {
         state.routing.sends.push(SendEdge {
-            from_track: from,
+            from: MixerChannel::Track(from),
             to_bus: to,
             gain_db: 0.0,
             pre_fader: false,
@@ -289,7 +388,10 @@ mod tests {
     fn a_track_with_no_routing_may_go_to_every_other_track() {
         let (state, tracks) = project_with_tracks(3);
 
-        assert_eq!(routing_targets(&state, tracks[0]), [tracks[1], tracks[2]]);
+        assert_eq!(
+            routing_targets(&state, MixerChannel::Track(tracks[0])),
+            [tracks[1], tracks[2]]
+        );
     }
 
     #[test]
@@ -299,9 +401,9 @@ mod tests {
         state.tracks.get_mut(&a).unwrap().output = OutputTarget::Bus(b);
         state.tracks.get_mut(&b).unwrap().output = OutputTarget::Bus(c);
 
-        assert_eq!(routing_targets(&state, c), [d]);
-        assert_eq!(routing_targets(&state, b), [c, d]);
-        assert_eq!(routing_targets(&state, a), [b, c, d]);
+        assert_eq!(routing_targets(&state, MixerChannel::Track(c)), [d]);
+        assert_eq!(routing_targets(&state, MixerChannel::Track(b)), [c, d]);
+        assert_eq!(routing_targets(&state, MixerChannel::Track(a)), [b, c, d]);
     }
 
     #[test]
@@ -309,8 +411,14 @@ mod tests {
         let (mut state, tracks) = project_with_tracks(3);
         add_send(&mut state, tracks[0], tracks[1]);
 
-        assert_eq!(routing_targets(&state, tracks[1]), [tracks[2]]);
-        assert_eq!(bus_sources(&state, tracks[1]), [tracks[0]]);
+        assert_eq!(
+            routing_targets(&state, MixerChannel::Track(tracks[1])),
+            [tracks[2]]
+        );
+        assert_eq!(
+            bus_sources(&state, tracks[1]),
+            [MixerChannel::Track(tracks[0])]
+        );
     }
 
     #[test]
@@ -320,7 +428,8 @@ mod tests {
         state.tracks.get_mut(&tracks[1]).unwrap().output = OutputTarget::Bus(tracks[0]);
         add_send(&mut state, tracks[1], tracks[0]);
 
-        assert_eq!(bus_sources(&state, tracks[0]), [tracks[1], tracks[2]]);
+        let sources = [tracks[1], tracks[2]].map(MixerChannel::Track);
+        assert_eq!(bus_sources(&state, tracks[0]), sources);
         assert!(bus_sources(&state, tracks[1]).is_empty());
     }
 
@@ -357,6 +466,16 @@ mod tests {
     fn random_valid_routing(dice: &mut Dice) -> (ProjectState, Vec<TrackId>) {
         let (mut state, tracks) = project_with_tracks(6);
         make_instrument(&mut state, tracks[5]);
+        for members in [&tracks[0..2], &tracks[2..3]] {
+            let id = GroupId::new(state.allocate_id());
+            let mut group = Group::new(id.to_string());
+            group.tracks = members.to_vec();
+            state.layout.retain(
+                |item| !matches!(item, LayoutItem::Track(track) if members.contains(track)),
+            );
+            state.layout.push(LayoutItem::Group(id));
+            state.groups.insert(id, group);
+        }
         for _ in 0..8 {
             let from = tracks[dice.below(tracks.len())];
             let to = tracks[dice.below(tracks.len())];
@@ -379,7 +498,7 @@ mod tests {
         for _ in 0..200 {
             let (state, tracks) = random_valid_routing(&mut dice);
             for from in &tracks {
-                let targets = routing_targets(&state, *from);
+                let targets = routing_targets(&state, MixerChannel::Track(*from));
                 for to in tracks.iter().filter(|track| *track != from) {
                     let mut by_output = state.clone();
                     by_output.tracks.get_mut(from).unwrap().output = OutputTarget::Bus(*to);
@@ -389,11 +508,10 @@ mod tests {
                     let offered = targets.contains(to);
                     assert_eq!(integrity::check(&by_output).is_ok(), offered);
                     // An existing send cannot be added again, so it is not a valid new one.
-                    let already_sends = state
-                        .routing
-                        .sends
-                        .iter()
-                        .any(|send| send.from_track == *from && send.to_bus == *to);
+                    let already_sends =
+                        state.routing.sends.iter().any(|send| {
+                            send.from == MixerChannel::Track(*from) && send.to_bus == *to
+                        });
                     if !already_sends {
                         assert_eq!(integrity::check(&by_send).is_ok(), offered);
                     }

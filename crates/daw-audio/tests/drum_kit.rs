@@ -11,7 +11,7 @@ const FRAMES: usize = 512;
 /// A kit with one long pad, and a note held for a second.
 fn project() -> (TestProject, TrackId, DeviceId) {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = project.add_drum_kit(track, &[36], 48_000);
     project.place_midi(track, &[note(0, 1_920, 36)], &[], 0, 1_920);
     (project, track, device)

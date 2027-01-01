@@ -34,7 +34,17 @@ pub const CANVAS: Color = Color::from_rgb8(0x18, 0x19, 0x1B);
 pub const WINDOW: Color = Color::from_rgb8(0x1F, 0x20, 0x22);
 pub const PANEL: Color = Color::from_rgb8(0x29, 0x2A, 0x2D);
 pub const RAISED: Color = Color::from_rgb8(0x37, 0x39, 0x3D);
+/// A group's header, and the strip beside the headers of its tracks.
+pub const GROUP: Color = Color::from_rgb8(0x30, 0x31, 0x35);
+/// A group's row on the timeline.
+pub const GROUP_LANE: Color = Color::from_rgb8(0x1C, 0x1D, 0x1F);
+/// A count beside a name.
+pub const TEXT_FAINT: Color = Color::from_rgb8(0x6B, 0x6E, 0x74);
 pub const LINE: Color = Color::from_rgb8(0x3B, 0x3D, 0x41);
+/// The controls on a selected strip.
+pub const SELECTED_REST: Color = Color::from_rgb8(0x48, 0x4B, 0x50);
+/// The output of a grouped track that goes past its group.
+pub const AMBER: Color = Color::from_rgb8(0xE5, 0xA9, 0x4B);
 pub const SUBTLE_LINE: Color = Color::from_rgb8(0x26, 0x27, 0x2A);
 pub const TEXT: Color = Color::from_rgb8(0xF1, 0xF1, 0xF2);
 pub const TEXT_MUTED: Color = Color::from_rgb8(0xA6, 0xA8, 0xAD);
@@ -116,6 +126,7 @@ pub enum Icon {
     TriangleAlert,
     Trash,
     FolderOpen,
+    Folder,
     Plus,
     AudioWaveform,
     AudioLines,
@@ -156,6 +167,7 @@ impl Icon {
             Icon::TriangleAlert => '\u{e193}',
             Icon::Trash => '\u{e18e}',
             Icon::FolderOpen => '\u{e247}',
+            Icon::Folder => '\u{e0d7}',
             Icon::Plus => '\u{e13d}',
             Icon::AudioWaveform => '\u{e55b}',
             Icon::AudioLines => '\u{e55a}',
@@ -407,15 +419,15 @@ pub fn dock_tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Styl
 
 /// A row of the inspector's device chain: raised, with a light outline while its device is
 /// the selected one.
-pub fn chain_slot(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn chain_slot(selected: bool, rest: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let border_color = match (selected, status) {
             (true, _) => TEXT,
             (false, button::Status::Hovered | button::Status::Pressed) => LINE,
-            (false, _) => RAISED,
+            (false, _) => rest,
         };
         button::Style {
-            background: Some(Background::Color(RAISED)),
+            background: Some(Background::Color(rest)),
             text_color: TEXT,
             border: Border {
                 color: border_color,

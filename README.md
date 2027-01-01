@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.3.0). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.4.0). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -23,6 +23,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 
 - Two kinds of track: audio tracks for recordings and audio files, instrument tracks for MIDI clips played by an instrument.
 - Arrange clips on a timeline: import audio and `.mid` files, move, trim either edge, cut, loop, and draw clips with the pencil tool. Drag a box over clips on several tracks to move or delete them together. Drag a MIDI clip past its end and its notes repeat.
+- Track groups: select several tracks and group them, drag tracks in and out, fold a group, and mix it and put effects on it as one.
 - Sub-tracks: fold out extra rows under a track, each with its own mute and solo, that play through the track's devices. One menu entry moves overlapping clips onto rows of their own.
 - Record from the sound card with input monitoring.
 - Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with layered instruments or parallel effects unfolds into a strip for each chain.
@@ -43,7 +44,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 
 What's done and what's planned is in the [roadmap](docs/roadmap.md).
 
-Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 to 0.2.2 open in newer builds, which keep a copy of the original before first changing the file.
+Arc is still early, so expect each version to bring drastic and sometimes breaking changes. I will do my best to keep every new version backwards compatible, and the [changelog](CHANGELOG.md) lists what changed in each one. Projects saved by 0.1.0 to 0.3.0 open in newer builds, which keep a copy of the original before first changing the file.
 
 ## Install
 
@@ -103,6 +104,8 @@ arc -p MySong.arc chain add 5 drum-kit --part 2  # a second instrument in contai
 arc -p MySong.arc part move 7 2 3         # move clip 7's notes and controllers from part 2 to part 3
 arc -p MySong.arc sub-track add 1 --name Fills  # an extra row of clips under track 1
 arc -p MySong.arc sub-track spread 1      # give each overlapping clip its own row
+arc -p MySong.arc group add 1 2 --name Drums  # prints the group ID, say 9
+arc -p MySong.arc device insert group:9 eq  # one effect over the whole group
 arc -p MySong.arc export-midi 3 riff.mid --track 1  # one .mid track per part, named after track 1's instruments
 arc -p MySong.arc render --out mix.wav  # render the mix
 arc -p MySong.arc play                  # play through the sound card

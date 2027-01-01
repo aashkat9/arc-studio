@@ -17,6 +17,7 @@ use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, keyb
 
 use crate::app::{App, ClipFadeKind, Message};
 use crate::arrange_rows::{ArrangeRows, Lane, RowKind};
+use crate::groups::GroupMessage;
 use crate::layout::{LOOP_STRIP_HEIGHT, RULER_HEIGHT, TRACK_ROW_HEIGHT};
 use crate::library_drag::{DragMessage, TimelineDrop};
 use crate::theme;
@@ -344,10 +345,13 @@ impl Timeline<'_> {
     }
 
     fn empty_space_pressed(&self, position: Point, snap: Snap) -> Option<Action<Message>> {
+        let row = self.row_under(position.y).map(|row| self.rows.rows()[row]);
+        if let Some(RowKind::Group(group)) = row.map(|row| row.kind) {
+            let select = Message::Groups(GroupMessage::Select(group));
+            return Some(Action::publish(select).and_capture());
+        }
         // A folded track's empty space is its main row's.
-        let lane = self
-            .row_under(position.y)
-            .and_then(|row| self.rows.rows()[row].lane);
+        let lane = row.and_then(|row| row.lane);
         let Some(lane) = lane else {
             return Some(Action::publish(Message::SelectPlacement(None)).and_capture());
         };

@@ -28,8 +28,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use daw_model::{
-    ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, PluginFormat,
-    ProjectState, StockDevice, TrackId,
+    ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, LayoutItem,
+    PluginFormat, ProjectState, StockDevice, TrackId,
 };
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke};
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -396,6 +396,13 @@ fn devices_bar_items(app: &App) -> Element<'_, Message> {
             };
             items = items.push(count_key(accent_of(state, target), count, word));
         }
+        if let DeviceTarget::Group(group) = target
+            && let Some(found) = state.groups.get(&group)
+        {
+            let count = found.tracks.len();
+            let plural = if count == 1 { "" } else { "s" };
+            items = items.push(theme::label(format!("{count} track{plural}")));
+        }
         let effects = chain.len() - usize::from(generator.is_some());
         items = items.push(count_key(theme::EFFECT, effects, "effect"));
     }
@@ -417,14 +424,24 @@ fn count_key<'a>(color: iced::Color, count: usize, word: &str) -> Element<'a, Me
 
 /// The icon of the target and a picker over every track and the master.
 fn target_picker<'a>(app: &'a App, state: &'a ProjectState) -> Element<'a, Message> {
-    let mut choices: Vec<TargetChoice> = state
-        .track_order
-        .iter()
-        .map(|track| TargetChoice {
-            target: DeviceTarget::Track(*track),
-            name: state.tracks[track].name.clone(),
-        })
-        .collect();
+    let track_choice = |track: TrackId| TargetChoice {
+        target: DeviceTarget::Track(track),
+        name: state.tracks[&track].name.clone(),
+    };
+    let mut choices = Vec::new();
+    for item in &state.layout {
+        match *item {
+            LayoutItem::Track(track) => choices.push(track_choice(track)),
+            LayoutItem::Group(id) => {
+                let group = &state.groups[&id];
+                choices.push(TargetChoice {
+                    target: DeviceTarget::Group(id),
+                    name: group.name.clone(),
+                });
+                choices.extend(group.tracks.iter().copied().map(track_choice));
+            }
+        }
+    }
     choices.push(TargetChoice {
         target: DeviceTarget::Master,
         name: "Master".to_owned(),
@@ -437,6 +454,7 @@ fn target_picker<'a>(app: &'a App, state: &'a ProjectState) -> Element<'a, Messa
     let icon = match current.as_ref().map(|choice| choice.target) {
         Some(DeviceTarget::Track(track)) => Some(track_icon(state, track)),
         Some(DeviceTarget::Master) => Some(Icon::SlidersVertical),
+        Some(DeviceTarget::Group(_)) => Some(Icon::Folder),
         // The dock does not open a chain yet.
         Some(DeviceTarget::Chain(_)) | None => None,
     };
@@ -483,13 +501,13 @@ pub(crate) fn add_beside(state: &ProjectState, device: DeviceId) -> Option<DockM
     let is_container = matches!(state.devices.get(&device)?.kind, DeviceKind::Container(_));
     let around = match state.chain_owner(device)? {
         DeviceTarget::Chain(chain) => Some(state.container_of(chain)?),
-        DeviceTarget::Track(_) | DeviceTarget::Master => None,
+        DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => None,
     };
     let nested = match around {
         Some(_) if is_container => Some(device),
         Some(around) => match state.chain_owner(around)? {
             DeviceTarget::Chain(_) => Some(around),
-            DeviceTarget::Track(_) | DeviceTarget::Master => None,
+            DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => None,
         },
         None => None,
     };
@@ -715,6 +733,7 @@ fn accent_of(state: &ProjectState, target: DeviceTarget) -> iced::Color {
     match target {
         DeviceTarget::Track(track) => track_color(state, track),
         DeviceTarget::Master => theme::PLAY,
+        DeviceTarget::Group(_) => theme::TEXT_MUTED,
         DeviceTarget::Chain(chain) => chain_color(state, chain),
     }
 }

@@ -2,8 +2,8 @@ use std::fmt::Display;
 use std::io::{self, Write};
 
 use daw_model::{
-    Clip, DeviceCategory, DeviceId, DeviceKind, MidiClip, PartNumber, Placement, ProjectState,
-    TrackKind,
+    Clip, DeviceCategory, DeviceId, DeviceKind, GroupId, LayoutItem, MidiClip, PartNumber,
+    Placement, ProjectState, TrackId, TrackKind,
 };
 
 /// A short human-readable summary. `daw inspect --json` prints everything.
@@ -20,33 +20,11 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
         )?;
     }
 
-    writeln!(out, "tracks       {}", state.track_order.len())?;
-    for id in &state.track_order {
-        let track = &state.tracks[id];
-        writeln!(
-            out,
-            "  {id} {:?}  {} track, {} dB, pan {}{}{}, output {}",
-            track.name,
-            match track.kind {
-                TrackKind::Audio => "audio",
-                TrackKind::Instrument => "instrument",
-            },
-            track.gain_db,
-            track.pan,
-            flag(track.mute, ", muted"),
-            flag(track.solo, ", solo"),
-            track.output,
-        )?;
-        print_chain(out, state, "    ", &track.device_chain)?;
-        for sub_id in &track.sub_tracks {
-            let sub_track = &state.sub_tracks[sub_id];
-            let flags = match (sub_track.mute, sub_track.solo) {
-                (false, false) => "",
-                (true, false) => "  muted",
-                (false, true) => "  solo",
-                (true, true) => "  muted, solo",
-            };
-            writeln!(out, "    sub-track {sub_id} {:?}{flags}", sub_track.name)?;
+    writeln!(out, "tracks       {}", state.tracks.len())?;
+    for item in &state.layout {
+        match item {
+            LayoutItem::Track(id) => print_track(out, state, "  ", *id)?,
+            LayoutItem::Group(id) => print_group(out, state, *id)?,
         }
     }
     writeln!(
@@ -112,11 +90,70 @@ pub fn print_summary(out: &mut impl Write, state: &ProjectState) -> io::Result<(
     for send in &state.routing.sends {
         writeln!(
             out,
-            "  track {} -> track {}  {} dB{}",
-            send.from_track,
+            "  {} -> track {}  {} dB{}",
+            send.from,
             send.to_bus,
             send.gain_db,
             flag(send.pre_fader, ", pre-fader")
+        )?;
+    }
+    Ok(())
+}
+
+/// A group, then its effects and its tracks below it.
+fn print_group(out: &mut impl Write, state: &ProjectState, id: GroupId) -> io::Result<()> {
+    let group = &state.groups[&id];
+    writeln!(
+        out,
+        "  group {id} {:?}  {} dB, pan {}{}{}, output {}",
+        group.name,
+        group.gain_db,
+        group.pan,
+        flag(group.mute, ", muted"),
+        flag(group.solo, ", solo"),
+        group.output,
+    )?;
+    print_chain(out, state, "    ", &group.device_chain)?;
+    for track in &group.tracks {
+        print_track(out, state, "    ", *track)?;
+    }
+    Ok(())
+}
+
+fn print_track(
+    out: &mut impl Write,
+    state: &ProjectState,
+    indent: &str,
+    id: TrackId,
+) -> io::Result<()> {
+    let track = &state.tracks[&id];
+    writeln!(
+        out,
+        "{indent}{id} {:?}  {} track, {} dB, pan {}{}{}, output {}",
+        track.name,
+        match track.kind {
+            TrackKind::Audio => "audio",
+            TrackKind::Instrument => "instrument",
+        },
+        track.gain_db,
+        track.pan,
+        flag(track.mute, ", muted"),
+        flag(track.solo, ", solo"),
+        track.output,
+    )?;
+    print_chain(out, state, &format!("{indent}  "), &track.device_chain)?;
+    for sub_id in &track.sub_tracks {
+        let sub_track = &state.sub_tracks[sub_id];
+        let flags = match (sub_track.mute, sub_track.solo) {
+            (false, false) => "",
+            (true, false) => "  muted",
+            (false, true) => "  solo",
+            (true, true) => "  muted, solo",
+        };
+        writeln!(
+            out,
+            "{indent}  sub-track {sub_id} {:?}{flags}",
+            sub_track.name
         )?;
     }
     Ok(())

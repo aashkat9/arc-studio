@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChainId, DeviceId, NoteSupport, Tick, TrackId};
+use crate::{ChainId, DeviceId, GroupId, NoteSupport, Tick, TrackId};
 
 /// Frames per sound card buffer when nothing else is asked for.
 pub const DEFAULT_BUFFER_FRAMES: u32 = 128;
@@ -175,6 +175,8 @@ pub struct Telemetry {
     pub health: HealthTelemetry,
     /// The level of each track.
     pub tracks: BTreeMap<TrackId, MeterLevel>,
+    /// The level of each group.
+    pub groups: BTreeMap<GroupId, MeterLevel>,
     /// The level of each chain, after its fader. A chain in a bypassed container has none.
     pub chains: BTreeMap<ChainId, MeterLevel>,
     /// The level of the master.

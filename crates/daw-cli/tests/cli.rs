@@ -359,6 +359,40 @@ fn a_batch_script_can_refer_to_what_earlier_entries_created() {
 }
 
 #[test]
+fn a_batch_script_can_add_a_group_with_an_effect_and_a_send() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let gain = serde_json::json!({"stock": {"gain": {
+        "gain_db": -3.0, "pan": 0.0, "invert_left": false, "invert_right": false, "mute": false
+    }}});
+    let script = write_script(
+        &dir,
+        &serde_json::json!([
+            {"cmd": "track_add", "name": "Kick", "bind": "$kick"},
+            {"cmd": "track_add", "name": "Reverb", "bind": "$reverb"},
+            {"cmd": "group_add", "name": "Drums", "tracks": ["$kick"], "bind": "$g"},
+            {"cmd": "device_insert", "target": {"group": "$g"}, "device": gain, "bind": "$gain"},
+            {"cmd": "routing_add_send", "from": {"group": "$g"}, "to_bus": "$reverb"},
+        ]),
+    );
+
+    let printed = bound_ids(&ok(&project_file, &["batch", &script]));
+
+    let project = inspect_json(&project_file);
+    let group = &project["groups"][&printed["$g"]];
+    assert_eq!(group["tracks"][0].to_string(), printed["$kick"]);
+    assert_eq!(group["device_chain"][0].to_string(), printed["$gain"]);
+    let send = &project["routing"]["sends"][0];
+    assert_eq!(send["from"]["group"].to_string(), printed["$g"]);
+    assert_eq!(send["to_bus"].to_string(), printed["$reverb"]);
+    let text = ok(&project_file, &["inspect"]);
+    assert!(
+        text.contains(&format!("group {} -> track", printed["$g"])),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_batch_script_can_write_a_midi_clip() {
     let dir = TempDir::new().unwrap();
     let project_file = new_project_file(&dir);
@@ -485,7 +519,7 @@ fn leave_unsaved_autosave(project_file: &Path) {
     session
         .apply(EditCommand::TrackAdd {
             name: "Unsaved".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap();
@@ -1530,6 +1564,73 @@ fn sub_tracks_are_edited_one_command_at_a_time() {
     ok(&project_file, &["sub-track", "remove", &first]);
     let project = inspect_json(&project_file);
     assert_eq!(rows(&project), json!([number(&second)]));
+}
+
+#[test]
+fn groups_are_made_edited_routed_and_listed() {
+    let dir = TempDir::new().unwrap();
+    let project_file = new_project_file(&dir);
+    let add = |args: &[&str]| ok(&project_file, args);
+    let kick = add(&["track", "add", "--name", "Kick"]);
+    let snare = add(&["track", "add", "--name", "Snare"]);
+    let hat = add(&["track", "add", "--name", "Hat"]);
+    let verb = add(&["track", "add", "--name", "Verb"]);
+    let number = |id: &str| id.parse::<u64>().unwrap();
+
+    let kit = add(&["group", "add", &kick, &snare, "--name", "Kit"]);
+    let empty = add(&["group", "add"]);
+    add(&["group", "move", &empty, "0"]);
+    add(&["group", "rename", &empty, "Spare"]);
+    add(&["group", "mixer", &kit, "--gain-db", "-3", "--pan", "0.5"]);
+    add(&["group", "mixer", &kit, "--mute", "true", "--solo", "true"]);
+    add(&["group", "output", &kit, &verb]);
+    add(&["group", "output", &kit, "parent"]);
+    add(&["track", "move", &hat, "0", "--group", &kit]);
+    let target = format!("group:{kit}");
+    add(&["send", "add", &target, &verb]);
+    add(&["send", "set", &target, &verb, "--gain-db", "-6"]);
+    let effect = add(&["device", "insert", &target, "gain"]);
+
+    let project = inspect_json(&project_file);
+    let found = &project["groups"][&kit];
+    assert_eq!(
+        found["tracks"],
+        json!([number(&hat), number(&kick), number(&snare)])
+    );
+    assert_eq!(found["gain_db"], json!(-3.0));
+    assert_eq!(found["device_chain"], json!([number(&effect)]));
+    assert_eq!(project["groups"][&empty]["name"], "Spare");
+
+    let refused = failure_text(
+        &project_file,
+        &["track", "move", &verb, "0", "--group", &kit],
+    );
+    assert!(
+        refused.contains("Kit sends to Verb, so Verb cannot be in Kit"),
+        "{refused}"
+    );
+
+    let summary = add(&["inspect"]);
+    let tree = format!(
+        "  group {empty} \"Spare\"  0 dB, pan 0, output parent\n  \
+         group {kit} \"Kit\"  -3 dB, pan 0.5, muted, solo, output parent\n    \
+         device {effect} \"Gain\"\n    \
+         {hat} \"Hat\"  audio track, 0 dB, pan 0, output parent\n    \
+         {kick} \"Kick\""
+    );
+    assert!(summary.contains(&tree), "{summary}");
+    assert!(
+        summary.contains(&format!("group {kit} -> track {verb}  -6 dB")),
+        "{summary}"
+    );
+
+    add(&["send", "remove", &target, &verb]);
+    // Without --group a grouped track goes back to the top level.
+    add(&["track", "move", &hat, "0"]);
+    add(&["group", "remove", &kit]);
+    let project = inspect_json(&project_file);
+    assert!(project["groups"].get(&kit).is_none());
+    assert!(project["tracks"].get(&kick).is_some(), "the tracks stay");
 }
 
 #[test]

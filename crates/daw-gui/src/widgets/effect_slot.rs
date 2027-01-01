@@ -15,6 +15,7 @@ pub fn effect_slot<'a, Message: Clone + 'a>(
     selected: bool,
     width: f32,
     edge: Color,
+    rest: Color,
     on_press: Message,
 ) -> Element<'a, Message> {
     let dot_color = if bypassed { theme::LINE } else { theme::PLAY };
@@ -41,7 +42,7 @@ pub fn effect_slot<'a, Message: Clone + 'a>(
         .padding([0, 4])
         .width(width)
         .height(SLOT_HEIGHT)
-        .style(theme::chain_slot(selected))
+        .style(theme::chain_slot(selected, rest))
         .on_press(on_press)
         .into()
 }

@@ -2,10 +2,13 @@
 
 use super::clamp;
 use super::device::forget_device;
+use super::group::group_mut;
 use super::track_mut;
 use crate::error::{CoreError, EntityKind};
+use crate::integrity::routing::can_join_group;
 use daw_model::{
-    GAIN_DB_RANGE, OutputTarget, PAN_RANGE, PlacementId, ProjectState, SendEdge, Track, TrackId,
+    GAIN_DB_RANGE, GroupId, LayoutItem, MixerChannel, OutputTarget, PAN_RANGE, PlacementId,
+    ProjectState, SendEdge, Track, TrackId,
 };
 
 /// Changes the values that are given and leaves the rest.
@@ -33,19 +36,16 @@ pub(super) fn set_track_mixer(
 
 pub(super) fn remove_send(
     state: &mut ProjectState,
-    from: TrackId,
+    from: MixerChannel,
     to: TrackId,
 ) -> Result<(), CoreError> {
     let before = state.routing.sends.len();
     state
         .routing
         .sends
-        .retain(|send| !(send.from_track == from && send.to_bus == to));
+        .retain(|send| !(send.from == from && send.to_bus == to));
     if state.routing.sends.len() == before {
-        return Err(CoreError::SendNotFound {
-            from: from.get(),
-            to: to.get(),
-        });
+        return Err(CoreError::SendNotFound { from, to: to.get() });
     }
     Ok(())
 }
@@ -54,15 +54,22 @@ pub(super) fn remove_track(state: &mut ProjectState, id: TrackId) -> Result<(), 
     if !state.tracks.contains_key(&id) {
         return Err(CoreError::not_found(EntityKind::Track, id.get()));
     }
-    // Tracks that output to the bus fall back to Master, so deleting it never fails.
+    // Whatever outputs to the bus falls back to its parent, so deleting it never fails.
     for (_, track) in state.tracks.iter_mut() {
         if track.output == OutputTarget::Bus(id) {
-            track.output = OutputTarget::Master;
+            track.output = OutputTarget::Parent;
         }
     }
 
+    for (_, group) in state.groups.iter_mut() {
+        if group.output == OutputTarget::Bus(id) {
+            group.output = OutputTarget::Parent;
+        }
+        group.tracks.retain(|track| *track != id);
+    }
+
     let removed = state.tracks.remove(&id).expect("checked above");
-    state.track_order.retain(|track| *track != id);
+    state.layout.retain(|item| *item != LayoutItem::Track(id));
     let orphaned: Vec<PlacementId> = state
         .placements
         .iter()
@@ -78,7 +85,7 @@ pub(super) fn remove_track(state: &mut ProjectState, id: TrackId) -> Result<(), 
     state
         .routing
         .sends
-        .retain(|send| send.from_track != id && send.to_bus != id);
+        .retain(|send| send.from != MixerChannel::Track(id) && send.to_bus != id);
     state.routing.sidechains.retain(|tap| tap.from_track != id);
     for device in removed.device_chain {
         forget_device(state, device);
@@ -86,47 +93,79 @@ pub(super) fn remove_track(state: &mut ProjectState, id: TrackId) -> Result<(), 
     Ok(())
 }
 
+/// `index` counts the top-level items without `group`, else that group's tracks. Everything
+/// is checked before anything changes.
 pub(super) fn move_track(
     state: &mut ProjectState,
     id: TrackId,
     index: usize,
+    group: Option<GroupId>,
 ) -> Result<(), CoreError> {
-    let len = state.track_order.len();
-    if index >= len {
-        return Err(CoreError::IndexOutOfRange { index, len });
+    track_mut(state, id)?;
+    let current = state.group_of(id);
+    let len = match group {
+        Some(group) => group_mut(state, group)?.tracks.len(),
+        None => state.layout.len(),
+    };
+    let max = if group == current {
+        len.saturating_sub(1)
+    } else {
+        len
+    };
+    if index > max {
+        return Err(CoreError::IndexOutOfRange {
+            index,
+            len: max + 1,
+        });
     }
-    let position = state
-        .track_order
-        .iter()
-        .position(|track| *track == id)
-        .ok_or_else(|| CoreError::not_found(EntityKind::Track, id.get()))?;
-    state.track_order.remove(position);
-    state.track_order.insert(index, id);
+    if let Some(group) = group
+        && current != Some(group)
+    {
+        can_join_group(state, id, group)?;
+    }
+
+    match current {
+        Some(current) => group_mut(state, current)?
+            .tracks
+            .retain(|track| *track != id),
+        None => state.layout.retain(|item| *item != LayoutItem::Track(id)),
+    }
+    match group {
+        Some(group) => group_mut(state, group)?.tracks.insert(index, id),
+        None => state.layout.insert(index, LayoutItem::Track(id)),
+    }
     Ok(())
 }
 
 pub(super) fn add_send(
     state: &mut ProjectState,
-    from_track: TrackId,
+    from: MixerChannel,
     to_bus: TrackId,
     gain_db: f32,
     pre_fader: bool,
 ) -> Result<(), CoreError> {
-    track_mut(state, from_track)?;
+    match from {
+        MixerChannel::Track(track) => {
+            track_mut(state, track)?;
+        }
+        MixerChannel::Group(group) => {
+            group_mut(state, group)?;
+        }
+    }
     track_mut(state, to_bus)?;
     let exists = state
         .routing
         .sends
         .iter()
-        .any(|send| send.from_track == from_track && send.to_bus == to_bus);
+        .any(|send| send.from == from && send.to_bus == to_bus);
     if exists {
         return Err(CoreError::DuplicateSend {
-            from: from_track.get(),
+            from,
             to: to_bus.get(),
         });
     }
     state.routing.sends.push(SendEdge {
-        from_track,
+        from,
         to_bus,
         gain_db: clamp("gain_db", gain_db, GAIN_DB_RANGE)?,
         pre_fader,
@@ -137,7 +176,7 @@ pub(super) fn add_send(
 /// Validates before it writes, so a live drag that fails leaves the send as it was.
 pub(super) fn set_send(
     state: &mut ProjectState,
-    from_track: TrackId,
+    from: MixerChannel,
     to_bus: TrackId,
     gain_db: Option<f32>,
     pre_fader: Option<bool>,
@@ -149,9 +188,9 @@ pub(super) fn set_send(
         .routing
         .sends
         .iter_mut()
-        .find(|send| send.from_track == from_track && send.to_bus == to_bus)
+        .find(|send| send.from == from && send.to_bus == to_bus)
         .ok_or(CoreError::SendNotFound {
-            from: from_track.get(),
+            from,
             to: to_bus.get(),
         })?;
     if let Some(value) = gain_db {

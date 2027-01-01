@@ -1,6 +1,6 @@
 {
-  "schema_version": 15,
-  "next_id": 26,
+  "schema_version": 16,
+  "next_id": 28,
   "project_sample_rate": 48000,
   "tempo_map": {
     "0": 120.0
@@ -312,6 +312,22 @@
           }
         }
       }
+    },
+    "27": {
+      "id": 27,
+      "name": "Gain",
+      "bypassed": false,
+      "kind": {
+        "stock": {
+          "gain": {
+            "gain_db": -3.0,
+            "pan": 0.0,
+            "invert_left": false,
+            "invert_right": false,
+            "mute": false
+          }
+        }
+      }
     }
   },
   "chains": {
@@ -375,7 +391,7 @@
       "device_chain": [
         8
       ],
-      "output": "master"
+      "output": "parent"
     },
     "3": {
       "name": "Bus",
@@ -385,7 +401,7 @@
       "mute": false,
       "solo": false,
       "device_chain": [],
-      "output": "master"
+      "output": "parent"
     },
     "16": {
       "name": "Keys",
@@ -397,7 +413,7 @@
       "device_chain": [
         18
       ],
-      "output": "master"
+      "output": "parent"
     }
   },
   "sub_tracks": {
@@ -407,11 +423,35 @@
       "solo": false
     }
   },
-  "track_order": [
-    1,
-    2,
-    3,
-    16
+  "groups": {
+    "26": {
+      "name": "Group 1",
+      "gain_db": -2.0,
+      "pan": -0.25,
+      "mute": false,
+      "solo": true,
+      "device_chain": [
+        27
+      ],
+      "output": "parent",
+      "tracks": [
+        2
+      ]
+    }
+  },
+  "layout": [
+    {
+      "track": 1
+    },
+    {
+      "group": 26
+    },
+    {
+      "track": 3
+    },
+    {
+      "track": 16
+    }
   ],
   "master": {
     "gain_db": -1.0,
@@ -423,10 +463,20 @@
   "routing": {
     "sends": [
       {
-        "from_track": 2,
+        "from": {
+          "track": 2
+        },
         "to_bus": 3,
         "gain_db": -6.0,
         "pre_fader": true
+      },
+      {
+        "from": {
+          "group": 26
+        },
+        "to_bus": 3,
+        "gain_db": -12.0,
+        "pre_fader": false
       }
     ],
     "sidechains": []

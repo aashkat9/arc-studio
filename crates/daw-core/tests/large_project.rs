@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use daw_core::{ProcessKind, Session};
 use daw_model::{
-    ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, OutputTarget, ParamId,
-    ParametricEqParams, PlacementId, StockDevice, Tick, TrackId,
+    ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, MixerChannel, OutputTarget,
+    ParamId, ParametricEqParams, PlacementId, StockDevice, Tick, TrackId,
 };
 use tempfile::TempDir;
 
@@ -48,7 +48,7 @@ fn build_large_project(session: &mut Session) -> DeviceId {
             session,
             EditCommand::TrackAdd {
                 name: format!("Track {index}"),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: Default::default(),
             },
         ));
@@ -86,7 +86,7 @@ fn build_large_project(session: &mut Session) -> DeviceId {
     for index in 0..SENDS {
         session
             .apply(EditCommand::RoutingAddSend {
-                from_track: tracks[index],
+                from: MixerChannel::Track(tracks[index]),
                 to_bus: tracks[TRACKS - 1 - index],
                 gain_db: -12.0,
                 pre_fader: false,
@@ -143,7 +143,7 @@ fn one_edit_on_a_large_project_fits_inside_a_60_hz_frame() {
             &mut session,
             EditCommand::TrackAdd {
                 name: format!("Extra {index}"),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: Default::default(),
             },
         );

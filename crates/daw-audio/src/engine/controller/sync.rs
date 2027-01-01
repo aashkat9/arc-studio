@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use daw_dsp::{AudioProcessor, create_processor};
 use daw_model::{
-    ChainId, DeviceId, NoteSupport, ParamId, ProjectState, StockDevice, TempoMap, TrackId,
+    ChainId, DeviceId, GroupId, NoteSupport, ParamId, ProjectState, StockDevice, TempoMap, TrackId,
     set_param,
 };
 use rtrb::{Consumer, RingBuffer};
@@ -267,6 +267,22 @@ impl EngineController {
         }
         let command = EngineCommand::SetTrackMixer {
             track,
+            gain_db,
+            pan,
+        };
+        if self.commands.push(command).is_err() {
+            self.needs_resync = true;
+        }
+    }
+
+    /// Moves a group's fader and pan now, like [`EngineController::set_track_mixer`].
+    pub fn set_group_mixer(&mut self, group: GroupId, gain_db: f32, pan: f32) {
+        if !self.committed.layout.groups.contains_key(&group) {
+            self.needs_resync = true;
+            return;
+        }
+        let command = EngineCommand::SetGroupMixer {
+            group,
             gain_db,
             pan,
         };

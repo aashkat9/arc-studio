@@ -39,7 +39,7 @@ fn rig() -> Rig {
             &mut session,
             EditCommand::TrackAdd {
                 name: name.to_owned(),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: TrackKind::Audio,
             },
         ))

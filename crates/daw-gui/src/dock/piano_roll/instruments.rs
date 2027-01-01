@@ -1020,7 +1020,7 @@ mod tests {
         let mut app = app_with_project(dir);
         let (container, _) = wrap(&mut app);
         add_chain(&mut app, container, "Sub", Some(part("2")), Some(synth()));
-        let track = *state(&app).track_order.last().unwrap();
+        let track = *state(&app).tracks_in_order().last().unwrap();
         let (_, clip) = add_clip(&mut app, track);
         for (number, pitch) in [("1", 60), ("2", 48)] {
             note(&mut app, clip, number, pitch);
@@ -1117,7 +1117,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         let (container, first) = wrap(&mut app);
-        let track = *state(&app).track_order.last().unwrap();
+        let track = *state(&app).tracks_in_order().last().unwrap();
         add_chain(&mut app, container, "Bass", Some(part("5")), Some(synth()));
         let sub = add_chain(&mut app, container, "Sub", Some(part("5")), Some(synth()));
         edit(

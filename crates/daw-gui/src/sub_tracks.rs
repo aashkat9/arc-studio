@@ -28,7 +28,11 @@ impl App {
         self.session
             .as_ref()
             .map_or_else(ArrangeRows::default, |session| {
-                ArrangeRows::new(session.state(), &self.view.folded_tracks)
+                ArrangeRows::new(
+                    session.state(),
+                    &self.view.folded_tracks,
+                    &self.view.folded_groups,
+                )
             })
     }
 
@@ -38,7 +42,10 @@ impl App {
             SubTrackMessage::Select(sub_track) => self.select_sub_track(sub_track),
             SubTrackMessage::OpenTrackMenu(track) => {
                 self.select_placement(None);
-                self.select_track(track);
+                // On one of several it keeps them all.
+                if !self.view.selected_tracks.contains(&track) {
+                    self.select_track(track);
+                }
                 self.open_header_menu(MenuSubject::Track(track));
             }
             SubTrackMessage::OpenMenu(sub_track) => {
@@ -228,7 +235,7 @@ mod tests {
     fn add_track(app: &mut App) -> TrackId {
         let command = EditCommand::TrackAdd {
             name: "One".to_owned(),
-            output: daw_model::OutputTarget::Master,
+            output: daw_model::OutputTarget::Parent,
             kind: TrackKind::Audio,
         };
         TrackId::new(edit(app, command).unwrap())

@@ -50,7 +50,7 @@ fn rig() -> Rig {
         &mut session,
         EditCommand::TrackAdd {
             name: "Tone".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         },
     ));
@@ -320,7 +320,7 @@ fn recording_rig() -> RecordingRig {
         &mut session,
         EditCommand::TrackAdd {
             name: "Vocals".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         },
     ));
@@ -628,7 +628,7 @@ fn replacing_the_generator_leaves_no_hung_note() {
         &mut rig.session,
         EditCommand::TrackAdd {
             name: "Keys".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         },
     ));
@@ -708,7 +708,7 @@ fn a_project_with_both_kinds_of_container_plays() {
         &mut rig.session,
         EditCommand::TrackAdd {
             name: "Keys".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         },
     ));

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use daw_model::{
     ChainId, Container, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, MAX_CONTAINER_DEPTH,
-    PartNumber, ProjectState, TrackId,
+    MixerChannel, PartNumber, ProjectState,
 };
 
 use super::mirror::{PluginValues, Plugins, PoolDevice, stored_values};
@@ -17,11 +17,12 @@ use super::slots::Wanted;
 use crate::error::EngineError;
 use crate::graph::{NodeKey, NodeOwner};
 
-/// What becomes one node: the devices of a track, chain or the master up to its next container.
+/// What becomes one node: the devices of a track, group, chain or the master up to its next
+/// container.
 pub(super) struct Piece {
     pub(super) key: NodeKey,
-    /// The track it is on, however deep in containers, or `None` on the master.
-    pub(super) track: Option<TrackId>,
+    /// The track or group it is on, however deep in containers, or `None` on the master.
+    pub(super) channel: Option<MixerChannel>,
     /// The devices that run.
     pub(super) devices: Vec<DeviceId>,
     /// The parts of the track's clips that its devices get notes from.
@@ -51,7 +52,7 @@ impl Pieces {
                 owner: place.owner,
                 after,
             },
-            track: place.track,
+            channel: place.channel,
             devices: Vec::new(),
             parts: Rc::clone(&place.parts),
             chains_play: place.chains_play,
@@ -69,10 +70,10 @@ impl Pieces {
     }
 }
 
-/// Splits the tracks, in the order given, and then the master.
+/// Splits the tracks and groups, in the order given, and then the master.
 pub(super) fn split_into_pieces(
     state: &ProjectState,
-    track_ids: &[TrackId],
+    channels: &[MixerChannel],
     plugins: &Plugins,
 ) -> Result<Pieces, EngineError> {
     let mut splitter = Splitter {
@@ -80,20 +81,28 @@ pub(super) fn split_into_pieces(
         plugins,
         pieces: Pieces::default(),
     };
-    for track_id in track_ids {
+    for &channel in channels {
+        // A group's place has no parts, so its effects get no notes.
+        let (devices, parts) = match channel {
+            MixerChannel::Track(id) => (
+                &state.tracks[&id].device_chain,
+                // An effect after an instrument container gets every part a chain plays.
+                state.parts_played(id).into_iter().collect(),
+            ),
+            MixerChannel::Group(id) => (&state.groups[&id].device_chain, BTreeSet::new()),
+        };
         let place = Place {
-            owner: NodeOwner::Track(*track_id),
-            track: Some(*track_id),
-            // An effect after an instrument container gets every part a chain plays.
-            parts: Rc::new(state.parts_played(*track_id).into_iter().collect()),
+            owner: channel.into(),
+            channel: Some(channel),
+            parts: Rc::new(parts),
             chains_play: true,
             depth: 0,
         };
-        splitter.split(&place, &state.tracks[track_id].device_chain)?;
+        splitter.split(&place, devices)?;
     }
     let master = Place {
         owner: NodeOwner::Master,
-        track: None,
+        channel: None,
         parts: Rc::default(),
         chains_play: true,
         depth: 0,
@@ -105,7 +114,7 @@ pub(super) fn split_into_pieces(
 /// The device chain being split, and where it is.
 struct Place {
     owner: NodeOwner,
-    track: Option<TrackId>,
+    channel: Option<MixerChannel>,
     parts: Rc<BTreeSet<PartNumber>>,
     chains_play: bool,
     /// How many containers are around it.
@@ -161,7 +170,7 @@ impl Splitter<'_> {
             let owner = NodeOwner::Chain(chain_id);
             let inside = Place {
                 owner,
-                track: place.track,
+                channel: place.channel,
                 // Only the chains of a track's own instrument container have a part.
                 parts: match chain.part {
                     Some(part) => Rc::new(BTreeSet::from([part])),

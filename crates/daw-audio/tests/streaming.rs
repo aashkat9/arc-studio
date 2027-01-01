@@ -26,7 +26,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let mut project = TestProject::new();
-        let track = project.add_track(OutputTarget::Master);
+        let track = project.add_track(OutputTarget::Parent);
         let samples = sine_audio(440.0, 0.5, SONG_FRAMES, SAMPLE_RATE);
         project.place_audio(
             track,

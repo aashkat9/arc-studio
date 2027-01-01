@@ -7,9 +7,9 @@ use daw_core::{Peaks, ProcessKind, Session};
 use daw_model::brand::APP_NAME;
 use daw_model::{
     AssetId, AudioEvent, AudioOutputSettings, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
-    EditCommand, EditorState, ExternalDeviceStatus, PartNumber, PlacementId, PluginCatalog,
-    ProjectState, RuntimeAction, SubTrackId, Telemetry, Tick, TickRange, TrackId, TrackKind,
-    bar_beat_sixteenth, bar_start,
+    EditCommand, EditorState, ExternalDeviceStatus, GroupId, PartNumber, PlacementId,
+    PluginCatalog, ProjectState, RuntimeAction, SubTrackId, Telemetry, Tick, TickRange, TrackId,
+    TrackKind, bar_beat_sixteenth, bar_start,
 };
 use iced::keyboard::{
     self, Key, Modifiers,
@@ -34,6 +34,7 @@ use crate::dock::{
     PianoRollState, PluginPopup, generator_picker, plugin_popup, scroll_into_view,
     selected_device_slot,
 };
+use crate::groups::GroupMessage;
 use crate::layout;
 use crate::library_drag::{self, DragMessage};
 use crate::menus;
@@ -41,6 +42,7 @@ use crate::meter_ballistics::StereoMeter;
 use crate::sub_tracks::SubTrackMessage;
 use crate::timeline_math::{EXIT_SECONDS, Snap, SnapSetting, Viewport};
 use crate::toolbar::Tool;
+use crate::track_drag::{self, TrackDrag};
 use crate::typing_keyboard::{TypingKeyboard, typing_key};
 use crate::{
     control_bar, dock, inspector, menu_bar, prefs, save, theme, timeline, toolbar, tracks,
@@ -109,6 +111,13 @@ pub(crate) struct Toast {
     icon: theme::Icon,
     /// For a deletion: the project right after it, which the message's Undo button checks.
     undo: Option<Box<ProjectState>>,
+}
+
+#[cfg(test)]
+impl Toast {
+    pub(crate) fn offers_undo(&self) -> bool {
+        self.undo.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,9 +226,16 @@ pub enum Message {
     /// Dragging out of the library.
     Drag(DragMessage),
     ToggleInspector,
-    ReorderStart(TrackId),
-    ReorderMove(f32),
+    /// A press on a track's or a group's header, which a drag can follow.
+    ReorderStart(RowKind),
+    /// The pointer over the header list, from its top left.
+    ReorderMove(iced::Point),
+    /// The pointer left the header list: a release now drops nothing.
+    ReorderLeave,
     ReorderEnd,
+    /// The keys held, for Ctrl and Shift clicks on headers.
+    ModifiersChanged(Modifiers),
+    Groups(GroupMessage),
     SubTracks(SubTrackMessage),
     WindowResized(iced::Size),
     Save,
@@ -302,6 +318,7 @@ fn opens_context_menu(message: &Message) -> bool {
         Message::SubTracks(SubTrackMessage::OpenTrackMenu(_) | SubTrackMessage::OpenMenu(_)) => {
             true
         }
+        Message::Groups(GroupMessage::OpenMenu(_)) => true,
         // The notes are those of another clip, which is switched to first.
         Message::PianoRoll(PianoRollMessage::On { then, .. }) => {
             matches!(**then, PianoRollMessage::OpenNoteMenu { .. })
@@ -340,8 +357,18 @@ pub struct ViewState {
     /// bar even if playback has moved on by the time Enter is pressed.
     pub tempo_edit_playhead: Option<Tick>,
     pub signature_edit_playhead: Option<Tick>,
-    /// The track whose header is being dragged to a new place.
-    pub reordering: Option<TrackId>,
+    /// The header being pressed or dragged to a new place.
+    pub track_drag: Option<TrackDrag>,
+    /// Every selected track when there are several, `selected_track` among them. Else empty.
+    pub selected_tracks: BTreeSet<TrackId>,
+    /// Where a Shift+click range starts.
+    pub select_anchor: Option<TrackId>,
+    /// Set instead of `selected_track`.
+    pub selected_group: Option<GroupId>,
+    /// The keys held now.
+    pub modifiers: Modifiers,
+    /// Groups showing one row in place of their tracks.
+    pub folded_groups: HashSet<GroupId>,
     pub dock_tab: DockTab,
     /// Only the dock bar shows. Choosing a tab opens the dock again.
     pub dock_collapsed: bool,
@@ -396,6 +423,7 @@ pub struct ViewState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MeterKey {
     Track(TrackId),
+    Group(GroupId),
     /// A container, whose card shows its level.
     Container(DeviceId),
     /// A chain, whose row and strip show its level.
@@ -839,9 +867,29 @@ impl App {
         if self.dialog.is_some() && !message.passes_through_dialog() {
             return Task::none();
         }
+        // Held keys change nothing until a click, and one let go behind a dialog must be heard.
+        if let Message::ModifiersChanged(modifiers) = message {
+            self.view.modifiers = modifiers;
+            return Task::none();
+        }
         // Following the pointer changes nothing on screen.
         if let Message::HeaderPointer(point) = message {
             self.view.header_pointer = point;
+            return Task::none();
+        }
+        // The header list reports these all the time, also as a menu opens over it, which must
+        // stay open.
+        if let Message::ReorderMove(point) = message {
+            if let Some(drag) = self.view.track_drag.as_mut() {
+                drag.move_to(point);
+            }
+            return Task::none();
+        }
+        if let Message::ReorderLeave = message {
+            if let Some(drag) = self.view.track_drag.as_mut() {
+                drag.at = None;
+                drag.collapse = None;
+            }
             return Task::none();
         }
         if let Message::Instrument(InstrumentMessage::Pointer(point)) = message {
@@ -1016,11 +1064,14 @@ impl App {
                 self.browser.new_folder = None;
                 self.cancel_text_edits();
                 self.view.device_drag = None;
+                self.view.track_drag = None;
             }
             Message::ToggleInspector => self.view.inspector_open = !self.view.inspector_open,
-            Message::ReorderStart(track) => self.start_reorder(track),
-            Message::ReorderMove(y) => self.reorder_to(y),
-            Message::ReorderEnd => self.end_reorder(),
+            Message::ReorderStart(row) => self.press_header(row),
+            Message::ReorderEnd => self.drop_tracks(),
+            Message::Groups(message) => self.group_message(message),
+            // `update` takes these before this.
+            Message::ModifiersChanged(_) | Message::ReorderMove(_) | Message::ReorderLeave => {}
             Message::SubTracks(message) => self.sub_track_message(message),
             Message::WindowResized(size) => self.view.window_size = size,
             Message::Save => return self.save_message(),
@@ -1130,11 +1181,12 @@ impl App {
         let state = session.state();
         self.meters.retain(|key, _| match key {
             MeterKey::Track(track) => state.tracks.contains_key(track),
+            MeterKey::Group(group) => state.groups.contains_key(group),
             MeterKey::Container(device) => state.devices.contains_key(device),
             MeterKey::Chain(chain) => state.chains.contains_key(chain),
             MeterKey::Master => true,
         });
-        for track in &state.track_order {
+        for track in &state.tracks_in_order() {
             let level = self
                 .telemetry
                 .as_ref()
@@ -1145,6 +1197,20 @@ impl App {
                 .entry(MeterKey::Track(*track))
                 .or_default()
                 .update(level.left, level.right, level.rms, seconds);
+        }
+        for id in state.groups.keys() {
+            let level = self
+                .telemetry
+                .as_ref()
+                .and_then(|telemetry| telemetry.groups.get(id))
+                .copied()
+                .unwrap_or_default();
+            self.meters.entry(MeterKey::Group(*id)).or_default().update(
+                level.left,
+                level.right,
+                level.rms,
+                seconds,
+            );
         }
         for (id, device) in &state.devices {
             if !matches!(device.kind, DeviceKind::Container(_)) {
@@ -1466,6 +1532,17 @@ impl App {
             close,
             autosave,
             resized,
+            // `keyboard::listen` misses keys that a canvas captured.
+            event::listen_with(|event, _status, _window| match event {
+                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                    Some(Message::ModifiersChanged(modifiers))
+                }
+                // A key let go in another window is never heard of.
+                iced::Event::Window(window::Event::Unfocused) => {
+                    Some(Message::ModifiersChanged(Modifiers::default()))
+                }
+                _ => None,
+            }),
         ];
         // Pads can be dragged too, with or without the library.
         if self.browser.open || self.shown_pad().is_some() {
@@ -1500,7 +1577,7 @@ impl App {
                 _ => None,
             }));
         }
-        if self.view.reordering.is_some() {
+        if self.view.track_drag.is_some() {
             // A header drag can end outside the header column, where its own area sees nothing.
             subscriptions.push(event::listen_with(|event, _status, _window| match event {
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -1584,6 +1661,7 @@ impl App {
             generator_picker::layer(self),
             plugin_popup::layer(self),
             library_drag::layer(self),
+            track_drag::layer(self),
             arrivals::layer(self),
             piano_roll::drag_layer(self),
             context_menu::layer(self)
@@ -2027,14 +2105,14 @@ pub(crate) mod tests {
     fn track_names(app: &App) -> Vec<String> {
         let state = app.session.as_ref().unwrap().state();
         state
-            .track_order
+            .tracks_in_order()
             .iter()
             .map(|id| state.tracks[id].name.clone())
             .collect()
     }
 
     fn first_track(app: &App) -> TrackId {
-        app.session.as_ref().unwrap().state().track_order[0]
+        app.session.as_ref().unwrap().state().tracks_in_order()[0]
     }
 
     fn rename(app: &mut App, name: &str) {
@@ -2097,7 +2175,7 @@ pub(crate) mod tests {
         let mut created = |command| session.apply(command).unwrap().created.unwrap();
         let track = TrackId::new(created(EditCommand::TrackAdd {
             name: "One".to_owned(),
-            output: daw_model::OutputTarget::Master,
+            output: daw_model::OutputTarget::Parent,
             kind: TrackKind::Audio,
         }));
         let row =
@@ -2718,7 +2796,7 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
         add_track(&mut app, "B");
-        let first = state(&app).track_order[0];
+        let first = state(&app).tracks_in_order()[0];
         send(&mut app, Message::SelectTrack(first));
         drop(import_tone(&mut app));
 
@@ -2743,7 +2821,10 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
         add_track(&mut app, "B");
-        let (a, b) = (state(&app).track_order[0], state(&app).track_order[1]);
+        let (a, b) = (
+            state(&app).tracks_in_order()[0],
+            state(&app).tracks_in_order()[1],
+        );
         send(&mut app, Message::SelectTrack(a));
         drop(import_tone(&mut app));
         let placement = *state(&app).placements.keys().next().unwrap();
@@ -2773,7 +2854,7 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
-        let track = state(&app).track_order[0];
+        let track = state(&app).tracks_in_order()[0];
         send(&mut app, Message::SelectTrack(track));
         drop(import_tone(&mut app));
         let placement = *state(&app).placements.keys().next().unwrap();
@@ -2796,7 +2877,7 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
-        let track = state(&app).track_order[0];
+        let track = state(&app).tracks_in_order()[0];
         send(&mut app, Message::SelectTrack(track));
         drop(import_tone(&mut app));
         let placement = *state(&app).placements.keys().next().unwrap();
@@ -2826,7 +2907,10 @@ pub(crate) mod tests {
         send(&mut app, Message::AddTrack(TrackKind::Audio));
         send(&mut app, Message::AddTrack(TrackKind::Audio));
         assert_eq!(track_names(&app), ["Audio 1", "Audio 2"]);
-        assert_eq!(app.view.selected_track, Some(state(&app).track_order[1]));
+        assert_eq!(
+            app.view.selected_track,
+            Some(state(&app).tracks_in_order()[1])
+        );
     }
 
     #[test]
@@ -2857,15 +2941,16 @@ pub(crate) mod tests {
         for name in ["A", "B", "C"] {
             add_track(&mut app, name);
         }
-        let first = state(&app).track_order[0];
+        let first = state(&app).tracks_in_order()[0];
 
-        send(&mut app, Message::ReorderStart(first));
-        send(&mut app, Message::ReorderMove(80.0));
-        send(&mut app, Message::ReorderMove(160.0));
+        send(&mut app, Message::ReorderStart(RowKind::Track(first)));
+        send(&mut app, Message::ReorderMove(iced::Point::new(0.0, 80.0)));
+        send(&mut app, Message::ReorderMove(iced::Point::new(0.0, 160.0)));
+        assert_eq!(track_names(&app), ["A", "B", "C"], "not before the release");
         send(&mut app, Message::ReorderEnd);
 
         assert_eq!(track_names(&app), ["B", "C", "A"]);
-        assert!(app.view.reordering.is_none() && app.gesture.is_none());
+        assert!(app.view.track_drag.is_none() && app.gesture.is_none());
         assert!(saves_the_current_state(&mut app));
         send(&mut app, Message::Undo);
         assert_eq!(track_names(&app), ["A", "B", "C"]);
@@ -3096,11 +3181,11 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("no submenu {label}"))
     }
 
-    fn is_enabled(app: &App, menu: &str, label: &str) -> bool {
+    pub(crate) fn is_enabled(app: &App, menu: &str, label: &str) -> bool {
         find_item(app, menu, label).message.is_some()
     }
 
-    fn choose(app: &mut App, menu: &str, label: &str) {
+    pub(crate) fn choose(app: &mut App, menu: &str, label: &str) {
         let message = find_item(app, menu, label)
             .message
             .unwrap_or_else(|| panic!("{label} is disabled"));
@@ -3123,7 +3208,7 @@ pub(crate) mod tests {
         for name in ["A", "B", "C"] {
             add_track(app, name);
         }
-        let order = &state(app).track_order;
+        let order = &state(app).tracks_in_order();
         (order[0], order[1], order[2])
     }
 
@@ -3465,7 +3550,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::Edit(EditCommand::RoutingRemoveSend {
-                from_track: a,
+                from: daw_model::MixerChannel::Track(a),
                 to_bus: b,
             }),
         );
@@ -3526,7 +3611,10 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
         add_track(&mut app, "B");
-        let (a, b) = (state(&app).track_order[0], state(&app).track_order[1]);
+        let (a, b) = (
+            state(&app).tracks_in_order()[0],
+            state(&app).tracks_in_order()[1],
+        );
         send(&mut app, Message::SelectTrack(a));
         drop(import_tone(&mut app));
         send(&mut app, Message::SelectTrack(b));
@@ -3553,7 +3641,10 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         add_track(&mut app, "A");
         add_track(&mut app, "B");
-        let (a, b) = (state(&app).track_order[0], state(&app).track_order[1]);
+        let (a, b) = (
+            state(&app).tracks_in_order()[0],
+            state(&app).tracks_in_order()[1],
+        );
         send(&mut app, Message::SelectTrack(a));
         drop(import_tone(&mut app));
         let placement = *state(&app).placements.keys().next().unwrap();
@@ -3584,6 +3675,7 @@ pub(crate) mod tests {
         assert!(!find_item(&app, "Transport", "Loop").checked);
 
         app.telemetry = Some(daw_model::Telemetry {
+            groups: Default::default(),
             transport: TransportTelemetry {
                 playing: true,
                 looping: true,
@@ -3746,7 +3838,7 @@ pub(crate) mod tests {
             }),
         );
         add_track(&mut app, "B");
-        let [audio, keys, _] = [0, 1, 2].map(|row| state(&app).track_order[row]);
+        let [audio, keys, _] = [0, 1, 2].map(|row| state(&app).tracks_in_order()[row]);
         let placement = *state(&app).placements.keys().next().unwrap();
         send(&mut app, Message::SelectPlacement(Some(placement)));
 
@@ -3818,7 +3910,7 @@ pub(crate) mod tests {
         assert_eq!(enabled(&app), [true, false, true]);
 
         add_track(&mut app, "Vocal");
-        let audio = *state(&app).track_order.last().unwrap();
+        let audio = *state(&app).tracks_in_order().last().unwrap();
         send(&mut app, Message::SelectTrack(audio));
         let only = add_gain_to(&mut app, audio);
         send(&mut app, Message::Dock(DockMessage::SelectDevice(only)));
@@ -3831,7 +3923,7 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         let keys = add_instrument(&mut app);
         add_track(&mut app, "Vocal");
-        let audio = *state(&app).track_order.last().unwrap();
+        let audio = *state(&app).tracks_in_order().last().unwrap();
         let of = |app: &App, target| crate::dock::generator_of(state(app), target);
 
         assert_eq!(
@@ -3911,14 +4003,14 @@ pub(crate) mod tests {
             drop(app.view());
             dialog(&mut app, DialogMessage::CreateTrack);
 
-            let added = *state(&app).track_order.last().unwrap();
+            let added = *state(&app).tracks_in_order().last().unwrap();
             assert_eq!(state(&app).tracks[&added].name, expected);
             assert_eq!(generator_name(&app, added), "Wobble");
         }
         send(&mut app, Message::Undo);
         send(&mut app, Message::Undo);
 
-        assert_eq!(state(&app).track_order, before.track_order);
+        assert_eq!(state(&app).layout, before.layout);
         assert_eq!(state(&app).devices, before.devices);
     }
 
@@ -4084,7 +4176,7 @@ pub(crate) mod tests {
                 kind: TrackKind::Instrument,
             }),
         );
-        *state(app).track_order.last().unwrap()
+        *state(app).tracks_in_order().last().unwrap()
     }
 
     #[test]
@@ -4245,7 +4337,7 @@ pub(crate) mod tests {
     fn tracks_of(app: &App) -> Vec<(String, TrackKind)> {
         let state = state(app);
         state
-            .track_order
+            .tracks_in_order()
             .iter()
             .map(|id| (state.tracks[id].name.clone(), state.tracks[id].kind))
             .collect()
@@ -4319,11 +4411,11 @@ pub(crate) mod tests {
 
         drop(import_tone(&mut app));
         send(&mut app, Message::Dialog(DialogMessage::Confirm));
-        let audio = *state(&app).track_order.last().unwrap();
+        let audio = *state(&app).tracks_in_order().last().unwrap();
         assert_eq!(state(&app).tracks[&audio].kind, TrackKind::Audio);
         assert_eq!(state(&app).placements.values().next().unwrap().track, audio);
         send(&mut app, Message::Undo);
-        assert_eq!(state(&app).track_order, before.track_order);
+        assert_eq!(state(&app).layout, before.layout);
         assert!(state(&app).placements.is_empty() && state(&app).assets.is_empty());
     }
 
@@ -4339,8 +4431,8 @@ pub(crate) mod tests {
         send(&mut app, Message::ImportMidiPicked(Some(file.clone())));
         send(&mut app, Message::ImportMidiPicked(Some(file)));
 
-        assert_eq!(state(&app).track_order.len(), 2);
-        let keys = state(&app).track_order[1];
+        assert_eq!(state(&app).tracks.len(), 2);
+        let keys = state(&app).tracks_in_order()[1];
         assert_eq!(state(&app).tracks[&keys].kind, TrackKind::Instrument);
         assert_eq!(state(&app).placements.len(), 2);
         assert!(
@@ -4503,6 +4595,7 @@ pub(crate) mod tests {
 
     fn telemetry_at(tick: Tick, looping: bool) -> daw_model::Telemetry {
         daw_model::Telemetry {
+            groups: Default::default(),
             transport: daw_model::TransportTelemetry {
                 playing: false,
                 looping,
@@ -4570,7 +4663,7 @@ pub(crate) mod tests {
         dragging: bool,
     ) -> Message {
         let command = EditCommand::RoutingSetSend {
-            from_track: track,
+            from: daw_model::MixerChannel::Track(track),
             to_bus,
             gain_db: Some(gain_db),
             pre_fader: Some(pre_fader),
@@ -4586,7 +4679,7 @@ pub(crate) mod tests {
         send(
             app,
             Message::Edit(EditCommand::RoutingAddSend {
-                from_track,
+                from: daw_model::MixerChannel::Track(from_track),
                 to_bus,
                 gain_db: 0.0,
                 pre_fader: false,
@@ -4602,7 +4695,7 @@ pub(crate) mod tests {
         send(
             &mut app,
             Message::Edit(EditCommand::RoutingAddSend {
-                from_track: a,
+                from: daw_model::MixerChannel::Track(a),
                 to_bus: b,
                 gain_db: 0.0,
                 pre_fader: true,
@@ -4627,7 +4720,7 @@ pub(crate) mod tests {
         // The mixer's send knob leaves the flag out of its command.
         for gain_db in [-3.0, -12.0] {
             let command = EditCommand::RoutingSetSend {
-                from_track: a,
+                from: daw_model::MixerChannel::Track(a),
                 to_bus: b,
                 gain_db: Some(gain_db),
                 pre_fader: None,
@@ -4667,7 +4760,7 @@ pub(crate) mod tests {
         drop(import_tone(&mut app));
         let first = first_track(&app);
         add_track(&mut app, "Other");
-        let other = state(&app).track_order[1];
+        let other = state(&app).tracks_in_order()[1];
         let placement = *state(&app).placements.keys().next().unwrap();
         let start = state(&app).placements[&placement].range.start;
 
@@ -4726,7 +4819,7 @@ pub(crate) mod tests {
         drop(import_tone(&mut app));
         let a = first_track(&app);
         add_track(&mut app, "Bus");
-        let bus = state(&app).track_order[1];
+        let bus = state(&app).tracks_in_order()[1];
         add_send(&mut app, a, bus);
         // A placement, then its track, then nothing.
         drop(crate::inspector::view(&app));
@@ -4761,7 +4854,7 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         drop(import_tone(&mut app));
         add_track(&mut app, "Bus");
-        let bus = state(&app).track_order[1];
+        let bus = state(&app).tracks_in_order()[1];
         send(&mut app, Message::SelectEmptyTrackSpace(Lane::main(bus)));
         assert_eq!(app.view.selected_track, Some(bus));
         assert_eq!(app.view.selected_placement, None);
@@ -4775,7 +4868,7 @@ pub(crate) mod tests {
         let track = first_track(&app);
         assert!(app.view.selected_placement.is_some());
 
-        send(&mut app, Message::ReorderStart(track));
+        send(&mut app, Message::ReorderStart(RowKind::Track(track)));
         assert_eq!(app.view.selected_track, Some(track));
         assert!(app.view.selected_placement.is_none());
     }
@@ -4858,7 +4951,7 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         three_tracks(&mut app);
-        let order = state(&app).track_order.clone();
+        let order = state(&app).tracks_in_order();
         send(&mut app, Message::SelectTrack(order[0]));
         choose(&mut app, "Device", "Add Gain");
         send(&mut app, Message::SelectTrack(order[1]));
@@ -5327,7 +5420,7 @@ pub(crate) mod tests {
         for name in ["A", "B", "C", "D", "E"] {
             add_track(&mut app, name);
         }
-        let last = *state(&app).track_order.last().unwrap();
+        let last = *state(&app).tracks_in_order().last().unwrap();
         send(&mut app, Message::SelectTrack(last));
 
         drag_dock_edge(&mut app, 500.0, 0.0);
@@ -5614,7 +5707,7 @@ pub(crate) mod tests {
         send(&mut app, Message::SetTool(Tool::Pencil));
         assert_eq!(app.view.tool, Tool::Pencil);
         add_track(&mut app, "A");
-        let track = *state(&app).track_order.last().unwrap();
+        let track = *state(&app).tracks_in_order().last().unwrap();
         send(
             &mut app,
             Message::PencilClick {
@@ -5689,7 +5782,10 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         drop(import_tone(&mut app));
         add_track(&mut app, "Other");
-        let (own, other) = (state(&app).track_order[0], state(&app).track_order[1]);
+        let (own, other) = (
+            state(&app).tracks_in_order()[0],
+            state(&app).tracks_in_order()[1],
+        );
         let original = *state(&app).placements.keys().next().unwrap();
         let clip = state(&app).placements[&original].clip;
 
@@ -5755,7 +5851,7 @@ pub(crate) mod tests {
         let mut app = app_with_project(&dir);
         drop(import_tone(&mut app));
         add_track(&mut app, "B");
-        let second = state(&app).track_order[1];
+        let second = state(&app).tracks_in_order()[1];
         let first_placement = *state(&app).placements.keys().next().unwrap();
         send(&mut app, Message::SelectTrack(second));
         drop(import_tone(&mut app));

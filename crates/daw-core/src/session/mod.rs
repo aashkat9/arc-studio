@@ -51,7 +51,7 @@ pub struct OpenReport {
 /// let mut session = Session::create(&file, 48_000, 120.0, ProcessKind::Cli)?;
 /// session.apply(EditCommand::TrackAdd {
 ///     name: "Drums".to_owned(),
-///     output: OutputTarget::Master,
+///     output: OutputTarget::Parent,
 ///     kind: Default::default(),
 /// })?;
 /// assert_eq!(session.state().tracks.len(), 1);
@@ -227,7 +227,7 @@ mod tests {
         let track = session
             .apply(EditCommand::TrackAdd {
                 name: "Vocals".to_owned(),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: Default::default(),
             })
             .unwrap()
@@ -307,7 +307,7 @@ mod tests {
         let track = session
             .apply(EditCommand::TrackAdd {
                 name: "A".to_owned(),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: Default::default(),
             })
             .unwrap()
@@ -336,7 +336,10 @@ mod tests {
                 value: -6.0,
             })
             .unwrap();
-        session.state.track_order.push(TrackId::new(9_999));
+        session
+            .state
+            .layout
+            .push(daw_model::LayoutItem::Track(TrackId::new(9_999)));
 
         let result = session.commit_transaction();
 
@@ -344,5 +347,65 @@ mod tests {
         assert_eq!(session.state(), &before_drag);
         assert!(!session.is_dirty());
         assert_eq!(session.undo_label(), None, "the drag left no undo step");
+    }
+
+    #[test]
+    fn a_plugin_on_a_group_is_titled_after_the_group() {
+        use daw_model::{
+            Chain, ChainId, Container, DeviceCategory, DeviceInstance, ExternalDevice, Group,
+            GroupId, PluginFormat, PluginStateRef,
+        };
+
+        crate::test_support::init_state_dir();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("demo.arc");
+        let mut session = Session::create(&file, 48_000, 120.0, ProcessKind::Cli).unwrap();
+        let [straight, container, nested] = [1, 2, 3].map(DeviceId::new);
+        let (chain, group) = (ChainId::new(4), GroupId::new(5));
+        let external = || {
+            DeviceKind::External(ExternalDevice {
+                format: PluginFormat::Clap,
+                plugin_id: "test.plugin".to_owned(),
+                plugin_name: "Test".to_owned(),
+                vendor: String::new(),
+                plugin_version: "1.0".to_owned(),
+                category: DeviceCategory::Effect,
+                bundle_hint: None,
+                state: PluginStateRef::default(),
+                params: Default::default(),
+                pinned_params: Vec::new(),
+                overlapping_notes: None,
+            })
+        };
+        let holder = DeviceKind::Container(Container {
+            category: DeviceCategory::Effect,
+            chains: vec![chain],
+        });
+        for (id, kind) in [
+            (straight, external()),
+            (container, holder),
+            (nested, external()),
+        ] {
+            let instance = DeviceInstance {
+                id,
+                name: "Comp".to_owned(),
+                bypassed: false,
+                kind,
+            };
+            session.state.devices.insert(id, instance);
+        }
+        let mut inner = Chain::new("Wet".to_owned());
+        inner.devices = vec![nested];
+        session.state.chains.insert(chain, inner);
+        let mut found = Group::new("Synths".to_owned());
+        found.device_chain = vec![straight, container];
+        session.state.groups.insert(group, found);
+
+        for device in [straight, nested] {
+            assert_eq!(
+                session.editor_title(device).unwrap(),
+                "Synths \u{2014} Comp"
+            );
+        }
     }
 }

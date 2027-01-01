@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use daw_model::{OutputTarget, ProjectState, StockDevice, TrackId};
+use daw_model::{MixerChannel, ProjectState, StockDevice, TrackId};
 
 use super::mirror::Mirror;
 use super::pieces::Pieces;
@@ -10,7 +10,7 @@ use crate::graph::{ChainEntry, Node, NodeOwner};
 use crate::meter::MeterLayout;
 
 /// One node per piece, with the meter layout and the number of meters it needs. The last piece
-/// of a track, chain or the master has its meter, and the piece after a container has the
+/// of a track, group, chain or the master has its meter, and the piece after a container has the
 /// container's.
 pub(super) fn build_nodes(
     pieces: &Pieces,
@@ -46,7 +46,9 @@ pub(super) fn build_nodes(
             input_latency += u64::from(device.latency);
         }
         let mut node = Node::new(piece.key, entries, max_block_size);
-        node.track = piece.track;
+        if let Some(MixerChannel::Track(track)) = piece.channel {
+            node.track = Some(track);
+        }
         node.input_meter = input_meter;
         if pieces.last[&piece.key.owner] == index {
             let meter = next_meter();
@@ -54,6 +56,9 @@ pub(super) fn build_nodes(
             match piece.key.owner {
                 NodeOwner::Track(track) => {
                     layout.tracks.insert(track, meter);
+                }
+                NodeOwner::Group(group) => {
+                    layout.groups.insert(group, meter);
                 }
                 NodeOwner::Chain(chain) => {
                     layout.chains.insert(chain, meter);
@@ -69,13 +74,11 @@ pub(super) fn build_nodes(
 /// The sound card input goes in at the first piece of a track.
 pub(super) fn set_inputs(
     state: &ProjectState,
-    track_ids: &[TrackId],
     pieces: &Pieces,
     armed: &BTreeSet<TrackId>,
     nodes: &mut [Node],
 ) {
-    for track_id in track_ids {
-        let track = &state.tracks[track_id];
+    for (track_id, track) in &state.tracks {
         let node = &mut nodes[pieces.first[&NodeOwner::Track(*track_id)]];
         node.input = track.input;
         node.monitor = track.monitor;
@@ -83,12 +86,13 @@ pub(super) fn set_inputs(
     }
 }
 
-/// Only the last piece of a track, chain or the master has a fader. The others leave the level
+/// Only the last piece of a track, group, chain or the master has a fader. The others leave the level
 /// alone.
 pub(super) fn set_faders(state: &ProjectState, pieces: &Pieces, nodes: &mut [Node]) {
     for (&owner, &index) in &pieces.last {
         let (gain_db, pan) = match owner {
             NodeOwner::Track(id) => (state.tracks[&id].gain_db, state.tracks[&id].pan),
+            NodeOwner::Group(id) => (state.groups[&id].gain_db, state.groups[&id].pan),
             NodeOwner::Chain(id) => (state.chains[&id].gain_db, state.chains[&id].pan),
             NodeOwner::Master => (state.master.gain_db, 0.0),
         };
@@ -98,42 +102,62 @@ pub(super) fn set_faders(state: &ProjectState, pieces: &Pieces, nodes: &mut [Nod
     }
 }
 
-/// Mute always wins. With any solo set, a track plays only if it is soloed or feeds from a
-/// soloed track, directly or through buses. The master plays unless it is muted. Inside a
-/// track, the mute and solo of its chains count as well.
+/// Mute always wins. With any track or group soloed, one plays only if it is soloed or fed by
+/// a soloed one, directly or through others. A soloed group with no soloed track in it solos
+/// all its tracks. A muted group silences only itself. The master plays unless it is muted.
+/// Inside a track or group, the mute and solo of its chains count as well.
 pub(super) fn set_audibility(
     state: &ProjectState,
-    track_ids: &[TrackId],
+    channels: &[MixerChannel],
     pieces: &Pieces,
     nodes: &mut [Node],
 ) {
-    let any_solo = state.tracks.values().any(|track| track.solo);
-    let mut reached_by_solo = BTreeSet::new();
-    // Feeders come first, so one pass follows a solo all the way down.
-    for track_id in track_ids {
-        let track = &state.tracks[track_id];
-        if track.solo {
-            reached_by_solo.insert(*track_id);
+    let soloed_tracks: BTreeSet<TrackId> = state
+        .tracks
+        .iter()
+        .filter(|(_, track)| track.solo)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut reached: BTreeSet<MixerChannel> = soloed_tracks
+        .iter()
+        .map(|id| MixerChannel::Track(*id))
+        .collect();
+    for (id, group) in state.groups.iter().filter(|(_, group)| group.solo) {
+        reached.insert(MixerChannel::Group(*id));
+        if !group
+            .tracks
+            .iter()
+            .any(|track| soloed_tracks.contains(track))
+        {
+            reached.extend(group.tracks.iter().map(|track| MixerChannel::Track(*track)));
         }
-        if !reached_by_solo.contains(track_id) {
+    }
+    let any_solo = !reached.is_empty();
+
+    // Feeders come first, so one pass follows a solo all the way down.
+    for &channel in channels {
+        if !reached.contains(&channel) {
             continue;
         }
-        if let OutputTarget::Bus(bus) = track.output {
-            reached_by_solo.insert(bus);
-        }
+        reached.extend(state.output_of(channel));
         let sends = state.routing.sends.iter();
-        reached_by_solo.extend(
+        reached.extend(
             sends
-                .filter(|send| send.from_track == *track_id)
-                .map(|send| send.to_bus),
+                .filter(|send| send.from == channel)
+                .map(|send| MixerChannel::Track(send.to_bus)),
         );
     }
 
     for (node, piece) in nodes.iter_mut().zip(&pieces.list) {
-        let owner_plays = match piece.track {
-            Some(id) => !state.tracks[&id].mute && (!any_solo || reached_by_solo.contains(&id)),
-            None => !state.master.mute,
+        let muted = match piece.channel {
+            Some(MixerChannel::Track(id)) => state.tracks[&id].mute,
+            Some(MixerChannel::Group(id)) => state.groups[&id].mute,
+            None => state.master.mute,
         };
-        node.audible = owner_plays && piece.chains_play;
+        // The master plays whatever is soloed.
+        let soloed_out = piece
+            .channel
+            .is_some_and(|channel| any_solo && !reached.contains(&channel));
+        node.audible = !muted && !soloed_out && piece.chains_play;
     }
 }

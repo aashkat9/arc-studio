@@ -6,13 +6,13 @@ mod clip;
 mod container;
 mod device;
 mod drum;
+mod group;
 mod midi;
 mod placement;
 mod recording;
 mod sub_track;
 mod track;
 
-pub(crate) use device::track_of;
 pub(crate) use drum::{drum_kit_mut, new_layer_start};
 pub(crate) use recording::{RecordedTake, add_recording};
 
@@ -32,9 +32,9 @@ use container::set_chain_part;
 use container::unwrap_container;
 use container::wrap_devices;
 use daw_model::{
-    DeviceKind, DeviceTarget, EditCommand, GAIN_DB_RANGE, MidiClip, MidiController, MidiNote,
-    OutputTarget, ParamError, ParamId, PluginParamInfo, ProjectState, StockDevice, TimeSignature,
-    Track, TrackId, TrackKind, set_param,
+    DeviceKind, DeviceTarget, EditCommand, GAIN_DB_RANGE, LayoutItem, MidiClip, MidiController,
+    MidiNote, OutputTarget, ParamError, ParamId, PluginParamInfo, ProjectState, StockDevice,
+    TimeSignature, Track, TrackId, TrackKind, set_param,
 };
 use device::device_mut;
 use device::external_mut;
@@ -50,6 +50,12 @@ use drum::layered_pad;
 use drum::set_pad;
 use drum::split_layers;
 use drum::swap_pads;
+use group::add_group;
+use group::group_mut;
+use group::move_group;
+use group::remove_group;
+use group::set_group_mixer;
+use group::set_group_output;
 use midi::add_midi_clip;
 use midi::add_note;
 use midi::clear_part;
@@ -123,7 +129,7 @@ pub(crate) fn execute(
                 ..Track::new(name, output)
             };
             state.tracks.insert(id, track);
-            state.track_order.push(id);
+            state.layout.push(LayoutItem::Track(id));
             if kind == TrackKind::Instrument {
                 let generator = StockDevice::generators().swap_remove(0);
                 let generator = DeviceKind::Stock(generator);
@@ -136,7 +142,11 @@ pub(crate) fn execute(
             let name = non_empty(name)?;
             track_mut(state, track)?.name = name;
         }
-        EditCommand::TrackMove { track, index } => move_track(state, track, index)?,
+        EditCommand::TrackMove {
+            track,
+            index,
+            group,
+        } => move_track(state, track, index, group)?,
         EditCommand::TrackSetMixer {
             track,
             gain_db,
@@ -170,6 +180,21 @@ pub(crate) fn execute(
             row.mute = mute.unwrap_or(row.mute);
             row.solo = solo.unwrap_or(row.solo);
         }
+        EditCommand::GroupAdd { name, tracks } => return add_group(state, name, &tracks),
+        EditCommand::GroupRemove { group } => remove_group(state, group)?,
+        EditCommand::GroupMove { group, index } => move_group(state, group, index)?,
+        EditCommand::GroupRename { group, name } => {
+            let name = non_empty(name)?;
+            group_mut(state, group)?.name = name;
+        }
+        EditCommand::GroupSetMixer {
+            group,
+            gain_db,
+            pan,
+            mute,
+            solo,
+        } => set_group_mixer(group_mut(state, group)?, gain_db, pan, mute, solo)?,
+        EditCommand::GroupSetOutput { group, output } => set_group_output(state, group, output)?,
         EditCommand::MasterSetMixer { gain_db, mute } => {
             if let Some(value) = gain_db {
                 state.master.gain_db = clamp("gain_db", value, GAIN_DB_RANGE)?;
@@ -465,19 +490,19 @@ pub(crate) fn execute(
         EditCommand::ChainSetPart { chain, part } => set_chain_part(state, chain, part)?,
 
         EditCommand::RoutingAddSend {
-            from_track,
+            from,
             to_bus,
             gain_db,
             pre_fader,
-        } => add_send(state, from_track, to_bus, gain_db, pre_fader)?,
+        } => add_send(state, from, to_bus, gain_db, pre_fader)?,
         EditCommand::RoutingSetSend {
-            from_track,
+            from,
             to_bus,
             gain_db,
             pre_fader,
-        } => set_send(state, from_track, to_bus, gain_db, pre_fader)?,
-        EditCommand::RoutingRemoveSend { from_track, to_bus } => {
-            remove_send(state, from_track, to_bus)?;
+        } => set_send(state, from, to_bus, gain_db, pre_fader)?,
+        EditCommand::RoutingRemoveSend { from, to_bus } => {
+            remove_send(state, from, to_bus)?;
         }
     }
     Ok(Applied::default())

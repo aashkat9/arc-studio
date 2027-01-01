@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use daw_model::{AssetId, ChainId, DeviceId, TrackId};
+use daw_model::{AssetId, ChainId, DeviceId, GroupId, TrackId};
 
 use crate::DecodeError;
 
@@ -29,6 +29,9 @@ pub enum EngineError {
     #[error("track {0} is not in the audio graph")]
     /// The graph has no such track.
     UnknownTrack(TrackId),
+    #[error("group {0} is not in the audio graph")]
+    /// The graph has no such group.
+    UnknownGroup(GroupId),
     #[error("chain {0} is not in the running graph")]
     /// The chain is not in the running graph.
     UnknownChain(ChainId),

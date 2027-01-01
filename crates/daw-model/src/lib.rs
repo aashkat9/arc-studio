@@ -23,7 +23,9 @@ pub use device::{
     MAX_PINNED_PARAMS, NoteMode, NoteSupport, OscillatorParams, Pad, PadLayer, ParametricEqParams,
     PluginStateRef, StockDevice, SynthParams, SynthWave,
 };
-pub use id::{AssetId, ChainId, ClipId, DeviceId, NoteId, PlacementId, SubTrackId, TrackId};
+pub use id::{
+    AssetId, ChainId, ClipId, DeviceId, GroupId, NoteId, PlacementId, SubTrackId, TrackId,
+};
 pub use midi::{
     AuditionNote, LoopPass, MAX_LOOP_PASSES, MidiClip, MidiController, MidiNote, MidiPart,
     PartNumber, loop_passes, loops,
@@ -38,9 +40,9 @@ pub use plugin::{
 };
 pub use project::{
     Asset, AudioClip, Clip, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceTarget, EmptyClip,
-    GAIN_DB_RANGE, MasterTrack, MonitorMode, OutputTarget, PAN_RANGE, Placement, ProjectState,
-    RoutingGraph, SAMPLE_RATE_RANGE, SCHEMA_VERSION, SendEdge, SidechainEdge, SubTrack, Track,
-    TrackInput, TrackKind,
+    GAIN_DB_RANGE, Group, LayoutItem, MasterTrack, MixerChannel, MonitorMode, OutputTarget,
+    PAN_RANGE, Placement, ProjectState, RoutingGraph, SAMPLE_RATE_RANGE, SCHEMA_VERSION, SendEdge,
+    SidechainEdge, SubTrack, Track, TrackInput, TrackKind,
 };
 pub use telemetry::{
     AudioEvent, AudioOutputSettings, DEFAULT_BUFFER_FRAMES, EditorState, ExternalDeviceStatus,

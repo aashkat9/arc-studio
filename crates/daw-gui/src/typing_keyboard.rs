@@ -224,7 +224,7 @@ mod tests {
         let mut add_track = |kind| {
             let track = EditCommand::TrackAdd {
                 name: "Track".to_owned(),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind,
             };
             TrackId::new(session.apply(track).unwrap().created.unwrap())

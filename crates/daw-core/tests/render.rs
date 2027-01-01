@@ -12,8 +12,8 @@ use daw_core::{
 };
 use daw_model::{
     ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, GainParam, GainParams,
-    OutputTarget, ParamId, ParametricEqParams, PartNumber, RuntimeAction, StockDevice, SynthParam,
-    Tick, TrackId, TrackKind,
+    MixerChannel, OutputTarget, ParamId, ParametricEqParams, PartNumber, RuntimeAction,
+    StockDevice, SynthParam, Tick, TrackId, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -36,7 +36,7 @@ fn add_instrument(session: &mut Session, name: &str) -> TrackId {
         session,
         EditCommand::TrackAdd {
             name: name.to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         },
     ))
@@ -88,8 +88,8 @@ fn mix_project(dir: &TempDir) -> Session {
         &mut session,
         EditCommand::ClipImport { path: tone() },
     ));
-    let vocals = add_track(&mut session, "Vocals", OutputTarget::Master);
-    let reverb = add_track(&mut session, "Reverb bus", OutputTarget::Master);
+    let vocals = add_track(&mut session, "Vocals", OutputTarget::Parent);
+    let reverb = add_track(&mut session, "Reverb bus", OutputTarget::Parent);
     let guitar = add_track(&mut session, "Guitar", OutputTarget::Bus(reverb));
 
     for (track, start) in [(vocals, 0), (guitar, 480)] {
@@ -133,7 +133,7 @@ fn mix_project(dir: &TempDir) -> Session {
         .unwrap();
     session
         .apply(EditCommand::RoutingAddSend {
-            from_track: vocals,
+            from: MixerChannel::Track(vocals),
             to_bus: reverb,
             gain_db: -12.0,
             pre_fader: false,
@@ -303,7 +303,7 @@ fn tone_on_new_track(session: &mut Session) -> (TrackId, daw_model::PlacementId)
         session,
         EditCommand::TrackAdd {
             name: "A".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         },
     ));
@@ -548,7 +548,7 @@ fn an_empty_placement_renders_silence() {
         &mut session,
         EditCommand::TrackAdd {
             name: "B".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         },
     ));

@@ -34,6 +34,10 @@ pub(crate) fn chain_of(state: &ProjectState, target: DeviceTarget) -> Option<&[D
             .get(&track)
             .map(|found| found.device_chain.as_slice()),
         DeviceTarget::Master => Some(state.master.device_chain.as_slice()),
+        DeviceTarget::Group(group) => state
+            .groups
+            .get(&group)
+            .map(|found| found.device_chain.as_slice()),
         DeviceTarget::Chain(chain) => state
             .chains
             .get(&chain)
@@ -173,7 +177,7 @@ impl App {
         let effects = slot.chain_len - usize::from(has_generator);
         let instruments = match slot.owner {
             DeviceTarget::Track(track) => listed_instruments(state, track).len(),
-            DeviceTarget::Master | DeviceTarget::Chain(_) => 0,
+            DeviceTarget::Master | DeviceTarget::Group(_) | DeviceTarget::Chain(_) => 0,
         };
         // Its place in the scrolling list, under the instruments.
         let row_index = slot
@@ -230,12 +234,16 @@ impl App {
                     self.view.device_range = None;
                 }
             }
+            DockMessage::Target(DeviceTarget::Group(group)) => self.select_group(group),
             DockMessage::Target(target) => self.view.dock_target = Some(target),
             DockMessage::SelectDevice(device) => self.select_device(device),
             DockMessage::ShowDevice { target, device } => {
                 self.view.dock_tab = DockTab::Devices;
                 self.view.dock_collapsed = false;
                 self.show_target(target);
+                if let DeviceTarget::Group(group) = target {
+                    self.select_group(group);
+                }
                 self.select_device(device);
             }
             DockMessage::AddDevice { target, device } => self.add_device(target, device),
@@ -449,6 +457,9 @@ impl App {
             self.view.dock_tab = DockTab::Devices;
         }
         self.view.selected_track = Some(track);
+        self.view.selected_tracks.clear();
+        self.view.select_anchor = Some(track);
+        self.view.selected_group = None;
         self.view.selected_sub_track = None;
         self.view.selected_placements.clear();
         self.view.dock_target = Some(DeviceTarget::Track(track));
@@ -469,7 +480,7 @@ impl App {
         self.view.dock_collapsed = false;
         match target {
             DeviceTarget::Chain(chain) => self.show_chain(chain),
-            DeviceTarget::Track(_) | DeviceTarget::Master => {
+            DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => {
                 self.view.dock_target = Some(target);
             }
         }
@@ -636,7 +647,9 @@ impl App {
     fn show_target(&mut self, target: DeviceTarget) {
         match target {
             DeviceTarget::Chain(chain) => self.show_chain(chain),
-            DeviceTarget::Track(_) | DeviceTarget::Master => self.view.dock_target = Some(target),
+            DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => {
+                self.view.dock_target = Some(target);
+            }
         }
     }
 
@@ -668,7 +681,7 @@ impl App {
             }
             match owner {
                 DeviceTarget::Chain(around) => chain = around,
-                DeviceTarget::Track(_) | DeviceTarget::Master => {
+                DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => {
                     self.view.dock_target = Some(owner);
                     return;
                 }
@@ -1033,7 +1046,9 @@ fn is_within(state: &ProjectState, chain: ChainId, device: DeviceId) -> bool {
         }
         container = match state.chain_owner(found) {
             Some(DeviceTarget::Chain(around)) => state.container_of(around),
-            Some(DeviceTarget::Track(_) | DeviceTarget::Master) | None => None,
+            Some(DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_)) | None => {
+                None
+            }
         };
     }
     false

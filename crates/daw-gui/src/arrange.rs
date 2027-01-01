@@ -19,7 +19,9 @@ use crate::arrange_rows::{Lane, RowKind};
 use crate::dialogs::{AddTrackForm, Dialog};
 use crate::dock::DockTab;
 use crate::instruments::InstrumentChoice;
+use crate::layout::RULER_HEIGHT;
 use crate::timeline_hit::drop_refusal;
+use crate::track_drag::{Dragged, TrackDrag};
 use crate::tracks::headers_id;
 use daw_core::Applied;
 
@@ -415,6 +417,7 @@ impl App {
         match row {
             RowKind::Track(track) => Some(state.tracks.get(&track)?.name.clone()),
             RowKind::SubTrack(sub_track) => Some(state.sub_tracks.get(&sub_track)?.name.clone()),
+            RowKind::Group(group) => Some(state.groups.get(&group)?.name.clone()),
         }
     }
 
@@ -433,6 +436,7 @@ impl App {
             self.show_error(match row {
                 RowKind::Track(_) => "A track needs a name.",
                 RowKind::SubTrack(_) => "A sub-track needs a name.",
+                RowKind::Group(_) => "A group needs a name.",
             });
             return;
         }
@@ -443,6 +447,7 @@ impl App {
         self.apply_edit(match row {
             RowKind::Track(track) => EditCommand::TrackRename { track, name },
             RowKind::SubTrack(sub_track) => EditCommand::SubTrackRename { sub_track, name },
+            RowKind::Group(group) => EditCommand::GroupRename { group, name },
         });
     }
 
@@ -544,42 +549,46 @@ impl App {
         self.view.signature_edit_playhead = None;
     }
 
-    pub(crate) fn start_reorder(&mut self, track: TrackId) {
-        self.select_track(track);
-        // Clicking a track shows the track in the inspector, not the clip selected before.
+    /// A press on a track's or a group's header: selects, and may start a drag.
+    pub(crate) fn press_header(&mut self, row: RowKind) {
+        let modifiers = self.view.modifiers;
+        let origin = self.view.header_pointer;
+        let origin = iced::Point::new(origin.x, origin.y - RULER_HEIGHT);
+        // Clicking a header shows it in the inspector, not the clip selected before.
         self.view.selected_placement = None;
-        self.view.reordering = Some(track);
-    }
-
-    /// `y` is measured from the top of the first header row.
-    pub(crate) fn reorder_to(&mut self, y: f32) {
-        let Some(track) = self.view.reordering else {
-            return;
+        self.view.selected_placements.clear();
+        let mut collapse = None;
+        let dragged = match row {
+            RowKind::Group(group) => {
+                self.select_group(group);
+                Dragged::Group(group)
+            }
+            RowKind::Track(track) if modifiers.command() => {
+                self.toggle_in_selection(track);
+                return;
+            }
+            RowKind::Track(track) if modifiers.shift() => {
+                self.select_range(track);
+                return;
+            }
+            RowKind::Track(track) => {
+                // One of several is kept as it is, so that they can be dragged together.
+                if self.view.selected_tracks.contains(&track) {
+                    collapse = Some(track);
+                } else {
+                    self.select_track(track);
+                }
+                Dragged::Tracks(self.selected_track_list())
+            }
+            // A sub-track has a press of its own and does not move by dragging.
+            RowKind::SubTrack(_) => return,
         };
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let order = &session.state().track_order;
-        let y = y + self.view.viewport.scroll_y_px;
-        let rows = self.arrange_rows();
-        let Some(target) = rows.reorder_target(order, track, y) else {
-            return;
-        };
-        if order.iter().position(|id| *id == track) == Some(target) {
-            return;
-        }
-        self.drag_edit(
-            "Move track".to_owned(),
-            EditCommand::TrackMove {
-                track,
-                index: target,
-            },
-        );
-    }
-
-    pub(crate) fn end_reorder(&mut self) {
-        if self.view.reordering.take().is_some() {
-            self.end_gesture();
-        }
+        self.view.track_drag = Some(TrackDrag {
+            dragged,
+            pressed: row,
+            origin,
+            at: None,
+            collapse,
+        });
     }
 }

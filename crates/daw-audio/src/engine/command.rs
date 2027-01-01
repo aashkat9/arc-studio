@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use daw_model::{ChainId, DeviceId, ParamId, PartNumber, TrackId};
+use daw_model::{ChainId, DeviceId, GroupId, ParamId, PartNumber, TrackId};
 
 use crate::graph::SwapPacket;
 
@@ -57,6 +57,11 @@ pub(crate) enum EngineCommand {
     },
     SetTrackMixer {
         track: TrackId,
+        gain_db: f32,
+        pan: f32,
+    },
+    SetGroupMixer {
+        group: GroupId,
         gain_db: f32,
         pan: f32,
     },

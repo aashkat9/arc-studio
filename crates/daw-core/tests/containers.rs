@@ -24,7 +24,7 @@ fn add_track(session: &mut Session, name: &str, kind: TrackKind) -> TrackId {
         session,
         EditCommand::TrackAdd {
             name: name.to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind,
         },
     ))

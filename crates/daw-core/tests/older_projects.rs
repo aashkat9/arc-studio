@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 
 use common::{edit_project_json, init_state_dir, project_json};
 use daw_core::{CoreError, ProcessKind, Session, read_project, render_mixdown};
-use daw_model::{Clip, ClipId, DeviceKind, EditCommand, OutputTarget, PartNumber, SCHEMA_VERSION};
+use daw_model::{
+    Clip, ClipId, DeviceKind, EditCommand, MixerChannel, OutputTarget, PartNumber, SCHEMA_VERSION,
+    TrackId,
+};
 use tempfile::TempDir;
 
 const MIDI: ClipId = ClipId::new(7);
@@ -38,7 +41,7 @@ fn edit(session: &mut Session) {
     session
         .apply(EditCommand::TrackAdd {
             name: "New".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap();
@@ -293,4 +296,59 @@ fn a_project_from_before_sub_tracks_keeps_its_clips() {
     let out = dir.path().join("out.wav");
     render_mixdown(&path, &read_project(&path).unwrap(), &out).unwrap();
     assert!(fs::metadata(out).unwrap().len() > 10_000);
+}
+
+/// `format_15.arc` was written before groups: three audio tracks in an order that differs from
+/// their IDs, one outputting to a bus, a send, and a sub-track with a clip.
+#[test]
+fn a_project_from_before_groups_keeps_its_order_and_routing() {
+    init_state_dir();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("Song.arc");
+    fs::copy(fixtures().join("format_15.arc"), &path).unwrap();
+    let before = project_json(&path);
+
+    let mut session = open(&path);
+
+    let state = session.state();
+    let [drums, bus, vocals] = [1, 2, 3].map(TrackId::new);
+    assert_eq!(state.tracks_in_order(), [vocals, drums, bus]);
+    assert!(state.groups.is_empty());
+    assert_eq!(state.tracks[&drums].output, OutputTarget::Bus(bus));
+    assert_eq!(state.tracks[&vocals].output, OutputTarget::Parent);
+    assert_eq!(state.routing.sends[0].from, MixerChannel::Track(vocals));
+    edit(&mut session);
+    session.save().unwrap();
+    assert_eq!(
+        project_json(&dir.path().join("Song (format 15).arc")),
+        before
+    );
+
+    let out = dir.path().join("out.wav");
+    render_mixdown(&path, &read_project(&path).unwrap(), &out).unwrap();
+    assert!(fs::metadata(out).unwrap().len() > 10_000);
+}
+
+#[test]
+fn a_damaged_track_order_or_send_is_refused() {
+    let damage: [fn(&mut serde_json::Value); 4] = [
+        |project| project["track_order"] = serde_json::json!("not a list"),
+        |project| project["track_order"] = serde_json::json!([[]]),
+        |project| project["routing"]["sends"] = serde_json::json!(3),
+        |project| project["routing"]["sends"][0] = serde_json::json!("not a send"),
+    ];
+    for edit in damage {
+        init_state_dir();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Song.arc");
+        fs::copy(fixtures().join("format_15.arc"), &path).unwrap();
+        edit_project_json(&path, edit);
+
+        let opened = Session::open(&path, ProcessKind::Cli);
+
+        assert!(
+            matches!(opened, Err(CoreError::ProjectFile { .. })),
+            "{opened:?}"
+        );
+    }
 }

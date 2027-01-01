@@ -102,7 +102,7 @@ fn rendered_with_delay(project: &TestProject) -> Vec<f32> {
 
 /// A track that plays a constant 1.0, at full level on the left.
 fn constant_track(project: &mut TestProject) -> TrackId {
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 96_000), 0, 4_000);
     track
 }
@@ -146,7 +146,7 @@ fn assert_level(samples: &[f32], expected: f32) {
 #[test]
 fn a_container_at_its_defaults_changes_no_sample() {
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
     let audio = project.add_track(OutputTarget::Bus(bus));
     project.state.tracks.get_mut(&audio).unwrap().pan = 0.3;
     project.place_audio(audio, sine_audio(440.0, 0.7, 20_000, SAMPLE_RATE), 0, 800);
@@ -154,7 +154,7 @@ fn a_container_at_its_defaults_changes_no_sample() {
     project.add_device(audio, gain(-4.0));
     project.add_device(bus, eq_boost());
     project.add_device_to(DeviceTarget::Master, eq_boost());
-    let keys = project.add_track(OutputTarget::Master);
+    let keys = project.add_track(OutputTarget::Parent);
     project.add_device(keys, StockDevice::Synth(SynthParams::default()));
     project.add_device(keys, gain(-2.0));
     project.add_send(audio, bus, true);
@@ -190,7 +190,7 @@ fn two_empty_chains_are_twice_as_loud_as_one() {
 #[test]
 fn a_slow_chain_lines_up_with_the_one_beside_it() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     // One click, which would be heard twice if the chains were apart.
     let mut click = constant_audio(0.0, 2_000);
     click[1_000] = 1.0;
@@ -248,7 +248,7 @@ fn a_bypassed_container_passes_audio_and_drops_its_latency() {
 #[test]
 fn a_bypassed_instrument_container_is_silent() {
     let mut project = TestProject::new();
-    let keys = project.add_track(OutputTarget::Master);
+    let keys = project.add_track(OutputTarget::Parent);
     project.add_device(keys, StockDevice::Synth(SynthParams::default()));
     project.place_midi(keys, &[note(0, 300, 60)], &[], 0, 400);
     let (container, _) = project.wrap(DeviceTarget::Track(keys), 0..1);
@@ -319,7 +319,7 @@ fn mute_and_solo_count_inside_their_container() {
 #[test]
 fn a_send_leaves_after_the_containers_and_before_the_fader() {
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
     let track = constant_track(&mut project);
     let (_, chain) = project.wrap(DeviceTarget::Track(track), 0..0);
     project.chain(chain).gain_db = gain_to_db(0.5);
@@ -334,7 +334,7 @@ fn a_send_leaves_after_the_containers_and_before_the_fader() {
 fn wrapping_the_last_device_while_playing_does_not_jump() {
     let mut project = TestProject::new();
     // Another track is slow, so this one's output runs through a delay line.
-    let slow = project.add_track(OutputTarget::Master);
+    let slow = project.add_track(OutputTarget::Parent);
     project.add_device(slow, slow_device());
     let track = constant_track(&mut project);
     project.state.tracks.get_mut(&track).unwrap().gain_db = -12.0;
@@ -367,7 +367,7 @@ fn a_swap_keeps_the_audio_inside_the_delay_line_of_a_chain() {
     let (mut controller, mut engine) = play(&project);
     fill_left(&mut engine, 16);
 
-    project.add_track(OutputTarget::Master);
+    project.add_track(OutputTarget::Parent);
     controller.sync(&project.state, &project.assets).unwrap();
 
     assert_level(&fill_left(&mut engine, 8), 2.0);
@@ -455,7 +455,7 @@ fn place_three_parts(project: &mut TestProject, track: TrackId) {
 
 /// An instrument track with a container of two synths: tag 1 plays part 1, tag 2 part 2.
 fn two_instruments(project: &mut TestProject) -> (TrackId, DeviceId, [ChainId; 2]) {
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, synth(1));
     place_three_parts(project, track);
     let (container, first) = project.wrap(DeviceTarget::Track(track), 0..1);
@@ -479,12 +479,12 @@ fn every_device_gets_the_notes_of_its_place() {
     project.wrap(DeviceTarget::Track(track), 1..2);
     project.add_device(track, gain(7.0));
 
-    let plain = project.add_track(OutputTarget::Master);
+    let plain = project.add_track(OutputTarget::Parent);
     project.add_device(plain, synth(8));
     project.add_device(plain, gain(9.0));
     project.wrap(DeviceTarget::Track(plain), 1..2);
     place_three_parts(&mut project, plain);
-    let audio = project.add_track(OutputTarget::Master);
+    let audio = project.add_track(OutputTarget::Parent);
     project.add_device(audio, gain(10.0));
     place_three_parts(&mut project, audio);
     project.state.tracks.get_mut(&audio).unwrap().kind = TrackKind::Audio;
@@ -566,7 +566,7 @@ fn a_previewed_key_reaches_only_the_instruments_of_its_part() {
 #[test]
 fn a_drum_hit_in_a_container_is_not_started_late_but_a_note_is() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_drum_kit(track, &[61], 48_000);
     place_three_parts(&mut project, track);
     let (container, drums) = project.wrap(DeviceTarget::Track(track), 0..1);
@@ -592,7 +592,7 @@ fn a_drum_hit_in_a_container_is_not_started_late_but_a_note_is() {
 #[test]
 fn an_instrument_without_notes_adds_no_tail() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, synth(0));
     let clip = project.place_midi(track, &[note(0, 900, 60)], &[], 0, 1_000);
     let (container, _) = project.wrap(DeviceTarget::Track(track), 0..1);

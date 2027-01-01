@@ -9,14 +9,14 @@ use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetId, Chain, ChainId, ClipId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind,
+    AssetId, Chain, ChainId, ClipId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, GroupId,
     MidiClip, ModelError, PartNumber, PlacementId, SubTrackId, TempoMap, TickRange, TimeSignature,
     TimeSignatureMap, TrackId,
 };
 
 /// Version written to `project.json`. `daw-core` opens only this version, so bump it whenever
 /// an older file would no longer be valid.
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// The sample rate of a new project, in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -59,8 +59,10 @@ pub struct ProjectState {
     pub tracks: OrdMap<TrackId, Track>,
     /// The extra rows of every track.
     pub sub_tracks: OrdMap<SubTrackId, SubTrack>,
-    /// Display order of `tracks`.
-    pub track_order: Vec<TrackId>,
+    /// The groups by ID.
+    pub groups: OrdMap<GroupId, Group>,
+    /// Display order: the loose tracks and the groups. Each group orders its own tracks.
+    pub layout: Vec<LayoutItem>,
     /// The output everything ends up in.
     pub master: MasterTrack,
     /// Sends between tracks.
@@ -91,7 +93,8 @@ impl ProjectState {
             chains: OrdMap::new(),
             tracks: OrdMap::new(),
             sub_tracks: OrdMap::new(),
-            track_order: Vec::new(),
+            groups: OrdMap::new(),
+            layout: Vec::new(),
             master: MasterTrack::default(),
             routing: RoutingGraph::default(),
         })
@@ -108,6 +111,48 @@ impl ProjectState {
             .checked_add(1)
             .expect("the 64-bit id space is never exhausted");
         id
+    }
+
+    /// Every track in display order, a group's tracks in the group's place.
+    #[must_use]
+    pub fn tracks_in_order(&self) -> Vec<TrackId> {
+        let mut tracks = Vec::with_capacity(self.tracks.len());
+        for item in &self.layout {
+            match item {
+                LayoutItem::Track(track) => tracks.push(*track),
+                LayoutItem::Group(group) => {
+                    if let Some(group) = self.groups.get(group) {
+                        tracks.extend_from_slice(&group.tracks);
+                    }
+                }
+            }
+        }
+        tracks
+    }
+
+    /// The group that lists `track`.
+    #[must_use]
+    pub fn group_of(&self, track: TrackId) -> Option<GroupId> {
+        self.groups
+            .iter()
+            .find(|(_, group)| group.tracks.contains(&track))
+            .map(|(id, _)| *id)
+    }
+
+    /// Where the output of `channel` really goes, `None` being the master.
+    #[must_use]
+    pub fn output_of(&self, channel: MixerChannel) -> Option<MixerChannel> {
+        let output = match channel {
+            MixerChannel::Track(id) => self.tracks.get(&id)?.output,
+            MixerChannel::Group(id) => self.groups.get(&id)?.output,
+        };
+        match (output, channel) {
+            (OutputTarget::Bus(bus), _) => Some(MixerChannel::Track(bus)),
+            (OutputTarget::Parent, MixerChannel::Track(track)) => {
+                self.group_of(track).map(MixerChannel::Group)
+            }
+            (OutputTarget::Parent, MixerChannel::Group(_)) => None,
+        }
     }
 
     /// The track that lists `sub_track`.
@@ -172,7 +217,7 @@ impl ProjectState {
         parts
     }
 
-    /// The chain that lists `device`: the master's, a track's or a container's.
+    /// The chain that lists `device`: the master's, a track's, a group's or a container's.
     #[must_use]
     pub fn chain_owner(&self, device: DeviceId) -> Option<DeviceTarget> {
         if self.master.device_chain.contains(&device) {
@@ -183,7 +228,13 @@ impl ProjectState {
             .iter()
             .find(|(_, track)| track.device_chain.contains(&device))
             .map(|(id, _)| DeviceTarget::Track(*id));
-        track.or_else(|| {
+        let group = || {
+            self.groups
+                .iter()
+                .find(|(_, group)| group.device_chain.contains(&device))
+                .map(|(id, _)| DeviceTarget::Group(*id))
+        };
+        track.or_else(group).or_else(|| {
             self.chains
                 .iter()
                 .find(|(_, chain)| chain.devices.contains(&device))
@@ -202,13 +253,13 @@ impl ProjectState {
             .map(|(id, _)| *id)
     }
 
-    /// The track `device` is on, however deep in containers. `None` on the master.
+    /// The track `device` is on, however deep in containers. `None` on the master and on a group.
     #[must_use]
     pub fn track_of_device(&self, mut device: DeviceId) -> Option<TrackId> {
         loop {
             match self.chain_owner(device)? {
                 DeviceTarget::Track(track) => return Some(track),
-                DeviceTarget::Master => return None,
+                DeviceTarget::Master | DeviceTarget::Group(_) => return None,
                 DeviceTarget::Chain(chain) => device = self.container_of(chain)?,
             }
         }
@@ -341,8 +392,8 @@ fn is_zero(value: &u64) -> bool {
 /// Where a track's signal goes.
 pub enum OutputTarget {
     #[default]
-    /// The master output.
-    Master,
+    /// A track's group, or the master when it has none. A group's is the master.
+    Parent,
     /// A bus track.
     Bus(TrackId),
 }
@@ -350,7 +401,7 @@ pub enum OutputTarget {
 impl fmt::Display for OutputTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OutputTarget::Master => f.write_str("master"),
+            OutputTarget::Parent => f.write_str("parent"),
             OutputTarget::Bus(track) => track.fmt(f),
         }
     }
@@ -359,10 +410,10 @@ impl fmt::Display for OutputTarget {
 impl FromStr for OutputTarget {
     type Err = std::num::ParseIntError;
 
-    /// `master`, or a track ID for a bus.
+    /// `parent`, or a track ID for a bus.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text == "master" {
-            return Ok(OutputTarget::Master);
+        if text == "parent" {
+            return Ok(OutputTarget::Parent);
         }
         text.parse().map(OutputTarget::Bus)
     }
@@ -512,6 +563,86 @@ pub struct MasterTrack {
     pub device_chain: Vec<DeviceId>,
 }
 
+/// Several tracks listed together, with their own fader, effects and output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    /// The name shown to the user.
+    pub name: String,
+    /// Fader level in dB.
+    pub gain_db: f32,
+    /// Pan from -1.0 (left) to 1.0 (right).
+    pub pan: f32,
+    /// Whether the group's channel is silenced.
+    pub mute: bool,
+    /// Whether the group is soloed.
+    pub solo: bool,
+    /// Its effects, in processing order.
+    pub device_chain: Vec<DeviceId>,
+    /// Where its signal goes.
+    pub output: OutputTarget,
+    /// Its tracks, top to bottom.
+    pub tracks: Vec<TrackId>,
+}
+
+impl Group {
+    /// An empty group at unity gain, panned to the centre, going to the master.
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            device_chain: Vec::new(),
+            output: OutputTarget::Parent,
+            tracks: Vec::new(),
+        }
+    }
+}
+
+/// One top-level entry of the track list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutItem {
+    /// A track in no group.
+    Track(TrackId),
+    /// A group, with the tracks it lists.
+    Group(GroupId),
+}
+
+/// A track or a group as a node of the routing graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixerChannel {
+    /// A track.
+    Track(TrackId),
+    /// A group.
+    Group(GroupId),
+}
+
+impl FromStr for MixerChannel {
+    type Err = std::num::ParseIntError;
+
+    /// `group:` and an ID, or a track ID.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if let Some(group) = text.strip_prefix("group:") {
+            return group.parse().map(MixerChannel::Group);
+        }
+        text.parse().map(MixerChannel::Track)
+    }
+}
+
+impl fmt::Display for MixerChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MixerChannel::Track(id) => write!(f, "track {id}"),
+            MixerChannel::Group(id) => write!(f, "group {id}"),
+        }
+    }
+}
+
 /// Where a device lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -520,6 +651,8 @@ pub enum DeviceTarget {
     Track(TrackId),
     /// The master's chain.
     Master,
+    /// A group's chain.
+    Group(GroupId),
     /// One chain of a container.
     Chain(ChainId),
 }
@@ -527,13 +660,16 @@ pub enum DeviceTarget {
 impl FromStr for DeviceTarget {
     type Err = std::num::ParseIntError;
 
-    /// `master`, `chain:` and a chain ID, or a track ID.
+    /// `master`, `group:` or `chain:` and an ID, or a track ID.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text == "master" {
             return Ok(DeviceTarget::Master);
         }
         if let Some(chain) = text.strip_prefix("chain:") {
             return chain.parse().map(DeviceTarget::Chain);
+        }
+        if let Some(group) = text.strip_prefix("group:") {
+            return group.parse().map(DeviceTarget::Group);
         }
         text.parse().map(DeviceTarget::Track)
     }
@@ -552,10 +688,10 @@ pub struct RoutingGraph {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// A copy of one track's signal going to a bus.
+/// A copy of one track's or group's signal going to a bus.
 pub struct SendEdge {
-    /// The sending track.
-    pub from_track: TrackId,
+    /// The sender.
+    pub from: MixerChannel,
     /// The receiving bus.
     pub to_bus: TrackId,
     /// The level of the copy in dB.
@@ -579,6 +715,41 @@ pub struct SidechainEdge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_tracks_are_listed_and_routed_through_their_group() {
+        let mut state = ProjectState::new(DEFAULT_SAMPLE_RATE, DEFAULT_BPM).unwrap();
+        let [loose, grouped, bussed, bus] = [1, 2, 3, 4].map(TrackId::new);
+        let group = GroupId::new(5);
+        for id in [loose, grouped, bussed, bus] {
+            let track = Track::new(id.to_string(), OutputTarget::Parent);
+            state.tracks.insert(id, track);
+        }
+        state.tracks.get_mut(&bussed).unwrap().output = OutputTarget::Bus(bus);
+        let mut found = Group::new("Group 1".to_owned());
+        found.tracks = vec![grouped, bussed];
+        state.groups.insert(group, found);
+        state.layout = vec![
+            LayoutItem::Track(bus),
+            LayoutItem::Group(group),
+            LayoutItem::Track(loose),
+        ];
+
+        assert_eq!(state.tracks_in_order(), [bus, grouped, bussed, loose]);
+        assert_eq!(state.group_of(grouped), Some(group));
+        assert_eq!(state.group_of(loose), None);
+        let output = |id| state.output_of(MixerChannel::Track(id));
+        assert_eq!(output(grouped), Some(MixerChannel::Group(group)));
+        assert_eq!(output(bussed), Some(MixerChannel::Track(bus)));
+        assert_eq!(output(loose), None);
+        assert_eq!(state.output_of(MixerChannel::Group(group)), None);
+        assert_eq!("group:5".parse(), Ok(DeviceTarget::Group(group)));
+        assert_eq!("group:5".parse(), Ok(MixerChannel::Group(group)));
+        assert_eq!("2".parse(), Ok(MixerChannel::Track(grouped)));
+        assert!("master".parse::<MixerChannel>().is_err());
+        assert_eq!("parent".parse(), Ok(OutputTarget::Parent));
+        assert!("master".parse::<OutputTarget>().is_err());
+    }
 
     #[test]
     fn a_new_project_takes_only_a_sample_rate_in_range() {
@@ -608,7 +779,7 @@ mod tests {
         let track = TrackId::new(1);
 
         state.master.device_chain.push(on_master);
-        let mut found = Track::new("Keys".to_owned(), OutputTarget::Master);
+        let mut found = Track::new("Keys".to_owned(), OutputTarget::Parent);
         found.kind = TrackKind::Instrument;
         found.device_chain.push(top);
         state.tracks.insert(track, found);
@@ -647,7 +818,7 @@ mod tests {
     fn a_track_plays_the_parts_of_its_chains() {
         let mut state = ProjectState::new(DEFAULT_SAMPLE_RATE, DEFAULT_BPM).unwrap();
         let track_id = TrackId::new(state.allocate_id());
-        let mut track = Track::new("Keys".to_owned(), OutputTarget::Master);
+        let mut track = Track::new("Keys".to_owned(), OutputTarget::Parent);
         state.tracks.insert(track_id, track.clone());
         assert_eq!(state.parts_played(track_id), []);
 
@@ -699,7 +870,7 @@ mod tests {
         for (rows, heard) in cases {
             let mut state = ProjectState::new(DEFAULT_SAMPLE_RATE, DEFAULT_BPM).unwrap();
             let track_id = TrackId::new(1);
-            let mut track = Track::new("Keys".to_owned(), OutputTarget::Master);
+            let mut track = Track::new("Keys".to_owned(), OutputTarget::Parent);
             for (id, (mute, solo)) in [first, second].into_iter().zip(rows) {
                 let name = id.to_string();
                 state.sub_tracks.insert(id, SubTrack { name, mute, solo });
@@ -740,10 +911,10 @@ mod tests {
         state.tempo_map.set(Tick(3_840), 90.0).unwrap();
         let track = TrackId::new(state.allocate_id());
         let device = DeviceId::new(state.allocate_id());
-        let mut track_data = Track::new("Drums".into(), OutputTarget::Master);
+        let mut track_data = Track::new("Drums".into(), OutputTarget::Parent);
         track_data.device_chain.push(device);
         state.tracks.insert(track, track_data);
-        state.track_order.push(track);
+        state.layout.push(LayoutItem::Track(track));
         state.devices.insert(
             device,
             DeviceInstance {

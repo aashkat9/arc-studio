@@ -146,12 +146,12 @@ From Phase 10 on, every phase that bumps `SCHEMA_VERSION` also adds a step that 
 
 * **Goal:** Fold, mix and process several tracks as one.
 * **Deliverables:**
-  * Add groups with their own fader, effects and output to `daw-model`, and store the track order as a list of tracks and groups. A grouped track outputs to its group by default. Bump `SCHEMA_VERSION` and add `EditCommand` variants.
-  * Run a group as a graph node in `daw-audio`, and make soloing a group play its tracks.
-  * Include groups in `integrity/`'s routing cycle check, and let a group send to buses. A bus may be in a group, and joining a group is refused, with the reason, when it would form a loop.
-  * Select several tracks with Ctrl+click and Shift+click, then group or ungroup them, or drag tracks in and out.
-  * Fold groups in the Arrange view and Mixer, and open a group's effects in the Devices tab.
-  * Add `daw-cli` subcommands for groups.
+  * ✅ Add groups with their own fader, effects and output to `daw-model`, and store the track order as a list of tracks and groups. A grouped track outputs to its group by default. Bump `SCHEMA_VERSION` and add `EditCommand` variants.
+  * ✅ Run a group as a graph node in `daw-audio`, and make soloing a group play its tracks.
+  * ✅ Include groups in `integrity/`'s routing cycle check, and let a group send to buses. A bus may be in a group, and joining a group is refused, with the reason, when it would form a loop.
+  * ✅ Select several tracks with Ctrl+click and Shift+click, then group or ungroup them, or drag tracks in and out.
+  * ✅ Fold groups in the Arrange view and Mixer, and open a group's effects in the Devices tab.
+  * ✅ Add `daw-cli` subcommands for groups.
 
 ---
 

@@ -18,6 +18,12 @@ pub(super) fn check_mixer_values(state: &ProjectState, scope: &Scope) -> Result<
         })?;
         check_range(track.pan, PAN_RANGE, || format!("track {id} pan"))
     })?;
+    for (id, group) in &state.groups {
+        check_range(group.gain_db, GAIN_DB_RANGE, || {
+            format!("group {id} gain_db")
+        })?;
+        check_range(group.pan, PAN_RANGE, || format!("group {id} pan"))?;
+    }
     check_range(state.master.gain_db, GAIN_DB_RANGE, || {
         "master gain_db".to_owned()
     })?;
@@ -30,7 +36,7 @@ pub(super) fn check_mixer_values(state: &ProjectState, scope: &Scope) -> Result<
     if scope.routing {
         for send in &state.routing.sends {
             check_range(send.gain_db, GAIN_DB_RANGE, || {
-                format!("send {} -> {} gain_db", send.from_track, send.to_bus)
+                format!("send {} -> track {} gain_db", send.from, send.to_bus)
             })?;
         }
     }
@@ -167,6 +173,11 @@ fn check_chains(state: &ProjectState) -> Result<(), CoreError> {
         check_generator(state, &track.device_chain, takes_instrument, track_reason)?;
         walk.containers_in(&track.device_chain, 1, takes_instrument)?;
     }
+    for group in state.groups.values() {
+        walk.devices_of(&group.device_chain)?;
+        check_generator(state, &group.device_chain, false, group_reason)?;
+        walk.containers_in(&group.device_chain, 1, false)?;
+    }
     let master = &state.master.device_chain;
     walk.devices_of(master)?;
     check_generator(state, master, false, track_reason)?;
@@ -269,6 +280,10 @@ fn track_reason(takes_generator: bool, positions: &[usize]) -> &'static str {
             "an instrument track has only one generator; change it instead of adding another"
         }
     }
+}
+
+fn group_reason(_: bool, _: &[usize]) -> &'static str {
+    "a group has effects and no instruments"
 }
 
 fn chain_reason(takes_generator: bool, positions: &[usize]) -> &'static str {

@@ -771,7 +771,7 @@ mod app_tests {
             device: DeviceKind::Stock(StockDevice::DrumKit(DrumKit::default())),
         });
         let device = state(&app).tracks[&track].device_chain[0];
-        assert_eq!(state(&app).tracks[&track].output, OutputTarget::Master);
+        assert_eq!(state(&app).tracks[&track].output, OutputTarget::Parent);
         (app, device, folder)
     }
 

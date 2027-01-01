@@ -21,21 +21,25 @@ impl Timeline<'_> {
             .iter()
             .skip(first)
             .take_while(|row| ArrangeRows::screen_y(view, row.top) < size.height);
-        // One row is lit: the selected sub-track's, or else the selected track's.
-        let selected = self
-            .app
-            .view
-            .selected_sub_track
-            .map(RowKind::SubTrack)
-            .or(self.app.view.selected_track.map(RowKind::Track));
         for row in visible_rows.clone() {
-            if selected == Some(row.kind) {
-                frame.fill_rectangle(
-                    Point::new(0.0, ArrangeRows::screen_y(view, row.top)),
-                    Size::new(size.width, row.height - 1.0),
-                    theme::WINDOW,
-                );
-            }
+            // The selected sub-track's row is lit, or else those of the selected tracks.
+            let lit = match row.kind {
+                RowKind::Track(track) => {
+                    self.app.view.selected_sub_track.is_none() && self.app.is_selected(track)
+                }
+                RowKind::SubTrack(sub_track) => self.app.view.selected_sub_track == Some(sub_track),
+                RowKind::Group(group) => self.app.view.selected_group == Some(group),
+            };
+            let color = match row.kind {
+                _ if lit => theme::WINDOW,
+                RowKind::Group(_) => theme::GROUP_LANE,
+                RowKind::Track(_) | RowKind::SubTrack(_) => continue,
+            };
+            frame.fill_rectangle(
+                Point::new(0.0, ArrangeRows::screen_y(view, row.top)),
+                Size::new(size.width, row.height - 1.0),
+                color,
+            );
         }
         for line in grid_lines(
             &state.time_signatures,
@@ -94,7 +98,7 @@ impl Timeline<'_> {
         let colors = track_colors(state);
         // Worked out once for each track, not once for each clip.
         let parts: HashMap<TrackId, PartColors> = state
-            .track_order
+            .tracks_in_order()
             .iter()
             .map(|&id| (id, part_colors(state, id)))
             .collect();

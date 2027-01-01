@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use daw_dsp::Ramp;
 use daw_math::db_to_gain;
-use daw_model::{ProjectState, TrackId, frames_to_project_samples, tick_to_sample};
+use daw_model::{MixerChannel, ProjectState, TrackId, frames_to_project_samples, tick_to_sample};
 
 use super::pieces::Pieces;
 use crate::error::EngineError;
@@ -18,14 +18,13 @@ use crate::media::stream::StreamRegion;
 pub(super) fn set_regions(
     state: &ProjectState,
     assets: &AssetCache,
-    track_ids: &[TrackId],
     pieces: &Pieces,
     in_latency: &[u32],
     nodes: &mut [Node],
     stream_regions: &mut Vec<StreamRegion>,
 ) -> Result<u64, EngineError> {
     let mut length_samples = 0;
-    for track_id in track_ids {
+    for track_id in state.tracks.keys() {
         let node_index = pieces.first[&NodeOwner::Track(*track_id)];
         let rows = row_gains(state, *track_id);
         let (regions, end) = build_regions(
@@ -49,7 +48,7 @@ pub(super) fn set_regions(
     // Pieces of a track that play the same parts share one schedule.
     let mut schedules = BTreeMap::new();
     for (node, piece) in nodes.iter_mut().zip(&pieces.list) {
-        let Some(track) = piece.track else {
+        let Some(MixerChannel::Track(track)) = piece.channel else {
             continue;
         };
         let midi = schedules.entry((track, &*piece.parts)).or_insert_with(|| {

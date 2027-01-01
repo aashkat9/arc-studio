@@ -1,12 +1,14 @@
 //! The inspector: settings of the selected placement, or else of the selected track. Every
 //! control sends an existing edit message, so nothing here edits the project directly.
 
+use crate::groups::GroupMessage;
+use crate::track_style::{channel_name, parent_choice};
 use std::fmt;
 
 use daw_core::{bus_sources, routing_targets, sends_from};
 use daw_model::{
-    Clip, ClipId, DeviceCategory, DeviceInstance, DeviceTarget, EditCommand, MonitorMode,
-    OutputTarget, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
+    Clip, ClipId, DeviceCategory, DeviceInstance, DeviceTarget, EditCommand, GroupId, MixerChannel,
+    MonitorMode, OutputTarget, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
     bar_beat_sixteenth,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -18,7 +20,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 use crate::app::{App, Message, MeterKey};
 use crate::dock::device_card::mix;
 use crate::dock::piano_roll::instruments::{self, InstrumentRow, instrument_container};
-use crate::dock::{DockMessage, clamped_scroll, generator_of, slot_edge};
+use crate::dock::{DockMessage, chain_of, clamped_scroll, generator_of, slot_edge};
 use crate::layout;
 use crate::theme::{self, Icon};
 use crate::track_style::{clip_file_name, clip_label, track_color, track_icon, track_kind_label};
@@ -105,6 +107,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let body = match inspected(app) {
         Some((state, Inspected::Placement(placement))) => placement_view(state, placement),
         Some((state, Inspected::Track(track))) => track_view(app, state, track),
+        Some((state, Inspected::Group(group))) => group_view(app, state, group),
         None => theme::label("Nothing selected").into(),
     };
     // One pixel less on the right leaves the chain list and its scrollbar their width.
@@ -128,6 +131,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 enum Inspected {
     Placement(PlacementId),
     Track(TrackId),
+    Group(GroupId),
 }
 
 /// A selected placement wins over its track, as in the wireframes.
@@ -137,6 +141,11 @@ fn inspected(app: &App) -> Option<(&ProjectState, Inspected)> {
         && state.placements.contains_key(&placement)
     {
         return Some((state, Inspected::Placement(placement)));
+    }
+    if let Some(group) = app.view.selected_group
+        && state.groups.contains_key(&group)
+    {
+        return Some((state, Inspected::Group(group)));
     }
     let track = app.view.selected_track?;
     state
@@ -328,13 +337,15 @@ fn track_view<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
     let track = &state.tracks[&id];
 
     let mut outputs = vec![Choice {
-        value: OutputTarget::Master,
-        label: "Master".to_owned(),
+        value: OutputTarget::Parent,
+        label: parent_choice(state, id),
     }];
-    outputs.extend(routing_target_names(state, id).map(|(other, name)| Choice {
-        value: OutputTarget::Bus(other),
-        label: name,
-    }));
+    outputs.extend(
+        routing_target_names(state, MixerChannel::Track(id)).map(|(other, name)| Choice {
+            value: OutputTarget::Bus(other),
+            label: name,
+        }),
+    );
     let current_output = outputs
         .iter()
         .find(|choice| choice.value == track.output)
@@ -382,14 +393,69 @@ fn track_view<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
         property_row("Pan", value(pan_text(track.pan))),
         pan,
         divider(),
-        sends_section(state, id),
+        sends_section(state, MixerChannel::Track(id)),
         divider(),
-        chain_section(app, state, id),
+        chain_section(app, state, DeviceTarget::Track(id)),
         divider(),
         destructive_button(
             "Remove track",
             Some(Message::Edit(EditCommand::TrackRemove { track: id }))
         ),
+    ]
+    .into()
+}
+
+fn group_view<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element<'a, Message> {
+    let group = &state.groups[&id];
+    let channel = MixerChannel::Group(id);
+    let mut outputs = vec![Choice {
+        value: OutputTarget::Parent,
+        label: "Master".to_owned(),
+    }];
+    outputs.extend(
+        routing_target_names(state, channel).map(|(other, name)| Choice {
+            value: OutputTarget::Bus(other),
+            label: name,
+        }),
+    );
+    let current_output = outputs
+        .iter()
+        .find(|choice| choice.value == group.output)
+        .cloned();
+    let mixer = move |gain_db, pan| EditCommand::GroupSetMixer {
+        group: id,
+        gain_db,
+        pan,
+        mute: None,
+        solo: None,
+    };
+    let volume = thin_slider(layout::VOLUME_RANGE_DB, group.gain_db, move |value| {
+        Message::DragEdit("Group volume".to_owned(), mixer(Some(value), None))
+    });
+    let pan = thin_slider((-1.0, 1.0), group.pan, move |value| {
+        Message::DragEdit("Group pan".to_owned(), mixer(None, Some(value)))
+    });
+    let levels = app
+        .meters
+        .get(&MeterKey::Group(id))
+        .copied()
+        .unwrap_or_default();
+
+    column![
+        header(Icon::Folder, &group.name, "Group", theme::TEXT_MUTED),
+        Space::new().height(6),
+        picker_row("Output", outputs, current_output, move |output| {
+            Message::Edit(EditCommand::GroupSetOutput { group: id, output })
+        }),
+        property_row("Volume", value(gain_text(group.gain_db))),
+        volume,
+        property_row("Level", stereo_bar_meter(levels, 120)),
+        property_row("Pan", value(pan_text(group.pan))),
+        pan,
+        divider(),
+        sends_section(state, channel),
+        divider(),
+        chain_section(app, state, DeviceTarget::Group(id)),
     ]
     .into()
 }
@@ -464,13 +530,13 @@ fn input_section<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Elem
     .into()
 }
 
-/// The tracks `id` may output or send to, with their names. Tracks that would make the signal
+/// The buses `from` may output or send to, with their names. Tracks that would make the signal
 /// flow in a circle are left out, because choosing one would only fail.
 fn routing_target_names(
     state: &ProjectState,
-    id: TrackId,
+    from: MixerChannel,
 ) -> impl Iterator<Item = (TrackId, String)> + '_ {
-    routing_targets(state, id)
+    routing_targets(state, from)
         .into_iter()
         .map(|other| (other, state.tracks[&other].name.clone()))
 }
@@ -493,37 +559,48 @@ fn fed_by_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
 
     let mut list = column![section("Fed by", String::new())];
     for source in sources {
-        let outputs_here = state.tracks[&source].output == OutputTarget::Bus(id);
+        let output = match source {
+            MixerChannel::Track(track) => state.tracks[&track].output,
+            MixerChannel::Group(group) => state.groups[&group].output,
+        };
         let sends_here = state
             .routing
             .sends
             .iter()
-            .any(|send| send.from_track == source && send.to_bus == id);
-        let how = feeds_how(outputs_here, sends_here);
+            .any(|send| send.from == source && send.to_bus == id);
+        let how = feeds_how(output == OutputTarget::Bus(id), sends_here);
+        let icon = match source {
+            MixerChannel::Track(track) => track_icon(state, track),
+            MixerChannel::Group(_) => Icon::Folder,
+        };
         let source_row = row![
-            theme::icon(track_icon(state, source)),
-            theme::body(state.tracks[&source].name.clone()),
+            theme::icon(icon),
+            theme::body(channel_name(state, source).to_owned()),
             Space::new().width(Length::Fill),
             theme::small(how),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        let select = match source {
+            MixerChannel::Track(track) => Message::SelectTrack(track),
+            MixerChannel::Group(group) => Message::Groups(GroupMessage::Select(group)),
+        };
         list = list.push(
             button(source_row)
                 .width(Length::Fill)
                 .height(ROW_HEIGHT)
                 .padding([0, 4])
                 .style(theme::flat_button(false))
-                .on_press(Message::SelectTrack(source)),
+                .on_press(select),
         );
     }
     list.push(Space::new().height(6)).into()
 }
 
-fn sends_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
-    let sends = sends_from(state, id);
+fn sends_section(state: &ProjectState, from: MixerChannel) -> Element<'_, Message> {
+    let sends = sends_from(state, from);
 
-    let free_targets: Vec<Choice<TrackId>> = routing_target_names(state, id)
+    let free_targets: Vec<Choice<TrackId>> = routing_target_names(state, from)
         .filter(|(other, _)| sends.iter().all(|send| send.to_bus != *other))
         .map(|(other, name)| Choice {
             value: other,
@@ -543,7 +620,7 @@ fn sends_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
         title = title.push(
             dropdown(free_targets, None::<Choice<TrackId>>, move |choice| {
                 Message::Edit(EditCommand::RoutingAddSend {
-                    from_track: id,
+                    from,
                     to_bus: choice.value,
                     gain_db: 0.0,
                     pre_fader: false,
@@ -564,9 +641,9 @@ fn sends_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
 }
 
 fn send_block<'a>(state: &'a ProjectState, send: &SendEdge) -> Element<'a, Message> {
-    let (track, bus, pre_fader) = (send.from_track, send.to_bus, send.pre_fader);
+    let (from, bus, pre_fader) = (send.from, send.to_bus, send.pre_fader);
     let set_send = move |gain_db, pre_fader| EditCommand::RoutingSetSend {
-        from_track: track,
+        from,
         to_bus: bus,
         gain_db,
         pre_fader,
@@ -584,7 +661,7 @@ fn send_block<'a>(state: &'a ProjectState, send: &SendEdge) -> Element<'a, Messa
         Icon::X,
         theme::flat_button(false),
         Some(Message::Edit(EditCommand::RoutingRemoveSend {
-            from_track: track,
+            from,
             to_bus: bus,
         })),
     );
@@ -641,30 +718,40 @@ pub(crate) fn listed_instruments(state: &ProjectState, track: TrackId) -> Vec<In
     instruments::rows(state, track)
 }
 
-/// The track's generator pinned above its effects, which scroll once there are many.
-fn chain_section<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
-    let target = DeviceTarget::Track(id);
+/// The generator of a track pinned above the effects, which scroll once there are many. A
+/// group has effects only.
+fn chain_section<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    target: DeviceTarget,
+) -> Element<'a, Message> {
     let generator = generator_of(state, target).and_then(|found| state.devices.get(&found));
-    let effects: Vec<&DeviceInstance> = state.tracks[&id]
-        .device_chain
+    let effects: Vec<&DeviceInstance> = chain_of(state, target)
+        .unwrap_or_default()
         .iter()
         .filter_map(|found| state.devices.get(found))
         .filter(|device| device.category() == DeviceCategory::Effect)
         .collect();
 
-    let instruments = listed_instruments(state, id);
+    let (track, title) = match target {
+        DeviceTarget::Track(track) => (Some(track), "Chain"),
+        DeviceTarget::Master | DeviceTarget::Group(_) | DeviceTarget::Chain(_) => (None, "Effects"),
+    };
+    let instruments = track.map_or_else(Vec::new, |track| listed_instruments(state, track));
     let count = match (instruments.len(), effects.len()) {
         (several @ 2.., _) => format!("{several} instruments"),
         (_, 1) => "1 effect".to_owned(),
         (_, count) => format!("{count} effects"),
     };
-    let mut content = column![section("Chain", count)];
-    if let Some(generator) = generator {
-        content = content.push(generator_row(app, state, id, generator));
+    let mut content = column![section(title, count)];
+    if let Some(generator) = generator
+        && let Some(track) = track
+    {
+        content = content.push(generator_row(app, state, track, generator));
         content = content.push(Space::new().height(CHAIN_ROW_GAP));
     }
     if !instruments.is_empty() || !effects.is_empty() {
-        content = content.push(effect_list(app, state, id, &instruments, &effects));
+        content = content.push(effect_list(app, state, target, &instruments, &effects));
     }
     if effects.is_empty() {
         content = content.push(theme::label("No effects"));
@@ -745,13 +832,18 @@ fn generator_row<'a>(
 fn effect_list<'a>(
     app: &App,
     state: &ProjectState,
-    track: TrackId,
+    target: DeviceTarget,
     instruments: &[InstrumentRow],
     effects: &[&DeviceInstance],
 ) -> Element<'a, Message> {
-    let target = DeviceTarget::Track(track);
     let mut rows = column![].spacing(CHAIN_ROW_GAP);
-    let open = instrument_container(state, track).and_then(|(id, _)| app.open_chain(id));
+    // Only a track has instruments to open.
+    let open = match target {
+        DeviceTarget::Track(track) => {
+            instrument_container(state, track).and_then(|(id, _)| app.open_chain(id))
+        }
+        DeviceTarget::Master | DeviceTarget::Group(_) | DeviceTarget::Chain(_) => None,
+    };
     for instrument in instruments {
         let lit = open.filter(|chain| instrument.chains.contains(chain));
         let Some(chain) = lit.or_else(|| instrument.chains.first().copied()) else {
@@ -763,6 +855,7 @@ fn effect_list<'a>(
             lit.is_some(),
             CHAIN_ROW_WIDTH,
             instrument.color,
+            theme::RAISED,
             Message::Dock(DockMessage::OpenChain(chain)),
         ));
     }
@@ -773,6 +866,7 @@ fn effect_list<'a>(
             app.view.selected_device == Some(device.id),
             CHAIN_ROW_WIDTH,
             slot_edge(state, device, target),
+            theme::RAISED,
             show_device(target, device),
         ));
     }
@@ -903,7 +997,7 @@ fn placement_view(state: &ProjectState, id: PlacementId) -> Element<'_, Message>
     };
 
     let tracks: Vec<Choice<TrackId>> = state
-        .track_order
+        .tracks_in_order()
         .iter()
         .filter(|track| state.tracks[*track].kind.accepts(clip))
         .map(|track| Choice {
@@ -1021,15 +1115,15 @@ mod tests {
             let id = TrackId::new(state.allocate_id());
             state
                 .tracks
-                .insert(id, Track::new(name.to_owned(), OutputTarget::Master));
-            state.track_order.push(id);
+                .insert(id, Track::new(name.to_owned(), OutputTarget::Parent));
+            state.layout.push(daw_model::LayoutItem::Track(id));
             id
         };
         let (drums, bus, other) = (add("Drums"), add("Bus"), add("Other"));
         state.tracks.get_mut(&drums).unwrap().output = OutputTarget::Bus(bus);
 
         let names = |track| -> Vec<String> {
-            routing_target_names(&state, track)
+            routing_target_names(&state, daw_model::MixerChannel::Track(track))
                 .map(|(_, name)| name)
                 .collect()
         };

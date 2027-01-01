@@ -670,7 +670,7 @@ mod tests {
         drag(&mut app, DragMessage::Release);
 
         assert_eq!(state(&app).tracks.len(), tracks + 1);
-        let track = state(&app).track_order[tracks];
+        let track = state(&app).tracks_in_order()[tracks];
         let device = state(&app).tracks[&track].device_chain[0];
         assert_eq!(pads(&app, device), [36, 37]);
         app.undo();
@@ -769,7 +769,7 @@ mod tests {
         drop_on_timeline(&mut app, &folder, in_row(tracks, 0.0));
 
         assert_eq!(state(&app).tracks.len(), tracks + 1);
-        let track = state(&app).track_order[tracks];
+        let track = state(&app).tracks_in_order()[tracks];
         assert_eq!(state(&app).tracks[&track].kind, TrackKind::Audio);
         assert_eq!(placements(&app), [(track, Tick(0))]);
         app.undo();
