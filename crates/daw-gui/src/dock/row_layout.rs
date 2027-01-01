@@ -2,7 +2,7 @@
 //! land in, the frames of the open chains and their + slots. Drawing, dragging, scrolling,
 //! menus and the picker all read it, so they cannot disagree. It holds no widgets.
 
-use daw_model::{ChainId, DeviceId, DeviceKind, DeviceTarget, ProjectState};
+use daw_model::{ChainId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, ProjectState};
 
 use crate::app::App;
 use crate::layout;
@@ -52,8 +52,11 @@ impl Placed {
 pub(crate) struct Frame {
     pub chain: ChainId,
     pub container: DeviceId,
+    /// Where a dragged card starts to drop into the chain.
     pub left: f32,
     pub right: f32,
+    /// The left and right of an effect container's card, which its frame also goes around.
+    pub head: Option<(f32, f32)>,
     /// How far it reaches around its cards.
     pub padding: f32,
 }
@@ -233,6 +236,14 @@ impl Builder<'_> {
         let owner = DeviceTarget::Chain(chain);
         let padding = (FRAME_PADDING - FRAME_STEP * f32::from(depth)).max(FRAME_STEP);
         let is_empty = chain_of(self.state, owner).is_none_or(<[DeviceId]>::is_empty);
+        let head = self
+            .row
+            .card(container)
+            .filter(|_| {
+                let found = self.state.devices.get(&container);
+                found.is_some_and(|found| found.category() == DeviceCategory::Effect)
+            })
+            .map(|card| (card.left, card.right()));
         // The first gap of a chain with devices is the one before its first card. An empty
         // chain has only the gap before its slot.
         self.gap(owner, 0, layout::CARD_GAP);
@@ -242,6 +253,7 @@ impl Builder<'_> {
             container,
             left: self.x - padding,
             right: self.x,
+            head,
             padding,
         });
         if !is_empty {
@@ -357,6 +369,40 @@ mod tests {
     }
 
     #[test]
+    fn an_effect_frame_goes_around_its_card_and_the_frames_inside_it() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        let add = |app: &mut App, target| {
+            let command = EditCommand::ContainerAdd {
+                target,
+                index: None,
+                name: None,
+            };
+            DeviceId::new(edit(app, command).unwrap())
+        };
+        let outer = add(&mut app, master);
+        let chain = app.open_chain(outer).unwrap();
+        let inner = add(&mut app, DeviceTarget::Chain(chain));
+
+        let row = app.device_row().unwrap();
+
+        let [around, within] = row.frames[..] else {
+            panic!("two open chains");
+        };
+        let head = row.card(outer).unwrap();
+        assert_eq!(around.head, Some((head.left, head.right())));
+        let slot = row.items.iter().find(|p| p.item == Item::Slot(chain));
+        assert!(around.right > slot.unwrap().right());
+        // The inner frame, around its own card, stays inside the outer well.
+        let (inner_left, _) = within.head.unwrap();
+        assert_eq!(inner_left, row.card(inner).unwrap().left);
+        assert!(inner_left - within.padding >= head.right());
+        assert!(within.right <= around.right - around.padding);
+    }
+
+    #[test]
     fn an_open_container_is_followed_by_the_frame_of_its_chain() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
@@ -370,11 +416,11 @@ mod tests {
         let [frame] = row.frames[..] else {
             panic!("one open chain");
         };
-        let head = row.card(container).unwrap();
         let state = app.session.as_ref().unwrap().state();
         let card = row.card(state.chains[&chain].devices[0]).unwrap();
         assert_eq!(frame.left, card.left - 6.0);
-        assert!(frame.left > head.right());
+        // An instrument rack's card is not inside its frame.
+        assert_eq!(frame.head, None);
         assert!(row.card(after).unwrap().left > frame.right);
         let state = app.session.as_ref().unwrap().state();
         // Over the frame it goes into the chain, never ahead of its instrument.

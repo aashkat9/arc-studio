@@ -629,7 +629,22 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
                     // With no card beside it there is no gap to find, so the + stays.
                     shown: chain_of(state, target).is_none_or(|chain| chain.is_empty()),
                 };
-                insert_handle::view(handle, placed.width, card_height)
+                let strip = insert_handle::view(handle, placed.width, card_height);
+                // An open effect container has its menu at the top right of the whole frame.
+                let container = state
+                    .container_of(chain)
+                    .and_then(|id| state.devices.get(&id))
+                    .filter(|found| found.category() == DeviceCategory::Effect);
+                match container {
+                    Some(found) => {
+                        let menu =
+                            iced::widget::container(device_card::menu_button(found, theme::TEXT))
+                                .center_x(placed.width)
+                                .padding(iced::padding::top(4));
+                        stack![strip, menu].into()
+                    }
+                    None => strip,
+                }
             }
         };
         cards.push(element);
@@ -646,7 +661,13 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
         frames: device_row
             .frames
             .iter()
-            .map(|frame| (*frame, chain_color(state, frame.chain)))
+            .map(|frame| {
+                let color = match frame.head {
+                    Some(_) => theme::EFFECT_LINE,
+                    None => chain_color(state, frame.chain),
+                };
+                (*frame, color)
+            })
             .collect(),
         card_height,
     })
@@ -712,10 +733,13 @@ impl canvas::Program<Message> for Frames {
     ) -> Vec<Geometry> {
         let mut canvas = canvas::Frame::new(renderer, bounds.size());
         for (frame, color) in &self.frames {
+            let left = frame
+                .head
+                .map_or(frame.left, |(card_left, _)| card_left - frame.padding);
             let outline = Path::rounded_rectangle(
-                Point::new(frame.left + 0.5, layout::DOCK_PADDING - frame.padding + 0.5),
+                Point::new(left + 0.5, layout::DOCK_PADDING - frame.padding + 0.5),
                 Size::new(
-                    frame.right - frame.left - 1.0,
+                    frame.right - left - 1.0,
                     self.card_height + 2.0 * frame.padding - 1.0,
                 ),
                 (layout::CARD_RADIUS + frame.padding).into(),
@@ -725,6 +749,18 @@ impl canvas::Program<Message> for Frames {
                 &outline,
                 Stroke::default().with_width(1.0).with_color(*color),
             );
+            // The well the chain's devices sit in, which the open chain's row runs into.
+            if let Some((_, card_right)) = frame.head {
+                let well = Path::rounded_rectangle(
+                    Point::new(card_right - layout::CARD_RADIUS, layout::DOCK_PADDING),
+                    Size::new(
+                        frame.right - frame.padding - card_right + layout::CARD_RADIUS,
+                        self.card_height,
+                    ),
+                    layout::CARD_RADIUS.into(),
+                );
+                canvas.fill(&well, theme::CANVAS);
+            }
         }
         vec![canvas.into_geometry()]
     }

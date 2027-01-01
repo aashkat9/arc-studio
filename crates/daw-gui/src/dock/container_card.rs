@@ -111,9 +111,13 @@ pub(super) fn body<'a>(
     found: &'a Container,
 ) -> Element<'a, Message> {
     let rows = chain_rows(app, state, id, found);
-    column(rows.into_iter().map(|found| chain_view(app, state, found)))
-        .spacing(ROW_GAP)
-        .into()
+    let tabs = found.category == DeviceCategory::Effect;
+    column(
+        rows.into_iter()
+            .map(|found| chain_view(app, state, found, tabs)),
+    )
+    .spacing(ROW_GAP)
+    .into()
 }
 
 /// The button that adds to the container, kept at the bottom of the card.
@@ -149,7 +153,13 @@ pub(super) fn footer<'a>(
         .into()
 }
 
-fn chain_view<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Element<'a, Message> {
+/// With `tab`, the open row takes the well's fill and runs into it.
+fn chain_view<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    found: ChainRow,
+    tab: bool,
+) -> Element<'a, Message> {
     let id = found.chain;
     let Some(chain) = state.chains.get(&id) else {
         return Space::new().into();
@@ -252,14 +262,21 @@ fn chain_view<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Ele
     // Lit while open, and while a dragged card would drop on it.
     let dropping =
         app.view.device_drag.is_some() && app.view.hovered_chain_row == Some(found.chain);
-    let fill = if found.open || dropping {
+    let fill = if dropping {
         theme::RAISED
+    } else if found.open {
+        if tab { theme::CANVAS } else { theme::RAISED }
     } else {
         Color::TRANSPARENT
     };
+    let mut radius = iced::border::Radius::from(4.0);
+    if tab {
+        radius.top_right = 0.0;
+        radius.bottom_right = 0.0;
+    }
     let entry = container(row![bar, lines].spacing(6))
         .height(CHAIN_ROW_HEIGHT)
-        .style(theme::rounded(fill, 4.0));
+        .style(theme::rounded(fill, radius));
     mouse_area(entry)
         .on_press(Message::Dock(DockMessage::OpenChain(id)))
         .on_enter(Message::Dock(DockMessage::ChainRowEnter(id)))

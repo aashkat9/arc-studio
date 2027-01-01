@@ -83,8 +83,15 @@ pub fn view<'a>(
         ),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
+    // An open effect chain's row runs to the card's edge, into the well beside it.
+    let mut inset = iced::Padding::new(layout::CARD_PADDING);
+    if matches!(device.kind, DeviceKind::Container(_))
+        && device.category() == DeviceCategory::Effect
+    {
+        inset.right = 0.0;
+    }
     let controls = container(controls)
-        .padding(layout::CARD_PADDING)
+        .padding(inset)
         .width(Length::Fill)
         .height(scrolled_height);
     let thin = Scrollbar::new().width(4).scroller_width(4).margin(1);
@@ -287,7 +294,7 @@ fn generator_bar(content: Row<'_, Message>, background: Color) -> Element<'_, Me
 }
 
 /// Opens the card's menu, which holds what a container can do.
-fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
+pub(super) fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
     button(center(theme::label("\u{22ef}").color(ink)))
         .width(layout::CARD_ICON_BUTTON_SIZE)
         .height(layout::CARD_ICON_BUTTON_SIZE)
@@ -349,7 +356,9 @@ fn effect_content<'a>(
     };
     let meter = is_container.then(|| container_meter(app, device));
     let fold = is_container.then(|| fold_button(app, device, theme::TEXT));
-    let menu = is_container.then(|| menu_button(device, theme::TEXT));
+    // While a chain is open, the menu is at the top right of its frame.
+    let menu = (is_container && app.view.folded_containers.contains(&device.id))
+        .then(|| menu_button(device, theme::TEXT));
     let content = row![
         power_button(device, background),
         theme::icon(icon).color(theme::EFFECT),
@@ -405,7 +414,7 @@ fn name<'a>(
             .into();
     }
     // It takes the room left, so a long name never pushes the buttons off the card.
-    let mut area = mouse_area(clipped(theme::body(device.name.as_str()).color(ink)))
+    let mut area = mouse_area(clipped(theme::body(breadcrumb(app, device)).color(ink)))
         .on_double_click(Message::Dock(DockMessage::RenameStart(device.id)));
     // A double-click keeps the press from the header, so a drag by the name is passed on.
     if let Some(on_press) = on_press {
@@ -415,6 +424,23 @@ fn name<'a>(
         }
     }
     area.into()
+}
+
+/// The device's name, and for an open effect container the chain shown beside it.
+fn breadcrumb(app: &App, device: &DeviceInstance) -> String {
+    let chain = (matches!(device.kind, DeviceKind::Container(_))
+        && device.category() == DeviceCategory::Effect
+        && !app.view.folded_containers.contains(&device.id))
+    .then(|| app.open_chain(device.id))
+    .flatten()
+    .and_then(|chain| {
+        let state = app.session.as_ref()?.state();
+        state.chains.get(&chain)
+    });
+    match chain {
+        Some(chain) => format!("{} \u{203a} {}", device.name, chain.name),
+        None => device.name.clone(),
+    }
 }
 
 /// A toggle that fills the width it is given: raised while on, flat while off.

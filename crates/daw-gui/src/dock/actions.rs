@@ -830,8 +830,13 @@ impl App {
 
     /// The point under the right end of `device`'s header, for a menu its button opens.
     fn under_card_header(&self, device: DeviceId) -> Option<Point> {
-        let card = self.device_row()?.card(device)?;
-        Some(self.under_header_at(card.right() - layout::MENU_WIDTH))
+        let row = self.device_row()?;
+        // An open effect container's menu button is on the strip at the end of its frame.
+        let strip = row.frames.iter().find_map(|frame| {
+            (frame.container == device && frame.head.is_some()).then_some(frame.right)
+        });
+        let right = strip.or_else(|| row.card(device).map(|card| card.right()))?;
+        Some(self.under_header_at(right - layout::MENU_WIDTH))
     }
 
     /// The point in the window just under the cards' headers, at `x` in the row.
