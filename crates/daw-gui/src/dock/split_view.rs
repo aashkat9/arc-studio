@@ -25,7 +25,7 @@ use super::external_card::clipped;
 const WIRE_WIDTH: f32 = 60.0;
 const BOX_HEIGHT: f32 = 66.0;
 const BOX_GAP: f32 = 8.0;
-const CHIP_WIDTH: f32 = 92.0;
+const CHIP_WIDTH: f32 = 104.0;
 const CHIP_GAP: f32 = 6.0;
 /// Around the chips: the box's padding and the + after them.
 const BOX_ROOM: f32 = 48.0;

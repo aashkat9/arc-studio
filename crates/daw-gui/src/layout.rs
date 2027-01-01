@@ -64,7 +64,7 @@ pub const PLUGIN_GENERATOR_CARD_WIDTH: f32 = 280.0;
 /// Four dials across, and two buttons side by side.
 pub const PLUGIN_EFFECT_CARD_WIDTH: f32 = 220.0;
 /// Without the edge an instrument container's card adds.
-pub const CONTAINER_CARD_WIDTH: f32 = 242.0;
+pub const CONTAINER_CARD_WIDTH: f32 = 290.0;
 pub const ADD_CARD_WIDTH: f32 = 184.0;
 /// The colored left edge of a generator's card and inspector row.
 pub const GENERATOR_EDGE_WIDTH: f32 = 10.0;

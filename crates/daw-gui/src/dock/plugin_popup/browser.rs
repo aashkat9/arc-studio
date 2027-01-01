@@ -291,7 +291,7 @@ fn effect_row(plugin: &PluginInfo, highlighted: bool) -> Element<'_, Message> {
     ]
     .width(Length::Fill);
     let add = highlighted.then(|| {
-        container(theme::small("+ Add").color(theme::TEXT_ON_COLOR))
+        container(theme::small("+ Add \u{21b5}").color(theme::TEXT_ON_COLOR))
             .padding([3, 10])
             .style(theme::rounded(theme::EFFECT, 6.0))
     });
