@@ -596,7 +596,9 @@ fn an_instrument_is_replaced_inside_its_chain() {
 
     let new = DeviceId::new(created(&mut session, replace(DeviceTarget::Chain(second))));
 
+    // The chain takes the new instrument's name.
     let expected = Chain {
+        name: session.state().devices[&new].name.clone(),
         devices: vec![new, effect],
         ..before.clone()
     };
@@ -977,4 +979,109 @@ fn a_track_does_not_play_the_parts_no_instrument_has() {
     assert!(moved.has_default_mixer());
     moved.pan = 0.5;
     assert!(!moved.has_default_mixer());
+}
+
+/// A rack of one synth: its chain and the synth in it.
+fn rack(session: &mut Session) -> (DeviceId, ChainId, DeviceId) {
+    let track = add_track(session, "Keys", TrackKind::Instrument);
+    let synth = session.state().tracks[&track].device_chain[0];
+    let container = wrap(session, &[synth]);
+    let only = chains_of(session.state(), container)[0];
+    (container, only, synth)
+}
+
+fn names(session: &Session, id: ChainId, device: DeviceId) -> (String, String) {
+    (
+        chain(session, id).name.clone(),
+        session.state().devices[&device].name.clone(),
+    )
+}
+
+fn both(name: &str) -> (String, String) {
+    (name.to_owned(), name.to_owned())
+}
+
+#[test]
+fn renaming_an_instrument_renames_its_chain_and_back() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (_, only, synth) = rack(&mut session);
+    let original = names(&session, only, synth);
+
+    let rename = EditCommand::DeviceRename {
+        device: synth,
+        name: "Helo".to_owned(),
+    };
+    session.apply(rename).unwrap();
+    assert_eq!(names(&session, only, synth), both("Helo"));
+    session.undo().unwrap();
+    assert_eq!(names(&session, only, synth), original);
+
+    let rename = EditCommand::ChainRename {
+        chain: only,
+        name: "Air".to_owned(),
+    };
+    session.apply(rename).unwrap();
+    assert_eq!(names(&session, only, synth), both("Air"));
+    session.undo().unwrap();
+    assert_eq!(names(&session, only, synth), original);
+}
+
+#[test]
+fn a_swapped_instrument_names_its_chain() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (_, only, _) = rack(&mut session);
+    let kit = StockDevice::DrumKit(Default::default());
+    let expected = kit.default_name().to_owned();
+
+    let swap = EditCommand::GeneratorReplace {
+        target: DeviceTarget::Chain(only),
+        device: DeviceKind::Stock(kit),
+    };
+    session.apply(swap).unwrap();
+
+    assert_eq!(chain(&session, only).name, expected);
+}
+
+#[test]
+fn a_chain_added_with_a_name_names_its_instrument() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let (container, _, _) = rack(&mut session);
+
+    let add = EditCommand::ChainAdd {
+        container,
+        name: Some("Pad".to_owned()),
+        part: None,
+        device: None,
+    };
+    let added = ChainId::new(created(&mut session, add));
+
+    let instrument = chain(&session, added).devices[0];
+    assert_eq!(names(&session, added, instrument), both("Pad"));
+}
+
+#[test]
+fn an_effect_chain_keeps_its_own_name() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let track = add_track(&mut session, "Vox", TrackKind::Audio);
+    let effect = add_gain(&mut session, DeviceTarget::Track(track));
+    let container = wrap(&mut session, &[effect]);
+    let only = chains_of(session.state(), container)[0];
+
+    let rename = EditCommand::ChainRename {
+        chain: only,
+        name: "Dry".to_owned(),
+    };
+    session.apply(rename).unwrap();
+    let rename = EditCommand::DeviceRename {
+        device: effect,
+        name: "Trim".to_owned(),
+    };
+    session.apply(rename).unwrap();
+
+    let kept = ("Dry".to_owned(), "Trim".to_owned());
+    assert_eq!(names(&session, only, effect), kept);
 }

@@ -126,11 +126,11 @@ pub enum DialogMessage {
     InstrumentSearch(String),
     InstrumentPicked(InstrumentChoice),
     InstrumentFilterPicked(InstrumentFilter),
-    /// "One instrument" or "Layered instruments".
-    LayeredPicked(bool),
-    /// Adds an instrument to the layers of a new track, or takes it out.
-    LayerToggled(InstrumentChoice),
-    /// Enter in the instrument list: a layered track toggles the highlighted row, and any
+    /// "One instrument" or "Instrument rack".
+    RackPicked(bool),
+    /// Adds an instrument to the rack of a new track, or takes it out.
+    PickToggled(InstrumentChoice),
+    /// Enter in the instrument list: a rack track toggles the highlighted row, and any
     /// other track, or Ctrl+Enter, is created.
     SubmitPick,
     RescanPlugins,
@@ -314,8 +314,8 @@ impl App {
             DialogMessage::InstrumentFilterPicked(filter) => {
                 return self.relist_instruments(|form| form.filter = filter);
             }
-            DialogMessage::LayeredPicked(layered) => self.pick_layered(layered),
-            DialogMessage::LayerToggled(choice) => self.toggle_layer(choice),
+            DialogMessage::RackPicked(rack) => self.pick_rack(rack),
+            DialogMessage::PickToggled(choice) => self.toggle_pick(choice),
             DialogMessage::SubmitPick => self.submit_pick(),
             DialogMessage::InstrumentPicked(choice) => self.pick_instrument(choice),
             DialogMessage::RescanPlugins => return self.rescan_plugins(),
@@ -348,14 +348,14 @@ impl App {
             return;
         }
         let (kind, name) = (form.kind, form.name().to_owned());
-        if kind == TrackKind::Instrument && form.layered {
-            let layers: Vec<DeviceKind> = form
-                .layers
+        if kind == TrackKind::Instrument && form.rack {
+            let picks: Vec<DeviceKind> = form
+                .picks
                 .iter()
                 .filter_map(|choice| instruments::device(choice, &self.plugin_catalog))
                 .collect();
             self.dialog = None;
-            self.add_layered_track(name, layers);
+            self.add_rack_track(name, picks);
             return;
         }
         // The new track comes with the first instrument, so only another one replaces it.
@@ -376,21 +376,23 @@ impl App {
         self.end_gesture();
     }
 
-    /// Makes an instrument track whose `layers` all play the same notes, as one undo step.
-    fn add_layered_track(&mut self, name: String, layers: Vec<DeviceKind>) {
-        let mut layers = layers.into_iter();
-        let Some(first) = layers.next() else {
+    /// Makes an instrument track with a rack of `picks`, each with notes of its own, as one
+    /// undo step.
+    fn add_rack_track(&mut self, name: String, picks: Vec<DeviceKind>) {
+        let mut picks = picks.into_iter();
+        let Some(first) = picks.next() else {
             return;
         };
         self.begin_gesture("Add track".to_owned());
         if let Some(track) = self.add_track_of(TrackKind::Instrument, name) {
             self.replace_generator(track, first);
-            if layers.len() == 0 {
+            if picks.len() == 0 {
                 self.wrap_in_rack(track);
             }
-            for device in layers {
-                self.add_instrument(track, Some(PartNumber::FIRST), device);
+            for device in picks {
+                self.add_instrument(track, None, device);
             }
+            self.show_instrument(track, PartNumber::FIRST);
         }
         self.end_gesture();
     }
@@ -411,49 +413,49 @@ impl App {
         task
     }
 
-    fn pick_layered(&mut self, layered: bool) {
+    fn pick_rack(&mut self, rack: bool) {
         if let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() {
-            form.layered = layered;
-            // The instrument picked so far is the first layer.
-            if layered
-                && form.layers.is_empty()
+            form.rack = rack;
+            // The instrument picked so far is the first of the rack.
+            if rack
+                && form.picks.is_empty()
                 && instruments::device(&form.instrument, &self.plugin_catalog).is_some()
             {
-                form.layers.push(form.instrument.clone());
+                form.picks.push(form.instrument.clone());
             }
         }
     }
 
-    fn toggle_layer(&mut self, choice: InstrumentChoice) {
+    fn toggle_pick(&mut self, choice: InstrumentChoice) {
         self.pick_instrument(choice.clone());
         if let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() {
-            match form.layers.iter().position(|layer| *layer == choice) {
+            match form.picks.iter().position(|pick| *pick == choice) {
                 Some(at) => {
-                    form.layers.remove(at);
+                    form.picks.remove(at);
                 }
-                None => form.layers.push(choice),
+                None => form.picks.push(choice),
             }
         }
     }
 
-    /// A rescan can take away a plugin that is picked as a layer.
-    pub(crate) fn drop_missing_layers(&mut self) {
+    /// A rescan can take away a picked plugin.
+    pub(crate) fn drop_missing_picks(&mut self) {
         if let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() {
-            form.layers
-                .retain(|layer| instruments::device(layer, &self.plugin_catalog).is_some());
+            form.picks
+                .retain(|pick| instruments::device(pick, &self.plugin_catalog).is_some());
         }
     }
 
     fn submit_pick(&mut self) {
         if let Some(Dialog::AddTrack(form)) = &self.dialog
             && form.kind == TrackKind::Instrument
-            && form.layered
+            && form.rack
             && !self.view.modifiers.command()
         {
             let (rows, _) = instruments::rows(&self.plugin_catalog, &form.search, form.filter);
             if instruments::is_listed(&rows, &form.instrument) {
                 let choice = form.instrument.clone();
-                self.toggle_layer(choice);
+                self.toggle_pick(choice);
             }
             return;
         }

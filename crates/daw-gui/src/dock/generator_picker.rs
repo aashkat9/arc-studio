@@ -1,7 +1,7 @@
 //! The pop-up that picks an instrument: to swap a track's or a chain's, or to add one. It sits
 //! above the Change button of the generator's card, or above the piano roll's instrument list.
 
-use daw_model::{DeviceId, DeviceTarget, PartNumber, TrackId};
+use daw_model::{DeviceTarget, PartNumber, TrackId};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack};
 use iced::{Alignment, Color, Element, Length, Padding, Theme};
 
@@ -34,10 +34,6 @@ pub enum PickerPurpose {
     Change(DeviceTarget),
     /// Joins the track's instruments, with a part of its own.
     Add,
-    /// Joins the track's instruments, playing this part too.
-    Layer(PartNumber),
-    /// Joins a nested instrument container, playing the notes its chains do.
-    LayerIn(DeviceId),
     /// Joins the track's instruments, to play this part, which nothing plays.
     ForPart(PartNumber),
 }
@@ -70,10 +66,7 @@ fn open_layer(app: &App) -> Option<Element<'_, Message>> {
             let id = generator_of(state, target)?;
             instruments::choice_of(&state.devices.get(&id)?.kind)
         }
-        PickerPurpose::Add
-        | PickerPurpose::Layer(_)
-        | PickerPurpose::LayerIn(_)
-        | PickerPurpose::ForPart(_) => None,
+        PickerPurpose::Add | PickerPurpose::ForPart(_) => None,
     };
     let hint = match picker.purpose {
         PickerPurpose::Change(_) => {
@@ -83,9 +76,6 @@ fn open_layer(app: &App) -> Option<Element<'_, Message>> {
             "It starts with no notes. The track's effects stay with the first instrument."
         }
         PickerPurpose::Add => "It starts with no notes. Undo removes it.",
-        PickerPurpose::Layer(_) | PickerPurpose::LayerIn(_) => {
-            "It plays the same notes. Undo removes it."
-        }
         PickerPurpose::ForPart(_) => "It will play these notes. Undo removes it.",
     };
     let color = track_color(state, picker.track);
@@ -141,10 +131,7 @@ fn open_layer(app: &App) -> Option<Element<'_, Message>> {
         // The panel's right edge lines up with the button's, at the end of the card it is for.
         let card = match picker.purpose {
             PickerPurpose::Change(target) => generator_of(state, target)?,
-            PickerPurpose::LayerIn(container) => container,
-            PickerPurpose::Add | PickerPurpose::Layer(_) | PickerPurpose::ForPart(_) => {
-                generator.id
-            }
+            PickerPurpose::Add | PickerPurpose::ForPart(_) => generator.id,
         };
         let right = app
             .device_row()

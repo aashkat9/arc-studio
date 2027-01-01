@@ -7,17 +7,19 @@ use daw_model::{
     TrackId,
 };
 
+use iced::time::Instant;
+
 use crate::app::App;
 use crate::layout;
 
-use super::{chain_of, generator_of};
+use super::{chain_of, generator_of, takes_container};
 
-/// The narrow + at the end of an open chain.
+/// The narrow + at the end of an empty instrument chain.
 pub(crate) const SLOT_WIDTH: f32 = 28.0;
 /// The "+ Layer" tab and the space between it and the instrument's card.
-pub(crate) const LAYER_TAB_WIDTH: f32 = 46.0;
+pub(crate) const INSTRUMENT_TAB_WIDTH: f32 = 72.0;
 /// Around the cards of an outermost frame. Each frame inside is this much smaller, down to it.
-const FRAME_PADDING: f32 = 6.0;
+const FRAME_PADDING: f32 = 8.0;
 const FRAME_STEP: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,16 +31,13 @@ pub(crate) enum Item {
         index: usize,
     },
     /// The space before the card at `index` of `owner`, or after its last one.
-    Gap {
-        owner: DeviceTarget,
-        index: usize,
-        /// Whether an effect may be added there.
-        insert: bool,
-    },
-    /// The + that adds an effect to an open chain.
+    Gap { owner: DeviceTarget, index: usize },
+    /// The end of an open chain, where its "Add effects" strip is.
     Slot(ChainId),
+    /// Room that only a frame takes: before an open container, and after an empty chain.
+    Space,
     /// "+ Layer" beside a track's only instrument.
-    LayerTab(TrackId),
+    InstrumentTab(TrackId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,6 +65,10 @@ pub(crate) struct Frame {
     pub head: Option<(f32, f32)>,
     /// How far it reaches around its cards.
     pub padding: f32,
+    /// Where an effect container's dark panel ends.
+    pub panel_right: f32,
+    /// The chain has devices, so it has an "Add effects" strip.
+    pub filled: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -73,14 +76,24 @@ pub(crate) struct DeviceRow {
     pub items: Vec<Placed>,
     /// Outer frames come before the ones inside them.
     pub frames: Vec<Frame>,
+    /// Effect containers with no open chain, whose card is a pink frame of its own.
+    pub panels: Vec<DeviceId>,
     /// Where the Add effect card after the last device starts.
     pub add_left: f32,
+    /// The row ends at an open instrument rack, so it has no Add effect card: effects go into
+    /// the shown instrument from its frame's strip.
+    pub ends_at_rack: bool,
 }
 
 impl DeviceRow {
     /// The width of everything in the row, with the padding at both ends.
     pub(crate) fn width(&self) -> f32 {
-        self.add_left + layout::ADD_CARD_WIDTH + layout::DOCK_PADDING
+        let add_card = if self.ends_at_rack {
+            0.0
+        } else {
+            layout::ADD_CARD_WIDTH
+        };
+        self.add_left + add_card + layout::DOCK_PADDING
     }
 
     pub(crate) fn card(&self, device: DeviceId) -> Option<Placed> {
@@ -92,12 +105,13 @@ impl DeviceRow {
     pub(crate) fn cards(&self) -> impl Iterator<Item = (DeviceId, Placed)> + '_ {
         self.items.iter().filter_map(|placed| match placed.item {
             Item::Card { device, .. } => Some((device, *placed)),
-            Item::Gap { .. } | Item::Slot(_) | Item::LayerTab(_) => None,
+            Item::Gap { .. } | Item::Slot(_) | Item::Space | Item::InstrumentTab(_) => None,
         })
     }
 
     /// How far below a card's usual top, and above its usual bottom, `placed` sits. Each open
-    /// effect container around it takes a header, and its well a little more.
+    /// effect container around it takes a header, and its panel a little more. A card that is
+    /// its own pink frame reaches out by the frame instead.
     pub(crate) fn insets(&self, placed: Placed) -> (f32, f32) {
         let (mut top, mut bottom) = (0.0, 0.0);
         for frame in &self.frames {
@@ -105,13 +119,34 @@ impl DeviceRow {
                 continue;
             };
             if placed.left == card_left {
-                top += layout::FRAME_HEADER_HEIGHT;
+                top += layout::PANEL_HEADER;
             } else if placed.left >= card_right && placed.right() <= frame.right {
-                top += layout::FRAME_HEADER_HEIGHT + layout::WELL_PADDING;
-                bottom += layout::WELL_PADDING;
+                top += layout::PANEL_HEADER;
+                bottom += layout::PANEL_BOTTOM;
             }
         }
+        if let Item::Card { device, .. } = placed.item
+            && self.panels.contains(&device)
+        {
+            top -= layout::EFFECT_PADDING;
+            bottom -= layout::EFFECT_PADDING;
+        }
         (top, bottom)
+    }
+
+    /// The chain whose "Add effects" strip opens with the pointer at `x`: that of the
+    /// innermost frame under it, if it has devices.
+    pub(crate) fn strip_at(&self, x: f32) -> Option<ChainId> {
+        self.frames
+            .iter()
+            .rfind(|frame| {
+                let left = frame
+                    .head
+                    .map_or(frame.left, |(card_left, _)| card_left - frame.padding);
+                x >= left && x < frame.right
+            })
+            .filter(|frame| frame.filled)
+            .map(|frame| frame.chain)
     }
 
     /// The right edge of a card, or of the frame that follows it when it is an open container.
@@ -139,10 +174,19 @@ impl DeviceRow {
         let inside_dragged = |frame: &Frame| {
             own.is_some_and(|(left, right)| frame.left >= left && frame.right <= right)
         };
+        let is_effect_container = state.devices.get(&dragged).is_some_and(|device| {
+            matches!(device.kind, DeviceKind::Container(_))
+                && device.category() == DeviceCategory::Effect
+        });
+        let refused = |frame: &Frame| {
+            is_effect_container && !takes_container(state, DeviceTarget::Chain(frame.chain))
+        };
         let owner = self
             .frames
             .iter()
-            .rfind(|frame| x >= frame.left && x < frame.right && !inside_dragged(frame))
+            .rfind(|frame| {
+                x >= frame.left && x < frame.right && !inside_dragged(frame) && !refused(frame)
+            })
             .map_or(top, |frame| DeviceTarget::Chain(frame.chain));
         let passed = self
             .items
@@ -157,7 +201,7 @@ impl DeviceRow {
                         && device != dragged
                         && (placed.left + self.block_right(device, **placed)) / 2.0 < x
                 }
-                Item::Gap { .. } | Item::Slot(_) | Item::LayerTab(_) => false,
+                Item::Gap { .. } | Item::Slot(_) | Item::Space | Item::InstrumentTab(_) => false,
             })
             .count();
         let first =
@@ -173,13 +217,13 @@ pub(crate) fn layout(
     target: DeviceTarget,
     open: &dyn Fn(DeviceId) -> Option<ChainId>,
     width: &dyn Fn(&DeviceInstance) -> f32,
-    hovered: Option<(DeviceTarget, usize)>,
+    strips: &[(ChainId, f32)],
 ) -> DeviceRow {
     let mut builder = Builder {
         state,
         open,
         width,
-        hovered,
+        strips,
         row: DeviceRow::default(),
         x: 0.0,
     };
@@ -193,7 +237,8 @@ struct Builder<'a> {
     state: &'a ProjectState,
     open: &'a dyn Fn(DeviceId) -> Option<ChainId>,
     width: &'a dyn Fn(&DeviceInstance) -> f32,
-    hovered: Option<(DeviceTarget, usize)>,
+    /// The chains whose "Add effects" strips are open, and how far, from 0 to 1.
+    strips: &'a [(ChainId, f32)],
     row: DeviceRow,
     x: f32,
 }
@@ -208,26 +253,8 @@ impl Builder<'_> {
         self.x += width;
     }
 
-    /// A gap `width` wide, or wider under the pointer. Nothing goes ahead of an instrument,
-    /// and the strip after an open chain stands for the gap at its end.
     fn gap(&mut self, owner: DeviceTarget, index: usize, width: f32) {
-        let first = usize::from(generator_of(self.state, owner).is_some());
-        let len = chain_of(self.state, owner).map_or(0, |chain| chain.len());
-        let ends_a_frame = matches!(owner, DeviceTarget::Chain(_)) && index == len;
-        let insert = index >= first && !ends_a_frame;
-        let width = if insert && self.hovered == Some((owner, index)) {
-            layout::OPEN_GAP
-        } else {
-            width
-        };
-        self.push(
-            Item::Gap {
-                owner,
-                index,
-                insert,
-            },
-            width,
-        );
+        self.push(Item::Gap { owner, index }, width);
     }
 
     /// The cards of `owner`, each followed by its open chain, then the gap after the last.
@@ -247,28 +274,58 @@ impl Builder<'_> {
                 && device.category() == DeviceCategory::Generator
                 && !matches!(device.kind, DeviceKind::Container(_))
             {
-                self.push(Item::LayerTab(track), LAYER_TAB_WIDTH);
+                self.push(Item::InstrumentTab(track), INSTRUMENT_TAB_WIDTH);
             }
             let card = Item::Card {
                 device: device.id,
                 owner,
                 index,
             };
+            if matches!(device.kind, DeviceKind::Container(_))
+                && device.category() == DeviceCategory::Effect
+            {
+                if (self.open)(device.id).is_some() {
+                    // Room for its frame, which reaches left of the card.
+                    self.push(Item::Space, layout::EFFECT_PADDING);
+                } else {
+                    self.row.panels.push(device.id);
+                }
+            }
             self.push(card, (self.width)(device));
             if matches!(device.kind, DeviceKind::Container(_))
                 && let Some(chain) = (self.open)(device.id)
             {
                 self.frame(device.id, chain, depth);
+                // An open instrument shows its own chain, not what comes after its rack.
+                if device.category() == DeviceCategory::Generator {
+                    self.row.ends_at_rack = true;
+                    return;
+                }
             }
         }
         if !devices.is_empty() {
-            self.gap(owner, devices.len(), layout::CARD_GAP);
+            // Nothing follows the last card inside an instrument's frame but its strip.
+            let width = if self.is_instrument_chain(owner) {
+                0.0
+            } else {
+                layout::CARD_GAP
+            };
+            self.gap(owner, devices.len(), width);
         }
+    }
+
+    fn is_instrument_chain(&self, owner: DeviceTarget) -> bool {
+        let DeviceTarget::Chain(chain) = owner else {
+            return false;
+        };
+        self.state
+            .container_of(chain)
+            .and_then(|id| self.state.devices.get(&id))
+            .is_some_and(|container| container.category() == DeviceCategory::Generator)
     }
 
     fn frame(&mut self, container: DeviceId, chain: ChainId, depth: u8) {
         let owner = DeviceTarget::Chain(chain);
-        let padding = (FRAME_PADDING - FRAME_STEP * f32::from(depth)).max(FRAME_STEP);
         let is_empty = chain_of(self.state, owner).is_none_or(<[DeviceId]>::is_empty);
         let head = self
             .row
@@ -278,9 +335,20 @@ impl Builder<'_> {
                 found.is_some_and(|found| found.category() == DeviceCategory::Effect)
             })
             .map(|card| (card.left, card.right()));
+        let padding = if head.is_some() {
+            layout::EFFECT_PADDING
+        } else {
+            (FRAME_PADDING - FRAME_STEP * f32::from(depth)).max(FRAME_STEP)
+        };
         // The first gap of a chain with devices is the one before its first card. An empty
-        // chain has only the gap before its slot.
-        self.gap(owner, 0, layout::CARD_GAP);
+        // chain has only the gap before its slot. An effect container's frame starts at its
+        // card, and an instrument's after a gap of its own.
+        let lead = if head.is_none() {
+            layout::CARD_GAP + padding
+        } else {
+            layout::CARD_GAP
+        };
+        self.gap(owner, 0, lead);
         let at = self.row.frames.len();
         self.row.frames.push(Frame {
             chain,
@@ -289,19 +357,34 @@ impl Builder<'_> {
             right: self.x,
             head,
             padding,
+            panel_right: self.x,
+            filled: !is_empty,
         });
         if !is_empty {
             self.chain(owner, depth + 1);
+            // The frame is even on all sides until its strip opens.
+            let open = self.strips.iter().find(|(found, _)| *found == chain);
+            let open = open.map_or(0.0, |(_, open)| *open);
+            let width = padding + (layout::ADD_STRIP_WIDTH - padding) * open;
+            self.row.frames[at].panel_right = self.x;
+            self.push(Item::Slot(chain), width);
+        } else if head.is_some() {
+            self.push(Item::Slot(chain), layout::EMPTY_CHAIN_WIDTH);
+            self.push(Item::Space, layout::CARD_GAP);
+            self.row.frames[at].panel_right = self.x;
+            self.push(Item::Space, padding);
+        } else {
+            self.push(Item::Slot(chain), SLOT_WIDTH);
+            self.push(Item::Space, padding);
         }
-        self.push(Item::Slot(chain), SLOT_WIDTH);
-        self.row.frames[at].right = self.x + padding;
+        self.row.frames[at].right = self.x;
     }
 }
 
 impl App {
     /// The chain shown beside `container`, whether or not it is folded. In a track's own
     /// instrument container it plays the part the piano roll writes for, and the stored
-    /// choice only decides between layered chains.
+    /// choice only decides between chains that share one.
     pub(crate) fn open_chain(&self, container: DeviceId) -> Option<ChainId> {
         let state = self.session.as_ref()?.state();
         let DeviceKind::Container(found) = &state.devices.get(&container)?.kind else {
@@ -355,12 +438,16 @@ impl App {
             self.open_chain(container)
         };
         // A dragged card has its own marker, and the row must not move under it.
-        let hovered = self
-            .view
-            .hovered_gap
-            .filter(|_| self.view.device_drag.is_none());
         let width = |device: &DeviceInstance| self.card_width(state, device);
-        Some(layout(state, target, &open, &width, hovered))
+        let now = Instant::now();
+        let strips: Vec<(ChainId, f32)> = self
+            .view
+            .effect_strips
+            .iter()
+            .filter(|_| self.view.device_drag.is_none())
+            .map(|(chain, open)| (*chain, open.interpolate(0.0, 1.0, now)))
+            .collect();
+        Some(layout(state, target, &open, &width, &strips))
     }
 }
 
@@ -400,7 +487,7 @@ mod tests {
 
         let row = app.device_row().unwrap();
 
-        assert_eq!(spans(&row), [(10.0, 180.0), (188.0, 358.0)]);
+        assert_eq!(spans(&row), [(10.0, 180.0), (192.0, 362.0)]);
         let cards = 2.0 * (170.0 + layout::CARD_GAP);
         assert_eq!(row.width(), 10.0 + cards + layout::ADD_CARD_WIDTH + 10.0);
         assert!(row.frames.is_empty());
@@ -435,8 +522,9 @@ mod tests {
         let head = row.card(outer).unwrap();
         assert_eq!(around.head, Some((head.left, head.right())));
         let slot = row.items.iter().find(|p| p.item == Item::Slot(chain));
-        assert!(around.right > slot.unwrap().right());
-        // The inner frame, around its own card, stays inside the outer well.
+        // The frame's right edge is where its strip opens.
+        assert_eq!(around.right, slot.unwrap().right());
+        // The inner frame, around its own card, stays inside the outer panel.
         let (inner_left, _) = within.head.unwrap();
         assert_eq!(inner_left, row.card(inner).unwrap().left);
         assert!(inner_left - within.padding >= head.right());
@@ -457,7 +545,7 @@ mod tests {
             let row = app.device_row().unwrap();
             let found = row.items.iter();
             found
-                .filter(|placed| matches!(placed.item, Item::LayerTab(_)))
+                .filter(|placed| matches!(placed.item, Item::InstrumentTab(_)))
                 .count()
         };
         app.view.dock_target = Some(DeviceTarget::Track(track));
@@ -468,7 +556,7 @@ mod tests {
 
         app.view.dock_target = Some(DeviceTarget::Track(track));
         let before = app.session.as_ref().unwrap().state().clone();
-        let _ = app.update(Message::Dock(DockMessage::AddFirstLayer(track)));
+        let _ = app.update(Message::Dock(DockMessage::AddInstrument(track)));
         let _ = app.update(Message::Dock(DockMessage::ConfirmGenerator));
 
         // A rack, whose open instrument is in a chain: neither has a tab.
@@ -500,10 +588,10 @@ mod tests {
         };
         let state = app.session.as_ref().unwrap().state();
         let card = row.card(state.chains[&chain].devices[0]).unwrap();
-        assert_eq!(frame.left, card.left - 6.0);
+        assert_eq!(frame.left, card.left - frame.padding);
         // An instrument rack's card is not inside its frame.
         assert_eq!(frame.head, None);
-        assert!(row.card(after).unwrap().left > frame.right);
+        assert!(row.card(after).is_none());
         let state = app.session.as_ref().unwrap().state();
         // Over the frame it goes into the chain, never ahead of its instrument.
         assert_eq!(
@@ -524,73 +612,42 @@ mod tests {
     }
 
     #[test]
-    fn a_hovered_gap_opens_to_the_right_of_where_it_was() {
-        let dir = TempDir::new().unwrap();
-        let mut app = app_with_project(&dir);
-        let master = DeviceTarget::Master;
-        app.view.dock_target = Some(master);
-        gain(&mut app, master);
-        gain(&mut app, master);
-        let gap = |app: &App| {
-            let row = app.device_row().unwrap();
-            row.items
-                .iter()
-                .copied()
-                .find(|placed| {
-                    matches!(placed.item, Item::Gap { owner, index: 1, .. } if owner == master)
-                })
-                .unwrap()
-        };
-        let closed = gap(&app);
-
-        app.view.hovered_gap = Some((master, 1));
-
-        let open = gap(&app);
-        assert_eq!((closed.width, open.width), (8.0, layout::OPEN_GAP));
-        assert_eq!(open.left, closed.left);
-    }
-
-    #[test]
-    fn no_gap_opens_while_a_card_is_dragged() {
+    fn neighbouring_cards_and_frames_are_twelve_apart() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         let master = DeviceTarget::Master;
         app.view.dock_target = Some(master);
         let first = gain(&mut app, master);
-        gain(&mut app, master);
-        app.view.hovered_gap = Some((master, 1));
-        let _ = app.update(Message::Dock(DockMessage::ReorderStart(first)));
+        let command = EditCommand::ContainerAdd {
+            target: master,
+            index: None,
+            name: None,
+        };
+        let container = DeviceId::new(edit(&mut app, command).unwrap());
+        let chain = app.open_chain(container).unwrap();
+        let inside = gain(&mut app, DeviceTarget::Chain(chain));
+        let after = gain(&mut app, master);
 
         let row = app.device_row().unwrap();
 
-        let opened = row.items.iter().any(|placed| {
-            matches!(placed.item, Item::Gap { .. }) && placed.width == layout::OPEN_GAP
-        });
-        assert!(!opened);
-    }
+        let card = |id| row.card(id).unwrap();
+        // The frame, not the card in it, is a gap away from its neighbor.
+        assert_eq!(
+            card(container).left - row.frames[0].padding - card(first).right(),
+            layout::CARD_GAP
+        );
+        assert_eq!(
+            card(inside).left - card(container).right(),
+            layout::CARD_GAP
+        );
+        assert_eq!(card(after).left - row.frames[0].right, layout::CARD_GAP);
 
-    #[test]
-    fn no_gap_opens_ahead_of_an_instrument() {
-        let dir = TempDir::new().unwrap();
-        let mut app = app_with_project(&dir);
-        // An instrument track, whose instrument is in a container.
-        wrap(&mut app);
-        let target = app.view.dock_target.unwrap();
-        gain(&mut app, target);
-        app.view.hovered_gap = Some((target, 0));
-
+        let (rack, _) = wrap(&mut app);
         let row = app.device_row().unwrap();
-
-        let lead = row.items[0];
-        assert!(matches!(
-            lead.item,
-            Item::Gap {
-                index: 0,
-                insert: false,
-                ..
-            }
-        ));
-        assert_eq!(lead.width, layout::DOCK_PADDING);
+        let before_frame = row.frames[0].left - row.card(rack).unwrap().right();
+        assert_eq!(before_frame, layout::CARD_GAP);
+        assert!(row.ends_at_rack);
+        assert_eq!(row.width(), row.add_left + layout::DOCK_PADDING);
     }
 
     #[test]
@@ -615,7 +672,7 @@ mod tests {
         let row = app.device_row().unwrap();
 
         let padding: Vec<f32> = row.frames.iter().map(|frame| frame.padding).collect();
-        assert_eq!(padding, [6.0, 4.0]);
+        assert_eq!(padding, [layout::EFFECT_PADDING; 2]);
         let slots = row
             .items
             .iter()
@@ -647,7 +704,7 @@ mod tests {
 
         assert_eq!(app.open_chain(container), Some(drums));
         assert_eq!(app.shown_pad().map(|(device, _)| device), Some(kit));
-        // A chain layered on the same part is opened by the stored choice.
+        // A chain on the same part is opened by the stored choice.
         let layer = add_chain(&mut app, container, "Layer", Some(part), None);
         assert_eq!(app.open_chain(container), Some(drums));
         app.view.open_chains.insert(container, layer);
@@ -657,5 +714,234 @@ mod tests {
         assert_eq!(app.open_chain(container), Some(drums));
         app.undo();
         assert_eq!(app.open_chain(container), Some(layer));
+    }
+
+    #[test]
+    fn an_open_rack_shows_only_its_instrument_until_folded() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (rack, chain) = wrap(&mut app);
+        let target = app.view.dock_target.unwrap();
+        let after = gain(&mut app, target);
+
+        let row = app.device_row().unwrap();
+
+        assert!(row.card(after).is_none());
+        assert!(row.ends_at_rack);
+        // The frame is even around the card until the pointer opens its strip.
+        let [frame] = row.frames[..] else {
+            panic!("one open chain");
+        };
+        let last = row.cards().last().unwrap().1;
+        assert_eq!(frame.right - last.right(), frame.padding);
+
+        let open = iced::Animation::new(true);
+        app.view.effect_strips = vec![(chain, open)];
+        let row = app.device_row().unwrap();
+        let width = row.frames[0].right - last.right();
+        assert_eq!(width, layout::ADD_STRIP_WIDTH);
+
+        // Selecting an effect that follows the rack folds it, which shows the effect.
+        let shown = DockMessage::ShowDevice {
+            target,
+            device: after,
+        };
+        let _ = app.update(Message::Dock(shown));
+        assert!(app.view.folded_containers.contains(&rack));
+        let row = app.device_row().unwrap();
+        assert!(row.card(after).is_some());
+        assert!(!row.ends_at_rack);
+
+        // Unfolding it hides the effect again, so the rack is selected in its place.
+        let _ = app.update(Message::Dock(DockMessage::ToggleFold(rack)));
+        assert_eq!(app.view.selected_device, Some(rack));
+    }
+
+    fn effect_container(app: &mut App, target: DeviceTarget) -> DeviceId {
+        let command = EditCommand::ContainerAdd {
+            target,
+            index: None,
+            name: None,
+        };
+        DeviceId::new(edit(app, command).unwrap())
+    }
+
+    /// An effect container on the master with a gain in its chain.
+    fn filled(app: &mut App) -> (DeviceId, ChainId) {
+        app.view.dock_target = Some(DeviceTarget::Master);
+        let container = effect_container(app, DeviceTarget::Master);
+        let chain = app.open_chain(container).unwrap();
+        gain(app, DeviceTarget::Chain(chain));
+        (container, chain)
+    }
+
+    fn point(app: &mut App, x: Option<f32>) {
+        let pointer = x.map(|x| iced::Point::new(x, 100.0));
+        let _ = app.update(Message::Dock(DockMessage::RowHover(pointer)));
+    }
+
+    /// Each strip with whether it is open or opening.
+    fn strips(app: &App) -> Vec<(ChainId, bool)> {
+        let strips = app.view.effect_strips.iter();
+        strips.map(|(chain, open)| (*chain, open.value())).collect()
+    }
+
+    #[test]
+    fn an_effect_frame_rests_five_around_its_panel() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, chain) = filled(&mut app);
+
+        let row = app.device_row().unwrap();
+
+        let [frame] = row.frames[..] else {
+            panic!("one open chain");
+        };
+        let card = row.card(container).unwrap();
+        assert_eq!(card.width, layout::CONTAINER_CARD_WIDTH);
+        assert_eq!(card.left - frame.padding, layout::DOCK_PADDING);
+        // A filled chain has no add button, only the frame's own edge.
+        let slot = row.items.iter().find(|p| p.item == Item::Slot(chain));
+        let slot = slot.unwrap();
+        assert_eq!(slot.width, layout::EFFECT_PADDING);
+        assert_eq!((slot.left, slot.right()), (frame.panel_right, frame.right));
+    }
+
+    #[test]
+    fn an_empty_chain_has_a_box_inside_the_panel() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        app.view.dock_target = Some(DeviceTarget::Master);
+        let container = effect_container(&mut app, DeviceTarget::Master);
+        let chain = app.open_chain(container).unwrap();
+
+        let row = app.device_row().unwrap();
+
+        let [frame] = row.frames[..] else {
+            panic!("one open chain");
+        };
+        let slot = row.items.iter().find(|p| p.item == Item::Slot(chain));
+        let slot = slot.unwrap();
+        assert_eq!(slot.width, layout::EMPTY_CHAIN_WIDTH);
+        assert_eq!(frame.panel_right, slot.right() + layout::CARD_GAP);
+        assert_eq!(frame.right, frame.panel_right + layout::EFFECT_PADDING);
+        assert_eq!(row.strip_at(slot.left + 1.0), None);
+        // The widgets follow one another, so the row's x must too.
+        for pair in row.items.windows(2) {
+            assert_eq!(pair[0].right(), pair[1].left);
+        }
+        drop(app.view());
+    }
+
+    #[test]
+    fn pointing_anywhere_in_a_frame_opens_its_strip() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, chain) = filled(&mut app);
+        let row = app.device_row().unwrap();
+        let (card, frame) = (row.card(container).unwrap(), row.frames[0]);
+
+        // Over the list of chains, the panel's cards and its right edge alike.
+        for x in [card.left + 1.0, card.right() + 40.0, frame.right - 1.0] {
+            point(&mut app, Some(x));
+            assert_eq!(strips(&app), [(chain, true)], "at {x}");
+        }
+        point(&mut app, Some(frame.right + 40.0));
+        assert_eq!(strips(&app), [(chain, false)]);
+    }
+
+    #[test]
+    fn the_innermost_frame_takes_the_pointer() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, outer) = filled(&mut app);
+        // Only `arc`, or an old project, puts a container inside one.
+        let inner = effect_container(&mut app, DeviceTarget::Chain(outer));
+        let chain = app.open_chain(inner).unwrap();
+        gain(&mut app, DeviceTarget::Chain(chain));
+
+        let row = app.device_row().unwrap();
+
+        let card = row.card(inner).unwrap();
+        assert_eq!(row.strip_at(card.left + 1.0), Some(chain));
+        assert_eq!(row.strip_at(card.left - 10.0), Some(outer));
+    }
+
+    #[test]
+    fn the_strip_left_behind_closes_while_the_next_opens() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (first, first_chain) = filled(&mut app);
+        let second = effect_container(&mut app, DeviceTarget::Master);
+        let second_chain = app.open_chain(second).unwrap();
+        gain(&mut app, DeviceTarget::Chain(second_chain));
+        let row = app.device_row().unwrap();
+        let inside = |id| row.card(id).unwrap().left + 1.0;
+        let (a, b) = (inside(first), inside(second));
+
+        point(&mut app, Some(a));
+        // Long enough for the strip to be on its way when it is left.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        point(&mut app, Some(b + 60.0));
+
+        let found = strips(&app);
+        assert!(found.contains(&(second_chain, true)), "{found:?}");
+        assert!(!found.contains(&(first_chain, true)), "{found:?}");
+    }
+
+    #[test]
+    fn no_strip_opens_during_a_drag() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = filled(&mut app);
+        let loose = gain(&mut app, DeviceTarget::Master);
+        let at_rest = app.device_row().unwrap();
+        let x = at_rest.card(container).unwrap().left + 1.0;
+
+        let _ = app.update(Message::Dock(DockMessage::ReorderStart(loose)));
+        app.view.effect_strips = vec![(at_rest.frames[0].chain, iced::Animation::new(true))];
+
+        assert_eq!(app.device_row().unwrap().frames, at_rest.frames);
+        point(&mut app, Some(x));
+        assert_eq!(app.device_row().unwrap().frames, at_rest.frames);
+    }
+
+    #[test]
+    fn a_dragged_container_lands_outside_another() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        let (_, chain) = filled(&mut app);
+        let other = effect_container(&mut app, master);
+
+        let row = app.device_row().unwrap();
+
+        let state = app.session.as_ref().unwrap().state();
+        let over = row.frames[0].panel_right - 20.0;
+        assert_eq!(row.landing(state, master, other, over).0, master);
+        let plain = state.chains[&chain].devices[0];
+        assert_eq!(
+            row.landing(state, master, plain, over).0,
+            DeviceTarget::Chain(chain)
+        );
+    }
+
+    #[test]
+    fn a_folded_or_split_container_is_its_own_frame() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = filled(&mut app);
+        app.view.folded_containers.insert(container);
+
+        let row = app.device_row().unwrap();
+
+        let card = row.card(container).unwrap();
+        let framed = layout::CONTAINER_CARD_WIDTH + 2.0 * layout::EFFECT_PADDING;
+        assert_eq!((card.left, card.width), (layout::DOCK_PADDING, framed));
+        assert_eq!(
+            row.insets(card),
+            (-layout::EFFECT_PADDING, -layout::EFFECT_PADDING)
+        );
+        drop(app.view());
     }
 }

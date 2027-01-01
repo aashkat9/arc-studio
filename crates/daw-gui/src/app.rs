@@ -17,7 +17,7 @@ use iced::keyboard::{
 };
 use iced::widget::canvas::Cache;
 use iced::widget::{Space, button, column, container, row};
-use iced::{Alignment, Element, Length, Subscription, Task, event, mouse, time, window};
+use iced::{Alignment, Animation, Element, Length, Subscription, Task, event, mouse, time, window};
 
 use crate::arrange_rows::{Lane, RowKind};
 use crate::arrivals;
@@ -315,7 +315,9 @@ impl Message {
 fn opens_context_menu(message: &Message) -> bool {
     match message {
         Message::Instrument(InstrumentMessage::OpenMenu(_))
-        | Message::Dock(DockMessage::CardMenu { .. } | DockMessage::SlotMenu(_)) => true,
+        | Message::Dock(
+            DockMessage::CardMenu { .. } | DockMessage::SlotMenu(_) | DockMessage::AddChainMenu(_),
+        ) => true,
         Message::PianoRoll(PianoRollMessage::OpenNoteMenu { .. }) => true,
         Message::SubTracks(SubTrackMessage::OpenTrackMenu(_) | SubTrackMessage::OpenMenu(_)) => {
             true
@@ -386,8 +388,12 @@ pub struct ViewState {
     pub(crate) split_containers: HashSet<DeviceId>,
     /// Instrument racks shown as mixer strips.
     pub(crate) mixer_containers: HashSet<DeviceId>,
-    /// The gap in the row of cards under the pointer.
-    pub(crate) hovered_gap: Option<(DeviceTarget, usize)>,
+    /// The chains whose "Add effects" strip is open, opening or closing.
+    pub(crate) effect_strips: Vec<(ChainId, Animation<bool>)>,
+    /// Where the pointer last was in the row of cards, kept while a menu covers the row.
+    pub(crate) row_pointer: Option<iced::Point>,
+    /// The rack whose "Collapse" or "Expand" is turning green, or back.
+    pub(crate) fold_hover: Option<(DeviceId, Animation<bool>)>,
     /// Mixer strips showing their chains.
     pub(crate) unfolded_strips: HashSet<DeviceTarget>,
     /// The chain row of a container card under the pointer, where a dragged device can drop.
@@ -786,8 +792,9 @@ impl App {
                     | DockMessage::ExtendRange(_)
                     | DockMessage::CardMenu { .. }
                     | DockMessage::SlotMenu(_)
-                    | DockMessage::GapEnter(..)
-                    | DockMessage::GapExit(..)
+                    | DockMessage::AddChainMenu(_)
+                    | DockMessage::FoldHover(..)
+                    | DockMessage::RowHover(_)
                     | DockMessage::ReorderMove(_)
             )
         );
@@ -925,21 +932,22 @@ impl App {
             Message::Dock(
                 DockMessage::ChainRowEnter(_)
                     | DockMessage::ChainRowExit(_)
-                    | DockMessage::GapEnter(..)
-                    | DockMessage::GapExit(..)
+                    | DockMessage::FoldHover(..)
+                    | DockMessage::RowHover(_)
             )
         ) {
             return self.dispatch(message);
         }
         let is_background = matches!(message, Message::Tick | Message::Autosave);
-        // Neither is the user doing something else: a resize edge reports the pointer passing
-        // over it, and the library reports every release and Alt press, the click that opens a
-        // menu included.
+        // None of these is the user doing something else: a resize edge reports the pointer
+        // passing over it, the library reports every release and Alt press, the click that opens
+        // a menu included, and the row of cards reports its scroll whenever its width changes,
+        // as when a strip closes under that menu.
         let is_passive = matches!(
             message,
             Message::Drag(_)
                 | Message::Browser(BrowserMessage::ResizeHover(_))
-                | Message::Dock(DockMessage::ResizeHover(_))
+                | Message::Dock(DockMessage::ResizeHover(_) | DockMessage::RowScrolled(_))
                 | Message::Instrument(InstrumentMessage::ResizeHover(_))
         );
         if !is_background && !is_passive {
@@ -1276,6 +1284,16 @@ impl App {
             || self.is_recording()
             || !self.clip_fades.is_empty()
             || self.view.piano_roll.audition.is_some()
+            || self
+                .view
+                .effect_strips
+                .iter()
+                .any(|(_, open)| open.is_animating(Instant::now()))
+            || self
+                .view
+                .fold_hover
+                .as_ref()
+                .is_some_and(|(_, lit)| lit.is_animating(Instant::now()))
             || self.meters.values().any(|meter| !meter.is_resting())
     }
 
@@ -1936,7 +1954,7 @@ pub(crate) fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
 /// With a card up, Enter presses its primary button. A held key is ignored, so it cannot walk
 /// from one card into the next.
 pub(crate) fn dialog_shortcut(key: &Key, modifiers: Modifiers, repeat: bool) -> Option<Message> {
-    // Ctrl+Enter makes the track while Enter picks its layers.
+    // Ctrl+Enter makes the track while Enter picks its instruments.
     if matches!(key, Key::Named(Named::Enter)) && modifiers == Modifiers::COMMAND {
         return (!repeat).then_some(Message::Dialog(DialogMessage::CreateTrack));
     }
@@ -4071,13 +4089,13 @@ pub(crate) mod tests {
         assert_eq!(state(&app).devices, before.devices);
     }
 
-    fn open_layered_card(app: &mut App) {
+    fn open_rack_card(app: &mut App) {
         open_instrument_card(app);
-        dialog(app, DialogMessage::LayeredPicked(true));
+        dialog(app, DialogMessage::RackPicked(true));
     }
 
-    /// The instruments of the last track's rack, one per layer, with their parts.
-    fn layers_of_last_track(app: &App) -> Vec<(String, Option<daw_model::PartNumber>)> {
+    /// The instruments of the last track's rack, one per chain, with their parts.
+    fn rack_of_last_track(app: &App) -> Vec<(String, Option<daw_model::PartNumber>)> {
         let track = *state(app).tracks_in_order().last().unwrap();
         let [rack] = chain(app, track)[..] else {
             panic!("the track holds one rack");
@@ -4097,78 +4115,78 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_layered_track_needs_an_instrument() {
+    fn a_rack_track_needs_an_instrument() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
-        open_layered_card(&mut app);
+        open_rack_card(&mut app);
         assert!(card(&app).can_create(&app.plugin_catalog));
 
         dialog(
             &mut app,
-            DialogMessage::LayerToggled(InstrumentChoice::default()),
+            DialogMessage::PickToggled(InstrumentChoice::default()),
         );
 
-        assert!(card(&app).layers.is_empty());
+        assert!(card(&app).picks.is_empty());
         assert!(!card(&app).can_create(&app.plugin_catalog));
     }
 
     #[test]
-    fn clicking_a_picked_layer_removes_it() {
+    fn clicking_a_picked_instrument_removes_it() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         install_plugins(&mut app);
-        open_layered_card(&mut app);
-        dialog(&mut app, DialogMessage::LayerToggled(wobble()));
-        assert_eq!(card(&app).layers, [InstrumentChoice::default(), wobble()]);
-        assert_eq!(card(&app).name(), "Layers");
+        open_rack_card(&mut app);
+        dialog(&mut app, DialogMessage::PickToggled(wobble()));
+        assert_eq!(card(&app).picks, [InstrumentChoice::default(), wobble()]);
+        assert_eq!(card(&app).name(), "Rack");
 
         dialog(
             &mut app,
-            DialogMessage::LayerToggled(InstrumentChoice::default()),
+            DialogMessage::PickToggled(InstrumentChoice::default()),
         );
 
-        assert_eq!(card(&app).layers, [wobble()]);
+        assert_eq!(card(&app).picks, [wobble()]);
     }
 
     #[test]
-    fn switching_to_layered_keeps_the_picked_instrument() {
+    fn switching_to_a_rack_keeps_the_picked_instrument() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         install_plugins(&mut app);
         open_instrument_card(&mut app);
         dialog(&mut app, DialogMessage::InstrumentPicked(wobble()));
 
-        dialog(&mut app, DialogMessage::LayeredPicked(true));
+        dialog(&mut app, DialogMessage::RackPicked(true));
 
-        assert_eq!(card(&app).layers, [wobble()]);
+        assert_eq!(card(&app).picks, [wobble()]);
     }
 
     #[test]
-    fn a_layer_gone_after_a_rescan_is_dropped() {
+    fn a_pick_gone_after_a_rescan_is_dropped() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         install_plugins(&mut app);
-        open_layered_card(&mut app);
-        dialog(&mut app, DialogMessage::LayerToggled(wobble()));
+        open_rack_card(&mut app);
+        dialog(&mut app, DialogMessage::PickToggled(wobble()));
 
         app.plugin_catalog = Default::default();
-        app.drop_missing_layers();
+        app.drop_missing_picks();
 
-        assert_eq!(card(&app).layers, [InstrumentChoice::default()]);
+        assert_eq!(card(&app).picks, [InstrumentChoice::default()]);
     }
 
     #[test]
-    fn enter_picks_layers_and_ctrl_enter_creates_the_track() {
+    fn enter_picks_instruments_and_ctrl_enter_creates_the_track() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
-        open_layered_card(&mut app);
+        open_rack_card(&mut app);
         let tracks = state(&app).tracks.len();
 
         dialog(&mut app, DialogMessage::Confirm);
-        assert!(card(&app).layers.is_empty());
+        assert!(card(&app).picks.is_empty());
         send(&mut app, Message::ModifiersChanged(Modifiers::COMMAND));
         dialog(&mut app, DialogMessage::Confirm);
-        assert!(app.dialog.is_some(), "no layer, no track");
+        assert!(app.dialog.is_some(), "no pick, no track");
 
         send(&mut app, Message::ModifiersChanged(Modifiers::empty()));
         dialog(&mut app, DialogMessage::Confirm);
@@ -4180,38 +4198,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_layered_track_is_a_container_of_layers_on_part_one() {
+    fn a_rack_track_gives_each_instrument_its_own_part() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
-        let first = Some(daw_model::PartNumber::FIRST);
-        let synth = ("Basic Synth".to_owned(), first);
-        let drums = ("Drum Kit".to_owned(), first);
+        let part = |number: &str| number.parse::<daw_model::PartNumber>().ok();
+        let synth = ("Basic Synth".to_owned(), part("1"));
 
-        open_layered_card(&mut app);
+        open_rack_card(&mut app);
         dialog(&mut app, DialogMessage::CreateTrack);
-        assert_eq!(layers_of_last_track(&app), std::slice::from_ref(&synth));
+        assert_eq!(rack_of_last_track(&app), std::slice::from_ref(&synth));
 
         install_plugins(&mut app);
-        open_layered_card(&mut app);
+        open_rack_card(&mut app);
         for choice in [InstrumentChoice::Stock(1), wobble()] {
-            dialog(&mut app, DialogMessage::LayerToggled(choice));
+            dialog(&mut app, DialogMessage::PickToggled(choice));
         }
         drop(app.view());
         dialog(&mut app, DialogMessage::CreateTrack);
 
-        let wobble = ("Wobble".to_owned(), first);
-        assert_eq!(layers_of_last_track(&app), [synth, drums, wobble]);
+        let drums = ("Drum Kit".to_owned(), part("2"));
+        let wobble = ("Wobble".to_owned(), part("3"));
+        assert_eq!(rack_of_last_track(&app), [synth, drums, wobble]);
+        let track = *state(&app).tracks_in_order().last().unwrap();
+        assert_eq!(
+            app.instrument_pick(track).part,
+            daw_model::PartNumber::FIRST
+        );
     }
 
     #[test]
-    fn undo_removes_the_whole_layered_track() {
+    fn undo_removes_the_whole_rack_track() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         let before = state(&app).clone();
-        open_layered_card(&mut app);
+        open_rack_card(&mut app);
         dialog(
             &mut app,
-            DialogMessage::LayerToggled(InstrumentChoice::Stock(1)),
+            DialogMessage::PickToggled(InstrumentChoice::Stock(1)),
         );
         dialog(&mut app, DialogMessage::CreateTrack);
 

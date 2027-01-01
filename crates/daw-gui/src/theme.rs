@@ -60,6 +60,10 @@ pub const EFFECT_LINE: Color = Color::from_rgb8(0x8A, 0x56, 0x73);
 pub const EFFECT_BUTTON: Color = Color::from_rgb8(0x33, 0x29, 0x2F);
 pub const SPACING: f32 = 4.0;
 pub const TEXT_ON_COLOR: Color = Color::from_rgb8(0x14, 0x15, 0x16);
+/// A row of a collapsed rack.
+pub const LISTED_ROW: Color = Color::from_rgb8(0x22, 0x23, 0x25);
+/// Behind "Collapse" and "Expand" under the pointer. Darker than `PLAY`, so white reads on it.
+pub const FOLD_HOVER: Color = Color::from_rgb8(0x2E, 0x7D, 0x4F);
 /// The darkest grey, which the wireframes use for the 1 px lines between zones.
 pub const ZONE_LINE: Color = CANVAS;
 
@@ -601,6 +605,14 @@ pub fn thin_slider(rest: Color) -> impl Fn(&Theme, slider::Status) -> slider::St
             border_color: Color::TRANSPARENT,
         },
     }
+}
+
+/// A slider over a rail drawn under it: a faint fill, so the level shows through, and the
+/// handle.
+pub fn clear_slider(theme: &Theme, status: slider::Status) -> slider::Style {
+    let mut style = thin_slider(Color::TRANSPARENT)(theme, status);
+    style.rail.backgrounds.0 = Background::Color(TEXT_MUTED.scale_alpha(0.5));
+    style
 }
 
 /// Padding of a closed dropdown: room above and below the value, and on the left of it. The

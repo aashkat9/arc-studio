@@ -4,6 +4,7 @@ use std::path::{Component, Path};
 
 use daw_model::{ProjectState, SCHEMA_VERSION};
 
+use crate::edit::settle_instrument_names;
 use crate::error::CoreError;
 use crate::integrity;
 use crate::project::convert::{OLDEST_SCHEMA, convert};
@@ -23,9 +24,10 @@ pub(crate) fn parse_project(source: &Path, bytes: &[u8]) -> Result<ProjectState,
     if found < SCHEMA_VERSION {
         convert(&mut value, found);
     }
-    let state: ProjectState = serde_json::from_value(value).map_err(project_error)?;
+    let mut state: ProjectState = serde_json::from_value(value).map_err(project_error)?;
 
     integrity::check(&state)?;
+    settle_instrument_names(&mut state);
     for asset in state.assets.values() {
         validate_asset_path(&asset.path)?;
     }
@@ -106,4 +108,51 @@ pub fn validate_asset_path(raw: &str) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use daw_model::{EditCommand, OutputTarget, TrackId, TrackKind};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{ProcessKind, Session};
+
+    #[test]
+    fn an_old_project_with_two_names_settles_on_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("names.arc");
+        let mut session = Session::create(&path, 48_000, 120.0, ProcessKind::Cli).unwrap();
+        let add = EditCommand::TrackAdd {
+            name: "Keys".to_owned(),
+            output: OutputTarget::Parent,
+            kind: TrackKind::Instrument,
+        };
+        let track = TrackId::new(session.apply(add).unwrap().created.unwrap());
+        let synth = session.state().tracks[&track].device_chain[0];
+        let wrap = EditCommand::DeviceWrap {
+            devices: vec![synth],
+            name: None,
+        };
+        session.apply(wrap).unwrap();
+        let default_name = session.state().devices[&synth].name.clone();
+
+        // What earlier releases could save: the rack and the card renamed on their own.
+        let settled = |chain_name: &str, device_name: &str| {
+            let mut state = session.state().clone();
+            let id = *state.chains.keys().next().unwrap();
+            let chain = state.chains.get_mut(&id).unwrap();
+            chain.name = chain_name.to_owned();
+            state.devices.get_mut(&synth).unwrap().name = device_name.to_owned();
+            let bytes = serde_json::to_vec(&state).unwrap();
+            let read = parse_project(&path, &bytes).unwrap();
+            let chain = read.chains.values().next().unwrap();
+            (chain.name.clone(), read.devices[&synth].name.clone())
+        };
+
+        let both = |name: &str| (name.to_owned(), name.to_owned());
+        assert_eq!(settled("Air", &default_name), both("Air"));
+        assert_eq!(settled(&default_name, "Helo"), both("Helo"));
+        assert_eq!(settled("Air", "Helo"), both("Helo"));
+    }
 }

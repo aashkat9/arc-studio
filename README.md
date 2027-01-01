@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.4.0). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.4.1). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -26,12 +26,12 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 - Track groups: select several tracks and group them, drag tracks in and out, fold a group, and mix it and put effects on it as one.
 - Sub-tracks: fold out extra rows under a track, each with its own mute and solo, that play through the track's devices. One menu entry moves overlapping clips onto rows of their own.
 - Record from the sound card with input monitoring.
-- Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with layered instruments or parallel effects unfolds into a strip for each chain.
-- Layer instruments and run effects in parallel with containers, which open in the device row, fold into a stack, nest, and take effects dragged between their chains. Show parallel effects as a signal split, and layered instruments as a rack or as mixer strips. Hover between two cards to add an effect there, or start a track with several instruments already layered.
-- Two kinds of device. Every instrument track has one generator, which you can swap or layer with others in a container, and any track or the master takes effects.
+- Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with an instrument rack or parallel effects unfolds into a strip for each chain.
+- Put several instruments on a track in a rack, and run effects in parallel with containers. Both open in the device row as a list of chains, collapse, and take effects dragged between their chains. Show a rack as rows or as mixer strips and parallel effects as a signal split, or start a track with a rack already filled.
+- Two kinds of device. Every instrument track has one generator, which you can swap, or put beside others in a rack, and any track or the master takes effects.
 - Generators: Basic Synth, a two-oscillator polyphonic instrument, a Drum Kit with sixteen pads to a bank that plays one sound per note, with velocity layers, start, length, decay and gate (load a kit on its card, or drag kits and single sounds from the library), or an installed instrument plugin, picked from a searchable list. Effects: gain and parametric EQ.
 - A resizable bottom dock with the device chain, the editor and the mixer.
-- Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit; a clip that plays at the same time as the edited one shows as outlines, and Ctrl+click on one switches to it. Click or drag its ruler to move the playhead. A list beside the keys holds the track's instruments: add one or layer two on the same notes, switch by click, number key or Ctrl+click on a faint note, mute, solo, or edit them all together. Drag notes onto an instrument to move them there, or Shift+drag to copy.
+- Piano roll: draw, move, resize, copy and erase notes with the mouse, set velocities, and hear each note as you touch it. Every MIDI clip of the track shows on the same timeline, ready to edit; a clip that plays at the same time as the edited one shows as outlines, and Ctrl+click on one switches to it. Click or drag its ruler to move the playhead. A list beside the keys holds the track's instruments: add one, switch by click, number key or Ctrl+click on a faint note, mute, solo, or edit them all together. Drag notes onto an instrument to move them there, or Shift+drag to copy.
 - Try an instrument without pressing play: a plugin window's own on-screen keyboard sounds, and **Typing Keyboard** (Ctrl+K, or the Keys button) plays the selected track's chosen instrument from your computer keys. A to ; are the notes, Z and X change the octave. On Linux it also works while a plugin window has the focus.
 - Undo history, autosave, and recovery of unsaved work and interrupted recordings.
 - Export the mix to WAV.

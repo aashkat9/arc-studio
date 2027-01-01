@@ -10,7 +10,10 @@ use iced::widget::{
     Row, Space, button, center, column, container, float, mouse_area, row, scrollable, stack,
     text_input, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, Renderer, Shadow, Theme, Vector, mouse};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Radians, Renderer, Shadow, Theme,
+    Vector, gradient, mouse,
+};
 
 use crate::app::{App, Message, MeterKey};
 use crate::layout;
@@ -19,8 +22,8 @@ use crate::widgets::meter::level_meter;
 
 use super::external_card::clipped;
 use super::{
-    DockMessage, card_width, container_card, drum_card, eq_card, external_card, gain_card,
-    instrument_rack, rename_device_id, selected_devices, split_view, stack_card, synth_card,
+    DockMessage, chain_list, drum_card, eq_card, external_card, gain_card, instrument_rack,
+    rack_list, rename_device_id, selected_devices, split_view, synth_card,
 };
 
 /// Around a button in the header, the same on all four sides.
@@ -39,6 +42,11 @@ const OFF_TINT: f32 = 0.36;
 /// track color.
 const CHANGE_SHADE: f32 = 0.6;
 const CONTAINER_METER_WIDTH: f32 = 44.0;
+/// Each of the three dots of an effect container's menu button, and the space between them.
+const MENU_DOT: f32 = 3.5;
+const MENU_DOT_GAP: f32 = 2.0;
+/// The fade at the bottom of a collapsed list that scrolls.
+const LIST_FADE: f32 = 18.0;
 
 pub fn view<'a>(
     app: &'a App,
@@ -49,22 +57,22 @@ pub fn view<'a>(
     lift: f32,
     dimmed: bool,
 ) -> Element<'a, Message> {
-    // A folded container is a stack: its own card, shorter by the cards peeking above it.
-    let stacked = match &device.kind {
-        DeviceKind::Container(found) if app.view.folded_containers.contains(&device.id) => {
-            Some(found)
-        }
-        _ => None,
-    };
-    let height = full_height - stacked.map_or(0.0, stack_card::depth);
-    // A container of instruments, which is drawn outlined.
+    let folded = app.view.folded_containers.contains(&device.id);
+    // A container of instruments, which sits on the dock's own dark.
     let rack = match &device.kind {
         DeviceKind::Container(found) if found.category == DeviceCategory::Generator => Some(found),
         _ => None,
     };
     let mixer = app.is_mixer(device);
-    // An open effect container's header and outline are its frame's.
+    // An open effect container's header and outline are its frame's. One with no chain open
+    // beside it draws its own, and is taller than a card by that frame.
     let framed = app.is_framed(device);
+    let effects = match &device.kind {
+        DeviceKind::Container(found) if found.category == DeviceCategory::Effect => Some(found),
+        _ => None,
+    };
+    let panelled = effects.is_some() && !framed;
+    let height = full_height;
     // The header and footer stay while the controls between them scroll in a short dock.
     let room = height - layout::CARD_HEADER_HEIGHT;
     let body_height = match &device.kind {
@@ -73,8 +81,9 @@ pub fn view<'a>(
         // As tall as what it shows, so there is no empty space to scroll through.
         DeviceKind::External(_) | DeviceKind::Container(_) => room,
     };
-    // Mixer strips take the card's height, as stock controls do.
-    let strip_height = room.max(layout::MIN_CARD_BODY_HEIGHT);
+    // Mixer strips take the card's height, as stock controls do, less what is under them.
+    let under_strips = layout::FOLD_LINK_HEIGHT + layout::RACK_PADDING;
+    let strip_height = (room - under_strips).max(layout::MIN_STRIP_HEIGHT);
     let controls = match &device.kind {
         DeviceKind::Stock(stock) => match stock {
             StockDevice::Gain(params) => gain_card::body(device, params),
@@ -91,27 +100,8 @@ pub fn view<'a>(
             };
             external_card::body(app, device, external, color)
         }
-        DeviceKind::Container(found) if stacked.is_some() => {
-            let count = found.chains.len();
-            let summary = match found.category {
-                DeviceCategory::Generator => {
-                    format!("{count} layer{}", if count == 1 { "" } else { "s" })
-                }
-                DeviceCategory::Effect => {
-                    let effects: usize = found
-                        .chains
-                        .iter()
-                        .filter_map(|id| state.chains.get(id))
-                        .map(|chain| chain.devices.len())
-                        .sum();
-                    format!(
-                        "{count} chain{} \u{b7} {effects} effect{}",
-                        if count == 1 { "" } else { "s" },
-                        if effects == 1 { "" } else { "s" },
-                    )
-                }
-            };
-            theme::label(summary).into()
+        DeviceKind::Container(found) if rack.is_some() && folded => {
+            rack_list::rows(app, state, device.id, found)
         }
         DeviceKind::Container(found) if app.is_split(device) => {
             split_view::body(app, state, device.id, found)
@@ -119,28 +109,34 @@ pub fn view<'a>(
         DeviceKind::Container(found) if mixer => {
             instrument_rack::strips(app, state, device.id, found, accent)
         }
-        DeviceKind::Container(found) if rack.is_some() => {
-            instrument_rack::rows(app, state, device.id, found)
-        }
-        DeviceKind::Container(found) => container_card::body(app, state, device.id, found),
+        DeviceKind::Container(found) if folded => chain_list::rows(app, state, device.id, found),
+        DeviceKind::Container(found) => instrument_rack::rows(app, state, device.id, found),
     };
     let (scrolled_height, footer) = match &device.kind {
         DeviceKind::Stock(_) => (Length::Fixed(body_height), None),
-        DeviceKind::Container(_) if mixer => (Length::Fixed(strip_height), None),
-        DeviceKind::Container(_) => (
-            Length::Shrink,
-            // An effect container's "+ Chain" is under its rows or its boxes.
-            rack.filter(|_| stacked.is_none())
-                .map(|_| instrument_rack::footer(state, device.id, accent)),
+        DeviceKind::Container(_) if mixer => (
+            Length::Fixed(strip_height),
+            Some(instrument_rack::footer(app, state, device.id, accent)),
         ),
+        DeviceKind::Container(_) => {
+            let color = if rack.is_some() {
+                accent
+            } else {
+                theme::EFFECT
+            };
+            let footer = instrument_rack::footer(app, state, device.id, color);
+            (Length::Shrink, Some(footer))
+        }
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
-    // An open chain's row lines up with the top of the well and runs into it.
-    let inset = if framed {
-        iced::Padding::ZERO.left(2.0).bottom(layout::CARD_PADDING)
+    // A list of chains has the same room around it in a rack and in an effect container.
+    let listed = rack.is_some() || (effects.is_some() && !app.is_split(device));
+    let padding = if listed {
+        layout::RACK_PADDING
     } else {
-        iced::Padding::new(layout::CARD_PADDING)
+        layout::CARD_PADDING
     };
+    let inset = iced::Padding::new(padding);
     let controls = container(controls)
         .padding(inset)
         .width(Length::Fill)
@@ -150,15 +146,25 @@ pub fn view<'a>(
         .direction(Direction::Vertical(thin))
         .width(Length::Fill)
         .height(Length::Fill);
+    // A long collapsed list fades out above the footer.
+    let controls: Element<'a, Message> = if effects.is_some() && folded {
+        stack![controls, bottom_fade()].into()
+    } else {
+        controls.into()
+    };
     let mut controls = column![controls];
     if let Some(footer) = footer {
-        let inset = iced::Padding::new(layout::CARD_PADDING).top(0.0);
-        controls = controls.push(container(footer).padding(inset));
+        let inset = iced::Padding::new(padding).top(0.0);
+        // A split view is wide, and its footer stays as wide as a list's.
+        let width = if effects.is_some() {
+            Length::Fixed(layout::CONTAINER_CARD_WIDTH)
+        } else {
+            Length::Fill
+        };
+        controls = controls.push(container(footer).padding(inset).width(width));
     }
-    let width = match stacked {
-        Some(_) => card_width(device),
-        None => app.card_width(state, device),
-    };
+    let width = app.card_width(state, device);
+    let selected = selected_devices(app).contains(&device.id);
     let mut radius = iced::border::Radius::from(layout::CARD_RADIUS);
     let (content, fill) = match device.category() {
         DeviceCategory::Generator if rack.is_some() => {
@@ -187,24 +193,21 @@ pub fn view<'a>(
             (content.into(), generator_colors(device, accent).0)
         }
         DeviceCategory::Effect if framed => (controls.into(), Color::TRANSPARENT),
+        DeviceCategory::Effect if panelled => (
+            effect_panel(app, device, controls.into(), folded, selected),
+            Color::TRANSPARENT,
+        ),
         DeviceCategory::Effect => (effect_content(app, device, controls.into()), theme::PANEL),
     };
     let card = container::<Message, Theme, Renderer>(content)
         .width(width)
         .height(height)
-        .style(move |theme| {
-            let mut style = theme::rounded(fill, radius)(theme);
-            if rack.is_some() {
-                style.border.color = accent;
-                style.border.width = 1.0;
-            }
-            style
-        });
+        .style(theme::rounded(fill, radius));
 
     // Pressing anywhere that is not a control selects the card.
     let card = mouse_area(card).on_press(Message::Dock(DockMessage::SelectDevice(device.id)));
     let mut layers = stack![card];
-    if !framed && selected_devices(app).contains(&device.id) {
+    if effects.is_none() && selected {
         let outline = container(Space::new())
             .width(width)
             .height(height)
@@ -225,19 +228,8 @@ pub fn view<'a>(
             ));
         layers = layers.push(shade);
     }
-    let layers: Element<'a, Message> = match stacked {
-        Some(found) => {
-            let color = match found.category {
-                DeviceCategory::Generator => accent,
-                DeviceCategory::Effect => theme::EFFECT_LINE,
-            };
-            let entries = stack_card::entries(state, found);
-            stack_card::view(entries, layers.into(), width, height, color)
-        }
-        None => layers.into(),
-    };
     // Every card floats, at rest with no offset, so lifting one rebuilds nothing.
-    float(layers)
+    float(Element::from(layers))
         .translate(move |_, _| Vector::new(lift, 0.0))
         .style(move |_| float::Style {
             shadow: lift_shadow(lift),
@@ -355,7 +347,6 @@ fn rack_header<'a>(
 ) -> Element<'a, Message> {
     let content = row![
         power_button(device, theme::CANVAS),
-        fold_button(app, device, accent),
         name(app, device, accent, None),
         container_meter(app, device),
         menu_button(device, theme::TEXT),
@@ -376,9 +367,22 @@ fn generator_bar(content: Row<'_, Message>, background: Color) -> Element<'_, Me
         .into()
 }
 
-/// Opens the card's menu, which holds what a container can do.
+/// Opens the card's menu, which holds what a container can do. An effect container's three
+/// dots are drawn, as the font's are too faint beside its name.
 fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
-    button(center(theme::label("\u{22ef}").color(ink)))
+    let glyph: Element<'a, Message> = match device.category() {
+        DeviceCategory::Effect => {
+            let dot = || {
+                container(Space::new())
+                    .width(MENU_DOT)
+                    .height(MENU_DOT)
+                    .style(theme::rounded(ink, MENU_DOT / 2.0))
+            };
+            row![dot(), dot(), dot()].spacing(MENU_DOT_GAP).into()
+        }
+        DeviceCategory::Generator => theme::label("\u{22ef}").color(ink).into(),
+    };
+    button(center(glyph))
         .width(layout::CARD_ICON_BUTTON_SIZE)
         .height(layout::CARD_ICON_BUTTON_SIZE)
         .padding(0)
@@ -390,19 +394,52 @@ fn menu_button<'a>(device: &DeviceInstance, ink: Color) -> Element<'a, Message> 
         .into()
 }
 
-/// Shows only a container's list of chains, or its open chain again.
-fn fold_button<'a>(app: &App, device: &DeviceInstance, ink: Color) -> Element<'a, Message> {
-    let glyph = if app.view.folded_containers.contains(&device.id) {
-        "\u{bb}"
+fn bottom_fade<'a>() -> Element<'a, Message> {
+    let fade = gradient::Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, theme::CANVAS.scale_alpha(0.0))
+        .add_stop(1.0, theme::CANVAS);
+    let fade = container(Space::new())
+        .width(Length::Fill)
+        .height(LIST_FADE)
+        .style(move |_| container::Style {
+            background: Some(Background::Gradient(fade.into())),
+            ..container::Style::default()
+        });
+    container(fade).align_bottom(Length::Fill).into()
+}
+
+/// A folded or split effect container: its header and controls on a dark panel, in a pink
+/// frame of its own.
+fn effect_panel<'a>(
+    app: &'a App,
+    device: &'a DeviceInstance,
+    controls: Element<'a, Message>,
+    folded: bool,
+    selected: bool,
+) -> Element<'a, Message> {
+    let header = frame_header(app, device, Length::Fill, layout::PANEL_HEADER, folded);
+    let panel = container(column![header, controls])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::rounded(theme::CANVAS, layout::CARD_RADIUS));
+    let line = if selected {
+        theme::EFFECT
     } else {
-        "\u{ab}"
+        theme::EFFECT_LINE
     };
-    button(center(theme::label(glyph).color(ink)))
-        .width(layout::CARD_ICON_BUTTON_SIZE)
-        .height(layout::CARD_ICON_BUTTON_SIZE)
-        .padding(0)
-        .style(theme::flat_button(false))
-        .on_press(Message::Dock(DockMessage::ToggleFold(device.id)))
+    container(panel)
+        .padding(layout::EFFECT_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(theme::EFFECT.scale_alpha(0.1).into()),
+            border: Border {
+                color: line,
+                width: 1.0,
+                radius: (layout::CARD_RADIUS + layout::EFFECT_PADDING).into(),
+            },
+            ..container::Style::default()
+        })
         .into()
 }
 
@@ -431,24 +468,12 @@ fn effect_content<'a>(
         theme::flat_button(false),
         Some(Message::Edit(EditCommand::DeviceRemove { device: id })),
     );
-    let is_container = matches!(device.kind, DeviceKind::Container(_));
-    let icon = if is_container {
-        Icon::Boxes
-    } else {
-        Icon::SlidersVertical
-    };
-    let meter = is_container.then(|| container_meter(app, device));
-    let fold = is_container.then(|| fold_button(app, device, theme::TEXT));
-    let menu = is_container.then(|| menu_button(device, theme::TEXT));
     let content = row![
         power_button(device, background),
-        theme::icon(icon).color(theme::EFFECT),
+        theme::icon(Icon::SlidersVertical).color(theme::EFFECT),
         name(app, device, theme::TEXT, Some(reorder.clone())),
+        remove,
     ]
-    .extend(meter)
-    .extend(fold)
-    .extend(menu)
-    .push(remove)
     .spacing(HEADER_MARGIN)
     .align_y(Alignment::Center);
     let header = container(content)
@@ -475,21 +500,32 @@ fn effect_content<'a>(
     column![header, controls].into()
 }
 
-/// The header across an open effect container's frame. It is the container's drag handle.
+/// The header of an effect container's panel, with an × while it is collapsed. It is the
+/// container's drag handle.
 pub(super) fn frame_header<'a>(
     app: &'a App,
     device: &'a DeviceInstance,
-    width: f32,
+    width: impl Into<Length>,
     height: f32,
+    removable: bool,
 ) -> Element<'a, Message> {
     let reorder = Message::Dock(DockMessage::ReorderStart(device.id));
+    let remove = removable.then(|| {
+        theme::card_icon_button(
+            Icon::X,
+            theme::flat_button(false),
+            Some(Message::Edit(EditCommand::DeviceRemove {
+                device: device.id,
+            })),
+        )
+    });
     let content = row![
         power_button(device, theme::CANVAS),
-        fold_button(app, device, theme::TEXT),
         name(app, device, theme::TEXT, Some(reorder.clone())),
         container_meter(app, device),
         menu_button(device, theme::TEXT),
     ]
+    .extend(remove)
     .spacing(HEADER_MARGIN)
     .align_y(Alignment::Center);
     let header = container(content)

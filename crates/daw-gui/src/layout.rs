@@ -44,12 +44,14 @@ pub const MIN_BROWSER_WIDTH: f32 = 200.0;
 pub const MAX_BROWSER_WIDTH: f32 = 360.0;
 pub const DOCK_BAR_HEIGHT: f32 = 32.0;
 pub const DEFAULT_DOCK_HEIGHT: f32 = 318.0;
-/// The header across an open effect container's frame, which the cards inside it give up.
-pub const FRAME_HEADER_HEIGHT: f32 = 22.0;
-/// Between the cards in an open chain and the top and bottom of its well.
-pub const WELL_PADDING: f32 = 4.0;
-/// An open effect container's list of chains.
-pub const CHAIN_LIST_WIDTH: f32 = 200.0;
+/// The pink frame around an effect container's dark panel.
+pub const EFFECT_PADDING: f32 = 5.0;
+/// The header of that panel, which the cards inside it give up.
+pub const PANEL_HEADER: f32 = 26.0;
+/// Between the cards in an open chain and the bottom of the panel.
+pub const PANEL_BOTTOM: f32 = 4.0;
+/// The "Add effects" box of an empty effect chain.
+pub const EMPTY_CHAIN_WIDTH: f32 = 200.0;
 pub const MIN_DOCK_HEIGHT: f32 = 240.0;
 /// The gutter around the dock's cards and between them. Cards use it inside too, so every
 /// background/foreground pair in the dock is inset by the same 10 px.
@@ -74,10 +76,23 @@ pub const CONTAINER_CARD_WIDTH: f32 = 290.0;
 pub const ADD_CARD_WIDTH: f32 = 184.0;
 /// The colored left edge of a generator's card and inspector row.
 pub const GENERATOR_EDGE_WIDTH: f32 = 10.0;
-/// Between two cards.
-pub const CARD_GAP: f32 = 8.0;
-/// The gap under the pointer, opened to take the + that adds there.
-pub const OPEN_GAP: f32 = 36.0;
+/// Between two cards, and between a card and the frame beside it.
+pub const CARD_GAP: f32 = 12.0;
+/// Inside an instrument rack's card, and inside each of its rows.
+pub const RACK_PADDING: f32 = 8.0;
+pub const RACK_ROW_HEIGHT: f32 = 56.0;
+/// A row of a collapsed rack, and one of its effect chips.
+pub const LISTED_ROW_HEIGHT: f32 = 58.0;
+pub const CHIP_WIDTH: f32 = 74.0;
+pub const CHIP_HEIGHT: f32 = 20.0;
+/// The mute and solo buttons and the pan dial of a rack row.
+pub const RACK_CONTROL_SIZE: f32 = 18.0;
+/// The least a rack's mixer strips take; in a shorter dock the card scrolls.
+pub const MIN_STRIP_HEIGHT: f32 = 160.0;
+/// "Collapse" and "Expand" under a rack.
+pub const FOLD_LINK_HEIGHT: f32 = 20.0;
+/// The "Add effects" strip of an instrument's frame while the pointer is on it.
+pub const ADD_STRIP_WIDTH: f32 = 48.0;
 /// The instrument list beside the piano roll, and its narrow form.
 pub const INSTRUMENT_LIST_WIDTH: f32 = 168.0;
 pub const NARROW_INSTRUMENT_LIST_WIDTH: f32 = 44.0;
@@ -147,7 +162,7 @@ mod tests {
     #[test]
     fn every_stock_card_fits_at_the_default_dock_height() {
         // A card in an open effect container still holds its controls without scrolling.
-        let framed = FRAME_HEADER_HEIGHT + 2.0 * WELL_PADDING;
+        let framed = PANEL_HEADER + PANEL_BOTTOM;
         let room = card_height(DEFAULT_DOCK_HEIGHT) - framed - CARD_HEADER_HEIGHT;
         assert_eq!(room, MIN_CARD_BODY_HEIGHT);
         assert!(crate::dock::drum_card::BODY_HEIGHT <= room);

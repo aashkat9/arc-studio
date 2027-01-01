@@ -154,7 +154,7 @@ pub fn device(choice: &InstrumentChoice, catalog: &PluginCatalog) -> Option<Devi
     }
 }
 
-/// The place of a layer, counted from 1.
+/// The place of a pick, counted from 1.
 pub(crate) fn number_badge<'a>(number: usize, color: Color) -> Element<'a, Message> {
     let number = theme::small(number.to_string()).color(theme::TEXT_ON_COLOR);
     container(number)
@@ -193,7 +193,7 @@ pub struct List<'a> {
     pub search: &'a str,
     pub filter: InstrumentFilter,
     pub picked: &'a InstrumentChoice,
-    /// The layers of a layered track in pick order. Each row then shows its place or a plus.
+    /// The picks of a rack track in order. Each row then shows its place or a plus.
     pub picks: Option<&'a [InstrumentChoice]>,
     /// The tile of a picked row.
     pub color: Color,

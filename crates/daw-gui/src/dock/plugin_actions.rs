@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use daw_model::{DeviceId, DeviceKind, PluginFormat, PluginInfo, RuntimeAction};
+use daw_model::{
+    DeviceCategory, DeviceId, DeviceKind, ExternalDevice, PluginFormat, PluginInfo, RuntimeAction,
+};
 use iced::Task;
 use iced::widget::operation;
 
@@ -10,7 +12,7 @@ use crate::app::{App, Message};
 use crate::dialogs::on_thread;
 use crate::file_dialog::{FileDialog, Purpose};
 
-use super::plugin_popup::{PluginPopup, insert_effect, search_id};
+use super::plugin_popup::{Destination, PluginPopup, insert_effect, search_id};
 
 /// The ending of a state file, which each format has its own.
 fn state_extensions(format: PluginFormat) -> &'static [&'static str] {
@@ -48,17 +50,24 @@ impl App {
     }
 
     pub(super) fn choose_plugin(&mut self, format: PluginFormat, plugin_id: &str) {
-        let Some(PluginPopup::Browser { at, .. }) = self.view.plugin_popup else {
+        let Some(PluginPopup::Browser { destination, .. }) = self.view.plugin_popup else {
             return;
         };
-        let Some(command) = self
-            .plugin_info(format, plugin_id)
-            .map(|plugin| insert_effect(at, plugin))
-        else {
+        let Some(plugin) = self.plugin_info(format, plugin_id) else {
             return;
         };
-        self.view.plugin_popup = None;
-        self.apply_edit(command);
+        match destination {
+            Destination::At(at) => {
+                let command = insert_effect(at, plugin);
+                self.view.plugin_popup = None;
+                self.apply_edit(command);
+            }
+            Destination::NewChain(container) => {
+                let device = ExternalDevice::new(plugin, DeviceCategory::Effect);
+                self.view.plugin_popup = None;
+                self.add_chain_to(container, Some(DeviceKind::External(device)));
+            }
+        }
     }
 
     /// Scans off the UI thread. A second request while one runs does nothing.
@@ -90,7 +99,7 @@ impl App {
             return;
         }
         self.reread_plugin_list();
-        self.drop_missing_layers();
+        self.drop_missing_picks();
         let reread = self
             .session
             .as_mut()

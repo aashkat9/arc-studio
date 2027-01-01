@@ -74,7 +74,7 @@ Milestones 1 to 5 of the phased plan (Phases 5–25). Milestone 0 (the MVP, Phas
 * ✅ **VST3 hosting**: the same scanning, editing, saving, windows and crash handling as CLAP, through our own `daw-vst3` host.
 * ✅ **Sound library and Drum Kit**: two bundled kits, a browser panel with preview and drag and drop, and a sampler with velocity layers.
 * ✅ **Windows VST3 plugins on Linux**: run through vstbridge, which the user installs. Deeper integration is postponed.
-* ✅ **Device row and add-track redesign**: gaps between cards that open to add an effect, layered instrument tracks from the add-track card, a plugin browser with kinds and vendors, and containers that show what is inside what.
+* ✅ **Device row and add-track redesign**: one instrument rack in place of layered instruments, filled from the add-track card, a plugin browser with kinds and vendors, and containers that show what is inside what.
 
 ---
 

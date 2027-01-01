@@ -4,6 +4,7 @@
 
 mod actions;
 mod add_card;
+mod chain_list;
 mod container_card;
 pub mod device_card;
 pub(crate) mod drum_card;
@@ -23,9 +24,9 @@ mod param_dial;
 pub mod piano_roll;
 mod plugin_actions;
 pub mod plugin_popup;
+mod rack_list;
 mod row_layout;
 mod split_view;
-mod stack_card;
 pub(crate) mod synth_card;
 
 use std::fmt;
@@ -38,7 +39,7 @@ use daw_model::{
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
-    self, Space, button, column, container, float, mouse_area, row, scrollable, stack,
+    self, Space, button, column, container, float, mouse_area, row, scrollable, stack, tooltip,
 };
 use iced::{Alignment, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 use insert_handle::InsertHandle;
@@ -46,12 +47,14 @@ use pan_layer::{CardSpan, PanLayer};
 use row_layout::{Frame, Item};
 
 pub use actions::{DeviceDrag, DockResize};
-pub(crate) use actions::{chain_of, selected_device_slot, selected_devices, selected_effects};
+pub(crate) use actions::{
+    can_group, chain_of, selected_device_slot, selected_devices, selected_effects,
+};
 pub(crate) use actions::{clamped_scroll, scroll_into_view};
 pub use drum_card::PadView;
 pub use generator_picker::{GeneratorPicker, PickerPurpose};
 pub use piano_roll::{PianoRollMessage, PianoRollState};
-pub use plugin_popup::{EffectCategory, PluginPopup};
+pub use plugin_popup::{Destination, EffectCategory, PluginPopup};
 
 use crate::app::{App, Message};
 use crate::instruments::InstrumentChoice;
@@ -206,17 +209,21 @@ pub enum DockMessage {
     /// The pointer came onto a chain's row, or left it.
     ChainRowEnter(ChainId),
     ChainRowExit(ChainId),
-    /// The pointer is on the gap at this place of a chain, which opens it.
-    GapEnter(DeviceTarget, usize),
-    GapExit(DeviceTarget, usize),
+    /// The pointer came onto a rack's "Collapse" or "Expand", or left it.
+    FoldHover(DeviceId, bool),
+    /// Where the pointer is in the row of cards, or that it left. It opens the strip of the
+    /// frame there, and is where a + opens its menu.
+    RowHover(Option<Point>),
     /// Shows an effect container as a signal split, or as a nested rack.
     SetSplitView(DeviceId, bool),
     /// A device's chip in a split view: shows it in the rack view.
     OpenChip(ChainId, DeviceId),
-    /// Adds an empty chain to an effect container.
-    AddChain(DeviceId),
-    /// Opens the picker that adds a layer to a nested instrument container.
-    AddLayer(DeviceId),
+    /// Adds a chain to an effect container, with this device in it or none.
+    AddChain(DeviceId, Option<StockDevice>),
+    /// "+ Add chain": what the new chain can start with.
+    AddChainMenu(DeviceId),
+    /// Opens the plugin browser for a new chain's first device.
+    NewPluginChain(DeviceId),
     /// A + in the row of cards: what it can add there.
     SlotMenu(InsertAt),
     /// Moves a chain up (-1) or down (1) in its container.
@@ -225,8 +232,6 @@ pub enum DockMessage {
         by: isize,
     },
     RemoveChain(ChainId),
-    /// Opens the picker that adds an instrument playing the same notes as a chain.
-    LayerChain(ChainId),
     StopLayering(ChainId),
     /// Shift+click on an effect's header: selects from the selected effect to this one.
     ExtendRange(DeviceId),
@@ -247,8 +252,6 @@ pub enum DockMessage {
     UnwrapSelected,
     /// Opens the picker that adds an instrument to a track.
     AddInstrument(TrackId),
-    /// Opens the picker that layers a second instrument over a track's only one.
-    AddFirstLayer(TrackId),
     /// Shows an instrument rack as mixer strips, or as a rack of rows.
     SetMixerView(DeviceId, bool),
     /// The pointer's x in the window while a card is dragged.
@@ -299,12 +302,34 @@ pub(crate) fn card_width(device: &DeviceInstance) -> f32 {
         },
         DeviceKind::Stock(StockDevice::ParametricEq(_)) => layout::EQ_CARD_WIDTH,
         DeviceKind::Stock(StockDevice::Synth(_)) => layout::SYNTH_CARD_WIDTH,
+        // A rack has no colored edge beside it.
+        DeviceKind::Container(found) if found.category == DeviceCategory::Generator => {
+            return layout::CONTAINER_CARD_WIDTH;
+        }
         DeviceKind::Container(_) => layout::CONTAINER_CARD_WIDTH,
     };
     match device.category() {
         DeviceCategory::Generator => controls + layout::GENERATOR_EDGE_WIDTH,
         DeviceCategory::Effect => controls,
     }
+}
+
+/// Whether an effect container may go into `target`: not inside another one, however deep.
+pub(crate) fn takes_container(state: &ProjectState, mut target: DeviceTarget) -> bool {
+    while let DeviceTarget::Chain(chain) = target {
+        let Some(container) = state.container_of(chain) else {
+            break;
+        };
+        let around = state.devices.get(&container);
+        if around.is_some_and(|device| device.category() == DeviceCategory::Effect) {
+            return false;
+        }
+        let Some(owner) = state.chain_owner(container) else {
+            break;
+        };
+        target = owner;
+    }
+    true
 }
 
 impl App {
@@ -320,18 +345,20 @@ impl App {
 
     /// The width of the card that shows `device` as it is shown now.
     pub(crate) fn card_width(&self, state: &ProjectState, device: &DeviceInstance) -> f32 {
+        // An effect container with no chain open beside it draws its own frame.
+        let frame = match device.category() {
+            DeviceCategory::Effect if !self.is_framed(device) => 2.0 * layout::EFFECT_PADDING,
+            DeviceCategory::Effect | DeviceCategory::Generator => 0.0,
+        };
         match &device.kind {
             DeviceKind::Container(found) if self.is_split(device) => {
-                split_view::split_card_width(state, found)
+                split_view::split_card_width(state, found) + frame
             }
             DeviceKind::Container(found) if self.is_mixer(device) => {
                 instrument_rack::mixer_width(found)
             }
-            DeviceKind::Container(found) if self.view.folded_containers.contains(&device.id) => {
-                card_width(device) + stack_card::depth(found)
-            }
-            _ if self.is_framed(device) => layout::CHAIN_LIST_WIDTH,
-            _ => card_width(device),
+            DeviceKind::Container(_) => card_width(device) + frame,
+            DeviceKind::Stock(_) | DeviceKind::External(_) => card_width(device),
         }
     }
 }
@@ -562,8 +589,8 @@ pub(crate) fn generator_of(state: &ProjectState, target: DeviceTarget) -> Option
     })
 }
 
-/// What adds beside an instrument or instrument container: an instrument of the track for the
-/// track's own, and a layer of the nested container it is, or is in.
+/// What adds an instrument beside an instrument or instrument container: one of the track's
+/// rack. A rack inside a chain takes no more.
 pub(crate) fn add_beside(state: &ProjectState, device: DeviceId) -> Option<DockMessage> {
     let track = state.track_of_device(device)?;
     let is_container = matches!(state.devices.get(&device)?.kind, DeviceKind::Container(_));
@@ -572,17 +599,11 @@ pub(crate) fn add_beside(state: &ProjectState, device: DeviceId) -> Option<DockM
         DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => None,
     };
     let nested = match around {
-        Some(_) if is_container => Some(device),
-        Some(around) => match state.chain_owner(around)? {
-            DeviceTarget::Chain(_) => Some(around),
-            DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => None,
-        },
-        None => None,
+        Some(_) if is_container => true,
+        Some(around) => matches!(state.chain_owner(around)?, DeviceTarget::Chain(_)),
+        None => false,
     };
-    Some(match nested {
-        Some(container) => DockMessage::AddLayer(container),
-        None => DockMessage::AddInstrument(track),
-    })
+    (!nested).then_some(DockMessage::AddInstrument(track))
 }
 
 /// The generator of `target`'s chain when another can take its place. Changing a container
@@ -635,25 +656,16 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
         let (top, bottom) = device_row.insets(*placed);
         let height = card_height - top - bottom;
         let element = match placed.item {
-            Item::Gap {
-                owner,
-                index,
-                insert,
-            } => {
-                let at = InsertAt {
-                    target: owner,
-                    index: Some(index),
-                };
+            Item::Gap { owner, index } => {
                 let handle = InsertHandle {
-                    at: (insert && drag.is_none()).then_some(at),
+                    // Effects are not added between cards.
+                    at: None,
                     // The lead space of a chain with a generator is never landed in.
                     marked: landing == Some((owner, index)),
                     shown: false,
+                    boxed: false,
                 };
-                mouse_area(insert_handle::view(handle, placed.width, height))
-                    .on_enter(Message::Dock(DockMessage::GapEnter(owner, index)))
-                    .on_exit(Message::Dock(DockMessage::GapExit(owner, index)))
-                    .into()
+                insert_handle::view(handle, placed.width, height)
             }
             Item::Card { device, owner, .. } => {
                 let found = state.devices.get(&device)?;
@@ -665,68 +677,109 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
                 let accent = accent_of(state, owner);
                 device_card::view(app, state, found, height, accent, lift, dimmed)
             }
-            Item::LayerTab(track) => layer_tab(state, track, placed.width, card_height),
+            Item::InstrumentTab(track) => instrument_tab(state, track, placed.width, height),
+            Item::Space => Space::new().width(placed.width).into(),
             Item::Slot(chain) => {
                 let target = DeviceTarget::Chain(chain);
+                let len = chain_of(state, target).map_or(0, <[DeviceId]>::len);
+                let of_instrument = device_row
+                    .frames
+                    .iter()
+                    .any(|frame| frame.chain == chain && frame.head.is_none());
+                // A frame with devices has its strip over it instead, and here only the
+                // place a dragged card would land after an instrument's last one.
                 let handle = InsertHandle {
-                    at: drag.is_none().then_some(target.into()),
-                    marked: false,
+                    at: (drag.is_none() && len == 0).then_some(target.into()),
+                    marked: of_instrument && landing == Some((target, len)),
                     // With no card beside it there is no gap to find, so the + stays.
-                    shown: chain_of(state, target).is_none_or(|chain| chain.is_empty()),
+                    shown: len == 0,
+                    boxed: len == 0 && !of_instrument,
                 };
                 insert_handle::view(handle, placed.width, height)
             }
         };
-        let inset = iced::Padding::ZERO.top(top).bottom(bottom);
+        // The row keeps room above and below for a card that is its own pink frame.
+        let inset = iced::Padding::ZERO
+            .top(top + layout::EFFECT_PADDING)
+            .bottom(bottom + layout::EFFECT_PADDING);
         cards.push(container(element).padding(inset).into());
     }
-    cards.push(add_card::view(Some(target), card_height));
+    if !device_row.ends_at_rack {
+        let add = add_card::view(Some(target), card_height);
+        let inset = iced::Padding::ZERO.top(layout::EFFECT_PADDING);
+        cards.push(container(add).padding(inset).into());
+    }
 
     let scrollbar = Scrollbar::new().width(6).scroller_width(6).margin(2);
+    let edge = layout::DOCK_PADDING - layout::EFFECT_PADDING;
     let padding = iced::Padding {
         left: 0.0,
         ..iced::Padding::new(layout::DOCK_PADDING)
-    };
+    }
+    .top(edge)
+    .bottom(edge);
     let panning = app.view.panning_devices;
     let selected = selected_devices(app);
     let mut frames = Vec::new();
+    let mut strips = Vec::new();
     let mut headers = Vec::new();
     let mut header_spans = Vec::new();
     for frame in &device_row.frames {
         let card = device_row.card(frame.container)?;
         let (mut top, bottom) = device_row.insets(card);
+        // The frame goes around its own header.
+        if frame.head.is_some() {
+            top -= layout::PANEL_HEADER;
+        }
+        let mut open = 0.0;
+        let slot = device_row
+            .items
+            .iter()
+            .find(|placed| placed.item == Item::Slot(frame.chain));
+        if let Some(slot) = slot.filter(|_| frame.filled && drag.is_none()) {
+            open = ((slot.width - frame.padding) / (layout::ADD_STRIP_WIDTH - frame.padding))
+                .clamp(0.0, 1.0);
+            let strip = add_strip(
+                frame.chain,
+                slot.width,
+                card_height - top - bottom,
+                open,
+                app.view.context_menu.is_none(),
+            );
+            let at = iced::Padding::ZERO
+                .top(layout::DOCK_PADDING + top)
+                .left(slot.left);
+            strips.push(Element::from(container(strip).padding(at)));
+        }
         let Some((card_left, _)) = frame.head else {
             let color = chain_color(state, frame.chain);
-            frames.push((*frame, color, top, bottom));
+            frames.push((*frame, color, color, top, bottom, open));
             continue;
         };
-        // The frame goes around its own header.
-        top -= layout::FRAME_HEADER_HEIGHT;
-        let color = if selected.contains(&frame.container) {
+        let outline = if selected.contains(&frame.container) {
             theme::EFFECT
         } else {
             theme::EFFECT_LINE
         };
-        frames.push((*frame, color, top, bottom));
+        frames.push((*frame, outline, theme::EFFECT, top, bottom, open));
 
         let found = state.devices.get(&frame.container)?;
-        let left = card_left - frame.padding;
-        let header_top = layout::DOCK_PADDING + top - frame.padding;
-        let header_height = layout::FRAME_HEADER_HEIGHT + frame.padding;
-        let header = device_card::frame_header(app, found, frame.right - left, header_height);
+        let header_top = layout::DOCK_PADDING + top;
+        let width = frame.panel_right - card_left;
+        let header = device_card::frame_header(app, found, width, layout::PANEL_HEADER, false);
         let lift = match drag {
             Some(drag) if drag.device == frame.container => drag.lift(card.left),
             _ => 0.0,
         };
         let header = float(header).translate(move |_, _| Vector::new(lift, 0.0));
-        let placed = iced::Padding::ZERO.top(header_top).left(left);
+        let placed = iced::Padding::ZERO.top(header_top).left(card_left);
         headers.push(Element::from(container(header).padding(placed)));
         header_spans.push(CardSpan {
             device: frame.container,
-            left,
-            right: frame.right,
+            left: card_left,
+            right: frame.panel_right,
             top: header_top,
-            bottom: header_top + header_height,
+            bottom: header_top + layout::PANEL_HEADER,
             body_takes_right_click: false,
         });
     }
@@ -737,7 +790,13 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     .width(device_row.width())
     .height(dock_height);
     // The frames are drawn behind the cards, reaching into the padding around them.
-    let content = stack![frames, container(row(cards)).padding(padding)].extend(headers);
+    let content = stack![frames, container(row(cards)).padding(padding)]
+        .extend(strips)
+        .extend(headers);
+    // Inside the scrollable, so that the pointer is a place in the row.
+    let content = mouse_area(content)
+        .on_move(|point| Message::Dock(DockMessage::RowHover(Some(point))))
+        .on_exit(Message::Dock(DockMessage::RowHover(None)));
     let row_of_cards = scrollable(content)
         .id(device_row_id())
         .on_scroll(|viewport| Message::Dock(DockMessage::RowScrolled(viewport.absolute_offset().x)))
@@ -783,8 +842,50 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
     Some(cursor.into())
 }
 
-/// "+ Layer", beside a track's only instrument.
-fn layer_tab<'a>(
+/// The right edge of a frame, which opens into a strip with a + while the pointer is in the
+/// frame. A click asks which effect to add.
+fn add_strip<'a>(
+    chain: ChainId,
+    width: f32,
+    height: f32,
+    open: f32,
+    hinted: bool,
+) -> Element<'a, Message> {
+    let plus = (open > 0.0).then(|| thick_plus(theme::TEXT.scale_alpha(open)));
+    let plus = container(plus).center_x(width);
+    let target = DeviceTarget::Chain(chain);
+    let area = mouse_area(container(plus.center_y(height)).clip(true))
+        .on_press(Message::Dock(DockMessage::SlotMenu(target.into())))
+        .interaction(iced::mouse::Interaction::Pointer);
+    // The menu a click opens would be under the hint.
+    let hint: Element<'a, Message> = if hinted {
+        container(theme::small("Add effects"))
+            .padding(6)
+            .style(theme::card(theme::RAISED, 6.0))
+            .into()
+    } else {
+        Space::new().into()
+    };
+    tooltip(area, hint, tooltip::Position::Top).into()
+}
+
+/// The strip's +, heavier than the icon font's.
+fn thick_plus<'a>(color: iced::Color) -> Element<'a, Message> {
+    let bar = |width, height| {
+        let line = container(Space::new())
+            .width(width)
+            .height(height)
+            .style(theme::rounded(color, PLUS_WEIGHT / 2.0));
+        container(line).center(PLUS_SIZE)
+    };
+    iced::widget::stack![bar(PLUS_SIZE, PLUS_WEIGHT), bar(PLUS_WEIGHT, PLUS_SIZE)].into()
+}
+
+const PLUS_SIZE: f32 = 14.0;
+const PLUS_WEIGHT: f32 = 2.5;
+
+/// "+ Instrument", beside a track's only instrument.
+fn instrument_tab<'a>(
     state: &ProjectState,
     track: TrackId,
     width: f32,
@@ -792,15 +893,15 @@ fn layer_tab<'a>(
 ) -> Element<'a, Message> {
     let label = column![
         theme::body("+").color(track_color(state, track)),
-        theme::small("Layer").color(theme::TEXT),
+        theme::small("Instrument").color(theme::TEXT),
     ]
     .align_x(Alignment::Center);
     let tab = iced::widget::button(container(label).center(Length::Fill))
-        .width(40)
+        .width(width - 6.0)
         .height(38)
         .padding(0)
         .style(theme::outlined_button(theme::CANVAS))
-        .on_press(Message::Dock(DockMessage::AddFirstLayer(track)));
+        .on_press(Message::Dock(DockMessage::AddInstrument(track)));
     container(tab)
         .width(width)
         .height(height)
@@ -808,10 +909,20 @@ fn layer_tab<'a>(
         .into()
 }
 
+/// How much darker than its color an "Add effects" strip is filled.
+const STRIP_SHADE: f32 = 0.23;
+
+/// `color` darker by the same step in each channel, which keeps it saturated.
+fn deepen(color: iced::Color) -> iced::Color {
+    let channel = |value: f32| (value - STRIP_SHADE).max(0.0);
+    iced::Color::from_rgb(channel(color.r), channel(color.g), channel(color.b))
+}
+
 /// The frames around the open chains.
 struct Frames {
-    /// Each with its color and how far it sits in from the top and bottom of the cards.
-    frames: Vec<(Frame, iced::Color, f32, f32)>,
+    /// Each with its outline and fill colors, how far it sits in from the top and bottom of
+    /// the cards, and how far its "Add effects" strip is open.
+    frames: Vec<(Frame, iced::Color, iced::Color, f32, f32, f32)>,
     card_height: f32,
 }
 
@@ -827,7 +938,7 @@ impl canvas::Program<Message> for Frames {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut canvas = canvas::Frame::new(renderer, bounds.size());
-        for &(frame, color, top, bottom) in &self.frames {
+        for &(frame, line, color, top, bottom, open) in &self.frames {
             let height = self.card_height - top - bottom;
             let left = frame
                 .head
@@ -837,29 +948,31 @@ impl canvas::Program<Message> for Frames {
                 Size::new(frame.right - left - 1.0, height + 2.0 * frame.padding - 1.0),
                 (layout::CARD_RADIUS + frame.padding).into(),
             );
-            canvas.fill(&outline, iced::Color { a: 0.1, ..color });
-            canvas.stroke(
-                &outline,
-                Stroke::default().with_width(1.0).with_color(color),
+            // A tint at rest, and a solid shade of the color with the strip open.
+            let shade = |channel: f32, solid: f32| channel + (solid - channel) * open;
+            let solid = deepen(color);
+            let fill = iced::Color::from_rgba(
+                shade(color.r, solid.r),
+                shade(color.g, solid.g),
+                shade(color.b, solid.b),
+                shade(0.1, 1.0),
             );
-            // The well the chain's devices sit in, which the open chain's row runs into.
-            if let Some((_, card_right)) = frame.head {
-                // Square where the open chain's row joins it.
-                let well = Path::rounded_rectangle(
-                    Point::new(
-                        card_right,
-                        layout::DOCK_PADDING + top + layout::FRAME_HEADER_HEIGHT,
-                    ),
-                    Size::new(
-                        frame.right - frame.padding - card_right,
-                        height - layout::FRAME_HEADER_HEIGHT,
-                    ),
-                    iced::border::Radius {
-                        top_left: 0.0,
-                        ..layout::CARD_RADIUS.into()
-                    },
+            canvas.fill(&outline, fill);
+            canvas.stroke(&outline, Stroke::default().with_width(1.0).with_color(line));
+            // An effect container's dark panel, with a line beside its list of chains.
+            if let Some((card_left, card_right)) = frame.head {
+                let panel_top = layout::DOCK_PADDING + top;
+                let panel = Path::rounded_rectangle(
+                    Point::new(card_left, panel_top),
+                    Size::new(frame.panel_right - card_left, height),
+                    layout::CARD_RADIUS.into(),
                 );
-                canvas.fill(&well, theme::CANVAS);
+                canvas.fill(&panel, theme::CANVAS);
+                let divider = Path::rectangle(
+                    Point::new(card_right, panel_top + layout::PANEL_HEADER),
+                    Size::new(1.0, height - layout::PANEL_HEADER),
+                );
+                canvas.fill(&divider, theme::LINE);
             }
         }
         vec![canvas.into_geometry()]

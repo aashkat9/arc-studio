@@ -77,20 +77,16 @@ pub fn chain_color(state: &ProjectState, chain: ChainId) -> Color {
     }
 }
 
-/// Which of its track's instruments a chain is, counted from 1. Layered chains share a number,
-/// and only the chains of a track's own instrument container have one.
+/// A chain's place in its track's own instrument rack, counted from 1. Other chains have none.
 pub fn chain_number(state: &ProjectState, chain: ChainId) -> Option<usize> {
     let container = state.container_of(chain)?;
     let track = state.track_of_device(container)?;
-    if instrument_container(state, track).map(|(id, _)| id) != Some(container) {
+    let (rack, found) = instrument_container(state, track)?;
+    if rack != container {
         return None;
     }
-    let part = state.chains.get(&chain)?.part?;
-    let parts = state.parts_played(track);
-    parts
-        .iter()
-        .position(|played| *played == part)
-        .map(|place| place + 1)
+    let place = found.chains.iter().position(|id| *id == chain)?;
+    Some(place + 1)
 }
 
 /// Every track's color. A bus is grey; the others cycle their own kind's palette in row order.

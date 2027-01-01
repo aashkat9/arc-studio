@@ -88,16 +88,7 @@ pub(super) fn body<'a>(
             .width(WIRE_WIDTH)
             .height(height)
     };
-    let add = button(theme::label("+ Chain").color(theme::EFFECT))
-        .padding([3, 8])
-        .style(theme::flat_button(false))
-        .on_press(Message::Dock(DockMessage::AddChain(id)));
-    column![
-        row![wires(false), boxes, wires(true)],
-        container(add).padding(iced::padding::left(WIRE_WIDTH)),
-    ]
-    .spacing(4)
-    .into()
+    row![wires(false), boxes, wires(true)].into()
 }
 
 fn chain_box<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Element<'a, Message> {

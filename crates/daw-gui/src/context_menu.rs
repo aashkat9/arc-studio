@@ -26,6 +26,8 @@ pub enum MenuSubject {
     Chain(ChainId),
     /// A + in the row of cards.
     AddTo(InsertAt),
+    /// "+ Add chain" on an effect container.
+    NewChain(DeviceId),
     /// A track's header.
     Track(TrackId),
     /// A sub-track's header.

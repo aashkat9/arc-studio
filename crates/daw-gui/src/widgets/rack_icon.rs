@@ -1,4 +1,4 @@
-//! Four diamonds stacked, fading towards the top: instruments layered on one track. The icon
+//! Four diamonds stacked, fading towards the top: the instruments of a rack. The icon
 //! font has no such glyph.
 
 use iced::widget::canvas::{self, Canvas, Geometry, Path};
@@ -8,9 +8,9 @@ const SIZE: f32 = 18.0;
 /// From the top diamond down.
 const ALPHAS: [f32; 4] = [0.25, 0.44, 0.69, 1.0];
 
-struct LayersIcon(Color);
+struct RackIcon(Color);
 
-impl<Message> canvas::Program<Message> for LayersIcon {
+impl<Message> canvas::Program<Message> for RackIcon {
     type State = ();
 
     fn draw(
@@ -37,9 +37,6 @@ impl<Message> canvas::Program<Message> for LayersIcon {
     }
 }
 
-pub fn layers_icon<'a, Message: 'a>(color: Color) -> Element<'a, Message> {
-    Canvas::new(LayersIcon(color))
-        .width(SIZE)
-        .height(SIZE)
-        .into()
+pub fn rack_icon<'a, Message: 'a>(color: Color) -> Element<'a, Message> {
+    Canvas::new(RackIcon(color)).width(SIZE).height(SIZE).into()
 }

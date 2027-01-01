@@ -10,7 +10,7 @@ use iced::{Alignment, Element, Length, Task};
 
 use crate::app::{App, Message};
 use crate::dock::external_card::clipped;
-use crate::dock::{DockMessage, InsertAt};
+use crate::dock::{Destination, DockMessage};
 use crate::theme::{self, Icon};
 
 use super::{GAP, PluginPopup, capped, matches, note, search_id};
@@ -167,7 +167,7 @@ fn list_id() -> widget::Id {
 
 pub(super) fn view<'a>(
     app: &'a App,
-    at: InsertAt,
+    destination: Destination,
     search: &'a str,
     category: Option<EffectCategory>,
     vendor: Option<&'a str>,
@@ -179,10 +179,16 @@ pub(super) fn view<'a>(
         theme::flat_button(false),
         Some(Message::Dock(DockMessage::ClosePluginPopup)),
     );
-    let chain = app
-        .session
-        .as_ref()
-        .and_then(|session| chain_name(session.state(), at.target));
+    let chain = app.session.as_ref().and_then(|session| {
+        let state = session.state();
+        match destination {
+            Destination::At(at) => chain_name(state, at.target).map(str::to_owned),
+            Destination::NewChain(container) => state
+                .devices
+                .get(&container)
+                .map(|device| format!("a new chain of {}", device.name)),
+        }
+    });
     let title = row![theme::heading("Effect plugins")]
         .push(chain.map(|chain| theme::label(format!("to {chain}"))))
         .push(Space::new().width(Length::Fill))

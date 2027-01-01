@@ -403,9 +403,9 @@ impl App {
             instrument: InstrumentChoice::default(),
             search: String::new(),
             filter: Default::default(),
-            layered: false,
-            layers: Vec::new(),
-            layers_name: self.free_track_name("Layers"),
+            rack: false,
+            picks: Vec::new(),
+            rack_name: self.free_track_name("Rack"),
         }));
     }
 

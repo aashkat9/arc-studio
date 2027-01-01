@@ -28,11 +28,20 @@ const GAP: f32 = 8.0;
 /// Rows drawn at once. A plugin may have thousands of parameters.
 const MAX_ROWS: usize = 50;
 
+/// Where the effect picked in the browser goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// Into a chain, at a place in it.
+    At(InsertAt),
+    /// Into a new chain of an effect container.
+    NewChain(DeviceId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginPopup {
     /// Adds an effect to a chain.
     Browser {
-        at: InsertAt,
+        destination: Destination,
         search: String,
         category: Option<EffectCategory>,
         /// `None` for every vendor.
@@ -48,9 +57,9 @@ pub enum PluginPopup {
 
 impl PluginPopup {
     /// The browser as it opens.
-    pub(crate) fn browser(at: InsertAt) -> Self {
+    pub(crate) fn browser(destination: Destination) -> Self {
         Self::Browser {
-            at,
+            destination,
             search: String::new(),
             category: None,
             vendor: None,
@@ -157,13 +166,20 @@ pub fn layer(app: &App) -> Element<'_, Message> {
 fn open_layer(app: &App) -> Option<Element<'_, Message>> {
     let (content, width, height) = match app.view.plugin_popup.as_ref()? {
         PluginPopup::Browser {
-            at,
+            destination,
             search,
             category,
             vendor,
             highlighted,
         } => (
-            browser::view(app, *at, search, *category, vendor.as_deref(), *highlighted),
+            browser::view(
+                app,
+                *destination,
+                search,
+                *category,
+                vendor.as_deref(),
+                *highlighted,
+            ),
             browser::WIDTH,
             browser::HEIGHT,
         ),

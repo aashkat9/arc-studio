@@ -9,7 +9,7 @@ use crate::dock::external_card::clipped;
 use crate::instruments::{self, InstrumentChoice, InstrumentFilter, number_badge};
 use crate::theme::{self, Icon};
 use crate::track_style::kind_color;
-use crate::widgets::layers_icon::layers_icon;
+use crate::widgets::rack_icon::rack_icon;
 
 use super::{DialogMessage, parts};
 
@@ -27,15 +27,15 @@ pub struct AddTrackForm {
     pub audio_name: String,
     /// The picked instrument's name, numbered if a track has it already.
     pub instrument_name: String,
-    pub layers_name: String,
+    pub rack_name: String,
     /// The highlighted row of the list.
     pub instrument: InstrumentChoice,
     pub search: String,
     pub filter: InstrumentFilter,
-    /// Whether the track starts with several instruments that play the same notes.
-    pub layered: bool,
-    /// The instruments of a layered track, in pick order.
-    pub layers: Vec<InstrumentChoice>,
+    /// Whether the track starts with a rack of instruments.
+    pub rack: bool,
+    /// The instruments of the rack, in pick order.
+    pub picks: Vec<InstrumentChoice>,
 }
 
 impl AddTrackForm {
@@ -43,16 +43,16 @@ impl AddTrackForm {
         match (&self.name, self.kind) {
             (Some(name), _) => name,
             (None, TrackKind::Audio) => &self.audio_name,
-            (None, TrackKind::Instrument) if self.layered => &self.layers_name,
+            (None, TrackKind::Instrument) if self.rack => &self.rack_name,
             (None, TrackKind::Instrument) => &self.instrument_name,
         }
     }
 
-    /// A track needs a name, and an instrument track a listed instrument or some layers.
+    /// A track needs a name, and an instrument track a listed instrument or some picks.
     pub fn can_create(&self, catalog: &PluginCatalog) -> bool {
         let has_instrument = match self.kind {
             TrackKind::Audio => true,
-            TrackKind::Instrument if self.layered => !self.layers.is_empty(),
+            TrackKind::Instrument if self.rack => !self.picks.is_empty(),
             TrackKind::Instrument => instruments::is_listed(
                 &instruments::rows(catalog, &self.search, self.filter).0,
                 &self.instrument,
@@ -108,13 +108,13 @@ pub fn view<'a>(
             ]
             .spacing(12)
             .height(BODY_HEIGHT);
-            content = content.push(layering_switch(form)).push(body);
+            content = content.push(rack_switch(form)).push(body);
         }
     }
 
     let create_label = match form.kind {
         TrackKind::Audio => "Add audio track",
-        TrackKind::Instrument if form.layered => "Add layered track",
+        TrackKind::Instrument if form.rack => "Add rack track",
         TrackKind::Instrument => "Add instrument track",
     };
     let line = container(Space::new())
@@ -130,11 +130,11 @@ pub fn view<'a>(
     content.push(line).push(actions).into()
 }
 
-/// "One instrument" or "Layered instruments", above the list they change.
-fn layering_switch<'a>(form: &AddTrackForm) -> Element<'a, Message> {
+/// "One instrument" or "Instrument rack", above the list they change.
+fn rack_switch<'a>(form: &AddTrackForm) -> Element<'a, Message> {
     let color = kind_color(TrackKind::Instrument);
-    let pill = |layered: bool, content: Element<'a, Message>| {
-        let active = form.layered == layered;
+    let pill = |rack: bool, content: Element<'a, Message>| {
+        let active = form.rack == rack;
         button(content)
             .padding([5, 16])
             .style(move |theme: &Theme, status| {
@@ -146,25 +146,25 @@ fn layering_switch<'a>(form: &AddTrackForm) -> Element<'a, Message> {
                 style.border.radius = 16.0.into();
                 style
             })
-            .on_press(Message::Dialog(DialogMessage::LayeredPicked(layered)))
+            .on_press(Message::Dialog(DialogMessage::RackPicked(rack)))
     };
-    let icon_color = if form.layered {
+    let icon_color = if form.rack {
         theme::TEXT_ON_COLOR
     } else {
         color
     };
     let one = theme::body("One instrument");
-    let layered = row![layers_icon(icon_color), theme::body("Layered instruments")]
+    let rack = row![rack_icon(icon_color), theme::body("Instrument rack")]
         .spacing(8)
         .align_y(Alignment::Center);
-    let purpose = if form.layered {
-        "Several instruments play the same notes."
+    let purpose = if form.rack {
+        "Each instrument plays its own notes."
     } else {
         "Play MIDI clips through one instrument."
     };
     row![
         pill(false, one.into()),
-        pill(true, layered.into()),
+        pill(true, rack.into()),
         theme::label(purpose),
     ]
     .spacing(8)
@@ -197,8 +197,8 @@ fn instrument_list<'a>(
         .into()
     }))
     .spacing(6);
-    let on_pick: fn(InstrumentChoice) -> Message = if form.layered {
-        |choice| Message::Dialog(DialogMessage::LayerToggled(choice))
+    let on_pick: fn(InstrumentChoice) -> Message = if form.rack {
+        |choice| Message::Dialog(DialogMessage::PickToggled(choice))
     } else {
         |choice| Message::Dialog(DialogMessage::InstrumentPicked(choice))
     };
@@ -207,7 +207,7 @@ fn instrument_list<'a>(
         search: &form.search,
         filter: form.filter,
         picked: &form.instrument,
-        picks: form.layered.then_some(form.layers.as_slice()),
+        picks: form.rack.then_some(form.picks.as_slice()),
         color: kind_color(TrackKind::Instrument),
         in_use: None,
         scanning,
@@ -232,15 +232,15 @@ fn your_track<'a>(
     catalog: &'a PluginCatalog,
     create_message: Option<Message>,
 ) -> Element<'a, Message> {
-    let heading = if !form.layered {
+    let heading = if !form.rack {
         "Your track".to_owned()
-    } else if form.layers.len() == 1 {
-        "Your track \u{b7} 1 layer".to_owned()
+    } else if form.picks.len() == 1 {
+        "Your track \u{b7} 1 instrument".to_owned()
     } else {
-        format!("Your track \u{b7} {} layers", form.layers.len())
+        format!("Your track \u{b7} {} instruments", form.picks.len())
     };
-    let plays = if form.layered {
-        layer_list(form, catalog)
+    let plays = if form.rack {
+        pick_list(form, catalog)
     } else {
         preview(form, catalog)
     };
@@ -288,10 +288,10 @@ fn preview<'a>(form: &AddTrackForm, catalog: &PluginCatalog) -> Element<'a, Mess
     .into()
 }
 
-/// The picked layers in order, each with a button that takes it out.
-fn layer_list<'a>(form: &AddTrackForm, catalog: &PluginCatalog) -> Element<'a, Message> {
+/// The picked instruments in order, each with a button that takes it out.
+fn pick_list<'a>(form: &AddTrackForm, catalog: &PluginCatalog) -> Element<'a, Message> {
     let color = kind_color(TrackKind::Instrument);
-    if form.layers.is_empty() {
+    if form.picks.is_empty() {
         return container(theme::label("Pick at least one instrument"))
             .center_x(Length::Fill)
             .padding([20, 8])
@@ -301,8 +301,8 @@ fn layer_list<'a>(form: &AddTrackForm, catalog: &PluginCatalog) -> Element<'a, M
     let mut lines = column![]
         .spacing(4)
         .padding(iced::padding::right(theme::SCROLLBAR_ROOM));
-    for (place, layer) in form.layers.iter().enumerate() {
-        let Some(device) = instruments::device(layer, catalog) else {
+    for (place, pick) in form.picks.iter().enumerate() {
+        let Some(device) = instruments::device(pick, catalog) else {
             continue;
         };
         let line = row![
@@ -311,7 +311,7 @@ fn layer_list<'a>(form: &AddTrackForm, catalog: &PluginCatalog) -> Element<'a, M
             theme::icon_button(
                 Icon::X,
                 theme::flat_button(false),
-                Some(Message::Dialog(DialogMessage::LayerToggled(layer.clone()))),
+                Some(Message::Dialog(DialogMessage::PickToggled(pick.clone()))),
             ),
         ]
         .spacing(8)
@@ -322,7 +322,7 @@ fn layer_list<'a>(form: &AddTrackForm, catalog: &PluginCatalog) -> Element<'a, M
                 .style(theme::rounded(theme::PANEL, 6.0)),
         );
     }
-    let hint = theme::small("Click more in the list to add layers.");
+    let hint = theme::small("Click more in the list to add instruments.");
     lines = lines.push(container(hint).padding(6));
     scrollable(lines).height(Length::Fill).into()
 }

@@ -45,7 +45,7 @@ pub struct InstrumentPick {
     pub all: bool,
 }
 
-/// One instrument, or several layered on one part.
+/// One instrument, or several of an old project that share a part.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InstrumentRow {
     pub part: PartNumber,
@@ -218,7 +218,6 @@ pub enum InstrumentMessage {
     ResizeTo(f32),
     ResizeEnd,
     Add,
-    Layer(PartNumber),
     ChangeInstrument(DeviceTarget),
     Pointer(Point),
     /// The pointer came onto the row of a part, or left it.
@@ -395,9 +394,6 @@ impl App {
             InstrumentMessage::Add => {
                 return self.open_picker(track, PickerPurpose::Add);
             }
-            InstrumentMessage::Layer(part) => {
-                return self.open_picker(track, PickerPurpose::Layer(part));
-            }
             InstrumentMessage::ChangeInstrument(target) => {
                 return self.open_picker(track, PickerPurpose::Change(target));
             }
@@ -460,7 +456,7 @@ impl App {
         Task::none()
     }
 
-    fn show_instrument(&mut self, track: TrackId, part: PartNumber) {
+    pub(crate) fn show_instrument(&mut self, track: TrackId, part: PartNumber) {
         self.choose_instrument(track, InstrumentPick { part, all: false });
     }
 
@@ -1134,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_the_parts_and_layered_chains_share_one() {
+    fn rows_follow_the_parts_and_chains_on_one_share_a_row() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         let (container, first) = wrap(&mut app);
@@ -1296,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn a_layered_instrument_shares_its_rows_part() {
+    fn an_instrument_added_to_a_part_shares_its_row() {
         let dir = TempDir::new().unwrap();
         let (mut app, track, _) = two(&dir);
 
@@ -1360,7 +1356,6 @@ mod tests {
             [
                 "Move Selected Notes Here",
                 "Copy Selected Notes Here",
-                "Stop Layering",
                 "Move Up",
                 "Move Down",
                 "Remove Instrument"
@@ -1374,11 +1369,19 @@ mod tests {
             [
                 "Move Selected Notes Here",
                 "Copy Selected Notes Here",
-                "Stop Layering",
                 "Move Up"
             ]
         );
+        // Layering is offered nowhere, and undoing it only on a shared part.
+        let layering = |app: &App| -> Vec<String> {
+            let labels = menu(app, track, part("2"))
+                .into_iter()
+                .map(|(label, _)| label);
+            labels.filter(|label| label.contains("Layer")).collect()
+        };
+        assert!(layering(&app).is_empty());
         app.add_instrument(track, Some(part("2")), synth());
+        assert_eq!(layering(&app), ["Stop Layering >"]);
         assert!(off(&app, track, part("2")).contains(&"Move Down".to_owned()));
         let shared = menu(&app, track, part("2"));
         for label in ["Rename >", "Change Instrument >", "Stop Layering >"] {
