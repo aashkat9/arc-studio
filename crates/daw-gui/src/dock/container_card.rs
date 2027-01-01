@@ -18,7 +18,7 @@ use crate::theme::{self, Icon};
 use crate::track_style::{chain_color, chain_number};
 use crate::tracks::mute_solo_button;
 use crate::widgets::knob::knob;
-use crate::widgets::meter::stereo_bar_meter;
+use crate::widgets::meter::level_meter;
 
 use super::DockMessage;
 use super::add_beside;
@@ -244,7 +244,7 @@ fn chain_view<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Ele
         Message::EndGesture,
         Message::Edit(mixer(None, Some(0.0), None, None)),
     );
-    let controls = row![gain, stereo_bar_meter(levels, METER_WIDTH), pan]
+    let controls = row![gain, level_meter(levels, METER_WIDTH), pan]
         .spacing(6)
         .align_y(Alignment::Center);
 

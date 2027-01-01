@@ -526,6 +526,20 @@ pub fn filled_button(color: Color) -> impl Fn(&Theme, button::Status) -> button:
     }
 }
 
+/// A button drawn as an outlined box, such as the one that adds a container.
+pub fn outlined_button(fill: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = match status {
+            button::Status::Hovered | button::Status::Pressed => RAISED,
+            _ => fill,
+        };
+        let mut style = button_style(Some(background), TEXT, 6.0);
+        style.border.color = LINE;
+        style.border.width = 1.0;
+        style
+    }
+}
+
 /// A filter pill: light while it is the chosen one.
 pub fn chip(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {

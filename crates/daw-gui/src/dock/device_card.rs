@@ -15,7 +15,7 @@ use iced::{Alignment, Color, Element, Length, Renderer, Shadow, Theme, Vector, m
 use crate::app::{App, Message, MeterKey};
 use crate::layout;
 use crate::theme::{self, Icon};
-use crate::widgets::meter::stereo_bar_meter;
+use crate::widgets::meter::level_meter;
 
 use super::external_card::clipped;
 use super::{
@@ -104,7 +104,15 @@ pub fn view<'a>(
         DeviceCategory::Generator => {
             // Rounded more than the body over it, or its color shows around that corner.
             radius.bottom_right += 2.0;
-            let body = container(controls).style(theme::rounded(theme::PANEL, layout::CARD_RADIUS));
+            // Square where the body runs off the header and the edge, so no color shows
+            // behind a rounded corner there.
+            let corners = iced::border::Radius {
+                top_left: layout::CARD_RADIUS,
+                top_right: 0.0,
+                bottom_right: layout::CARD_RADIUS,
+                bottom_left: 0.0,
+            };
+            let body = container(controls).style(theme::rounded(theme::PANEL, corners));
             let edge = Space::new().width(layout::GENERATOR_EDGE_WIDTH);
             let content = column![
                 generator_header(app, state, device, accent),
@@ -312,7 +320,7 @@ fn fold_button<'a>(app: &App, device: &DeviceInstance, ink: Color) -> Element<'a
 fn container_meter<'a>(app: &App, device: &DeviceInstance) -> Element<'a, Message> {
     let key = MeterKey::Container(device.id);
     let levels = app.meters.get(&key).copied().unwrap_or_default();
-    let meter = container(stereo_bar_meter(levels, CONTAINER_METER_WIDTH));
+    let meter = container(level_meter(levels, CONTAINER_METER_WIDTH));
     meter.padding([0.0, HEADER_MARGIN]).into()
 }
 

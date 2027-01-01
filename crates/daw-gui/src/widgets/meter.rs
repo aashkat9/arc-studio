@@ -107,6 +107,8 @@ pub const BAR_METER_HEIGHT: f32 = 2.0 * BAR_METER_BAR_HEIGHT + BAR_METER_BAR_GAP
 
 pub struct StereoBarMeter {
     levels: StereoMeter,
+    /// Whether the dark track behind the bars is drawn.
+    well: bool,
 }
 
 /// Two thin bars, one for each channel: the master readout in the control bar and the level
@@ -115,7 +117,29 @@ pub fn stereo_bar_meter<'a, Message: 'a>(
     levels: StereoMeter,
     width: impl Into<Length>,
 ) -> Element<'a, Message> {
-    Canvas::new(StereoBarMeter { levels })
+    bar_meter(StereoBarMeter { levels, well: true }, width)
+}
+
+/// The same bars with nothing behind them, for a device card: silent, it draws nothing and
+/// still keeps its room.
+pub fn level_meter<'a, Message: 'a>(
+    levels: StereoMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    bar_meter(
+        StereoBarMeter {
+            levels,
+            well: false,
+        },
+        width,
+    )
+}
+
+fn bar_meter<'a, Message: 'a>(
+    meter: StereoBarMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    Canvas::new(meter)
         .width(width)
         .height(BAR_METER_HEIGHT)
         .into()
@@ -143,7 +167,9 @@ impl<Message> canvas::Program<Message> for StereoBarMeter {
                 Size::new(bounds.width, BAR_METER_BAR_HEIGHT),
                 BAR_RADIUS.into(),
             );
-            frame.fill(&well, theme::CANVAS);
+            if self.well {
+                frame.fill(&well, theme::CANVAS);
+            }
             // The peak is the pale bar behind; the solid bar in front is the RMS level.
             let peak_length = bar_length(channel.level_db, bounds.width);
             if peak_length > 0.0 {

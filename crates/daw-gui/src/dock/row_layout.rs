@@ -317,7 +317,8 @@ mod tests {
         let row = app.device_row().unwrap();
 
         assert_eq!(spans(&row), [(10.0, 180.0), (196.0, 366.0)]);
-        assert_eq!(row.width(), 10.0 + 2.0 * (170.0 + 16.0) + 100.0 + 10.0);
+        let cards = 2.0 * (170.0 + 16.0);
+        assert_eq!(row.width(), 10.0 + cards + layout::ADD_CARD_WIDTH + 10.0);
         assert!(row.frames.is_empty());
         let state = app.session.as_ref().unwrap().state();
         assert_eq!(row.landing(state, master, second, 90.0), (master, 0));
