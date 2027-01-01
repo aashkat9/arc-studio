@@ -251,10 +251,7 @@ impl App {
             DockMessage::AddDevice { at, device } => self.add_device(at, device),
             DockMessage::ToggleBypassSelected => self.toggle_selected_bypass(),
             DockMessage::OpenPluginBrowser(at) => {
-                return self.open_plugin_popup(PluginPopup::Browser {
-                    at,
-                    search: String::new(),
-                });
+                return self.open_plugin_popup(PluginPopup::browser(at));
             }
             DockMessage::OpenPinList(device) => {
                 return self.open_plugin_popup(PluginPopup::Pins {
@@ -267,6 +264,18 @@ impl App {
                     popup.set_search(text);
                 }
             }
+            DockMessage::PluginCategoryPicked(category) => {
+                if let Some(popup) = self.view.plugin_popup.as_mut() {
+                    popup.set_category(category);
+                }
+            }
+            DockMessage::PluginVendorPicked(vendor) => {
+                if let Some(popup) = self.view.plugin_popup.as_mut() {
+                    popup.set_vendor(vendor);
+                }
+            }
+            DockMessage::PluginStep(by) => return self.step_plugin(by),
+            DockMessage::ConfirmPlugin => self.confirm_plugin(),
             DockMessage::ChoosePlugin(format, id) => self.choose_plugin(format, &id),
             DockMessage::ClosePluginPopup => self.view.plugin_popup = None,
             DockMessage::RescanPlugins => return self.rescan_plugins(),

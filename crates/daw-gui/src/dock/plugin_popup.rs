@@ -3,7 +3,7 @@
 
 use daw_model::{
     DeviceCategory, DeviceId, DeviceKind, EditCommand, ExternalDevice, MAX_PINNED_PARAMS, ParamId,
-    PluginCatalog, PluginInfo, PluginParamInfo,
+    PluginInfo, PluginParamInfo,
 };
 use iced::widget::{
     self, Space, button, center, column, container, mouse_area, opaque, row, scrollable, stack,
@@ -12,11 +12,14 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::app::{App, Message};
-use crate::instruments::bridge_tag;
 use crate::theme::{self, Icon};
 
 use super::external_card::clipped;
 use super::{DockMessage, InsertAt};
+
+mod browser;
+
+pub use browser::EffectCategory;
 
 const WIDTH: f32 = 360.0;
 const HEIGHT: f32 = 420.0;
@@ -31,6 +34,11 @@ pub enum PluginPopup {
     Browser {
         at: InsertAt,
         search: String,
+        category: Option<EffectCategory>,
+        /// `None` for every vendor.
+        vendor: Option<String>,
+        /// The row Enter adds, counted from 0.
+        highlighted: usize,
     },
     Pins {
         device: DeviceId,
@@ -39,9 +47,52 @@ pub enum PluginPopup {
 }
 
 impl PluginPopup {
+    /// The browser as it opens.
+    pub(crate) fn browser(at: InsertAt) -> Self {
+        Self::Browser {
+            at,
+            search: String::new(),
+            category: None,
+            vendor: None,
+            highlighted: 0,
+        }
+    }
+
     pub(crate) fn set_search(&mut self, text: String) {
         match self {
-            Self::Browser { search, .. } | Self::Pins { search, .. } => *search = text,
+            Self::Browser {
+                search,
+                highlighted,
+                ..
+            } => {
+                *search = text;
+                *highlighted = 0;
+            }
+            Self::Pins { search, .. } => *search = text,
+        }
+    }
+
+    pub(crate) fn set_category(&mut self, picked: Option<EffectCategory>) {
+        if let Self::Browser {
+            category,
+            highlighted,
+            ..
+        } = self
+        {
+            *category = picked;
+            *highlighted = 0;
+        }
+    }
+
+    pub(crate) fn set_vendor(&mut self, picked: Option<String>) {
+        if let Self::Browser {
+            vendor,
+            highlighted,
+            ..
+        } = self
+        {
+            *vendor = picked;
+            *highlighted = 0;
         }
     }
 }
@@ -68,16 +119,6 @@ pub(crate) fn insert_effect(at: InsertAt, plugin: &PluginInfo) -> EditCommand {
         name: None,
         device: DeviceKind::External(device),
     }
-}
-
-fn found_effects<'a>(
-    catalog: &'a PluginCatalog,
-    search: &'a str,
-) -> impl Iterator<Item = &'a PluginInfo> {
-    catalog.plugins.iter().filter(move |plugin| {
-        plugin.role.allows(DeviceCategory::Effect)
-            && matches(&format!("{} {}", plugin.name, plugin.vendor), search)
-    })
 }
 
 /// The parameters that can be pinned and match `search`: the pinned ones the plugin no longer
@@ -114,15 +155,25 @@ pub fn layer(app: &App) -> Element<'_, Message> {
 }
 
 fn open_layer(app: &App) -> Option<Element<'_, Message>> {
-    let content = match app.view.plugin_popup.as_ref()? {
-        PluginPopup::Browser { search, .. } => browser(app, search),
-        PluginPopup::Pins { device, search } => pins(app, *device, search)?,
+    let (content, width, height) = match app.view.plugin_popup.as_ref()? {
+        PluginPopup::Browser {
+            at,
+            search,
+            category,
+            vendor,
+            highlighted,
+        } => (
+            browser::view(app, *at, search, *category, vendor.as_deref(), *highlighted),
+            browser::WIDTH,
+            browser::HEIGHT,
+        ),
+        PluginPopup::Pins { device, search } => (pins(app, *device, search)?, WIDTH, HEIGHT),
     };
     let panel = opaque(
         container(content)
             .padding(PADDING)
-            .width(WIDTH)
-            .height(HEIGHT)
+            .width(width)
+            .height(height)
             .style(theme::card(theme::PANEL, 12.0)),
     );
     let catcher = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
@@ -199,59 +250,6 @@ fn listed<'a>(rows: Vec<Element<'a, Message>>, more: usize) -> Element<'a, Messa
     scrollable(list).height(Length::Fill).into()
 }
 
-fn browser<'a>(app: &'a App, search: &'a str) -> Element<'a, Message> {
-    let catalog = &app.plugin_catalog;
-    let (found, more) = capped(found_effects(catalog, search));
-    let list = if app.scanning {
-        note("Scanning plugins\u{2026} You can keep working.")
-    } else if found.is_empty() {
-        note("No effect plugin found. Installed a new one? Rescan.")
-    } else {
-        let rows = found
-            .into_iter()
-            .map(|plugin| {
-                list_row(
-                    &plugin.name,
-                    format!("{} \u{b7} {}", plugin.vendor, plugin.version),
-                    plugin.bridged.then(bridge_tag),
-                    theme::small(plugin.format.to_string()),
-                    Some(Message::Dock(DockMessage::ChoosePlugin(
-                        plugin.format,
-                        plugin.id.clone(),
-                    ))),
-                )
-            })
-            .collect();
-        listed(rows, more)
-    };
-    let blocked = match catalog.blocked.len() {
-        0 => String::new(),
-        count => format!("{count} blocked"),
-    };
-    let rescan_label = if app.scanning {
-        "Scanning\u{2026}"
-    } else {
-        "Rescan"
-    };
-    let rescan = button(theme::body(rescan_label))
-        .padding([5, 14])
-        .style(theme::flat_button(true))
-        .on_press_maybe((!app.scanning).then_some(Message::Dock(DockMessage::RescanPlugins)));
-    let footer = row![
-        theme::small(blocked).color(theme::CYCLE),
-        Space::new().width(Length::Fill),
-        rescan,
-    ]
-    .align_y(Alignment::Center);
-    frame(
-        "Effect plugins",
-        "Search by name or vendor",
-        search,
-        list,
-        footer.into(),
-    )
-}
-
 /// `None` when the device has gone, say by an undo.
 fn pins<'a>(app: &'a App, device: DeviceId, search: &'a str) -> Option<Element<'a, Message>> {
     let state = app.session.as_ref()?.state();
@@ -301,6 +299,8 @@ fn pins<'a>(app: &'a App, device: DeviceId, search: &'a str) -> Option<Element<'
 mod tests {
     use daw_model::DeviceTarget;
 
+    use super::browser::found_effects;
+
     use super::*;
     use crate::instruments::tests::{catalog, plugin};
 
@@ -316,7 +316,7 @@ mod tests {
         let (instruments, _) = crate::instruments::rows(&scanned, "later", Default::default());
 
         assert_eq!(instruments.len(), 1);
-        assert_eq!(found_effects(&scanned, "later").count(), 1);
+        assert_eq!(found_effects(&scanned, "later", None, None).count(), 1);
     }
 
     fn param(id: u32, hidden: bool, read_only: bool) -> PluginParamInfo {
@@ -326,23 +326,6 @@ mod tests {
             "automatable": true, "modulatable": false,
         }))
         .unwrap()
-    }
-
-    fn names(search: &str) -> Vec<String> {
-        found_effects(&catalog(), search)
-            .map(|plugin| plugin.name.clone())
-            .collect()
-    }
-
-    #[test]
-    fn the_browser_lists_effects_and_what_is_both() {
-        assert_eq!(names(""), ["Echo", "organ"]);
-    }
-
-    #[test]
-    fn search_matches_name_and_vendor_without_case() {
-        assert_eq!(names("ACME ech"), ["Echo"]);
-        assert_eq!(names("other"), ["organ"]);
     }
 
     #[test]

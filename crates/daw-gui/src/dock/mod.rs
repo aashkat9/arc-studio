@@ -46,7 +46,7 @@ pub(crate) use actions::{clamped_scroll, scroll_into_view};
 pub use drum_card::PadView;
 pub use generator_picker::{GeneratorPicker, PickerPurpose};
 pub use piano_roll::{PianoRollMessage, PianoRollState};
-pub use plugin_popup::PluginPopup;
+pub use plugin_popup::{EffectCategory, PluginPopup};
 
 use crate::app::{App, Message};
 use crate::instruments::InstrumentChoice;
@@ -99,6 +99,13 @@ pub enum DockMessage {
     OpenPluginBrowser(InsertAt),
     OpenPinList(DeviceId),
     SearchPlugins(String),
+    PluginCategoryPicked(Option<EffectCategory>),
+    /// `None` for every vendor.
+    PluginVendorPicked(Option<String>),
+    /// Up or down the effect browser's rows.
+    PluginStep(isize),
+    /// Enter: adds the highlighted effect.
+    ConfirmPlugin,
     /// A row of the plugin browser, by plugin ID.
     ChoosePlugin(PluginFormat, String),
     ClosePluginPopup,

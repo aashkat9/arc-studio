@@ -1413,6 +1413,11 @@ impl App {
                 keyboard::Event::KeyPressed { key, modifiers, .. } => picker_key(&key, modifiers),
                 _ => None,
             })
+        } else if matches!(self.view.plugin_popup, Some(PluginPopup::Browser { .. })) {
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed { key, modifiers, .. } => effect_key(&key, modifiers),
+                _ => None,
+            })
         } else if self.typing.on && self.enter_uses_sound() {
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed {
@@ -1473,10 +1478,22 @@ impl App {
         } else {
             Subscription::none()
         };
+        let effect_browser = matches!(self.view.plugin_popup, Some(PluginPopup::Browser { .. }));
+        let effect_arrows = if effect_browser {
+            event::listen_with(|event, _status, _window| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    effect_step(&key, modifiers)
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         let browsing = self.browser.open
             && self.browser.focused
             && self.dialog.is_none()
             && !has_instrument_list
+            && !effect_browser
             && self.browser.new_folder.is_none();
         let browser_arrows = if browsing {
             event::listen_with(|event, _status, _window| match event {
@@ -1537,6 +1554,7 @@ impl App {
             keys,
             arrows,
             browser_arrows,
+            effect_arrows,
             escape,
             typed_releases,
             numbers,
@@ -1803,6 +1821,26 @@ fn instrument_step(key: &Key, modifiers: Modifiers) -> Option<Message> {
         Key::Named(Named::ArrowDown) => Some(Message::InstrumentStep(1)),
         _ => None,
     }
+}
+
+/// Up and Down move the effect browser's highlight, from its search field too.
+fn effect_step(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    let by = match instrument_step(key, modifiers)? {
+        Message::InstrumentStep(by) => by,
+        _ => return None,
+    };
+    Some(Message::Dock(DockMessage::PluginStep(by)))
+}
+
+/// Enter with the effect browser open and no field focused.
+fn effect_key(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    if instrument_step(key, modifiers).is_some() {
+        return None;
+    }
+    if matches!(key, Key::Named(Named::Enter)) && modifiers.is_empty() {
+        return Some(Message::Dock(DockMessage::ConfirmPlugin));
+    }
+    shortcut(key, modifiers)
 }
 
 /// The open picker takes Enter, which a focused search field answers itself, and leaves the
@@ -4178,6 +4216,27 @@ pub(crate) mod tests {
         assert_eq!(state(&app).layout, before.layout);
         assert_eq!(state(&app).devices, before.devices);
         assert_eq!(state(&app).chains, before.chains);
+    }
+
+    #[test]
+    fn up_and_down_stop_at_both_ends_and_enter_adds_the_highlighted_effect() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        add_track(&mut app, "Drums");
+        let track = *state(&app).tracks_in_order().last().unwrap();
+        let at = daw_model::DeviceTarget::Track(track).into();
+        send(&mut app, Message::Dock(DockMessage::OpenPluginBrowser(at)));
+        drop(app.view());
+
+        for by in [-1, 9] {
+            send(&mut app, Message::Dock(DockMessage::PluginStep(by)));
+        }
+        send(&mut app, Message::Dock(DockMessage::ConfirmPlugin));
+
+        assert!(app.view.plugin_popup.is_none());
+        let added = *chain(&app, track).last().unwrap();
+        assert_eq!(state(&app).devices[&added].kind.default_name(), "organ");
     }
 
     #[test]
