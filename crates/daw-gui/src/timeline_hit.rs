@@ -159,29 +159,37 @@ pub fn group_moves(
             let placement = state.placements.get(id)?;
             let origin = origins.get(id).copied();
             let origin = origin.unwrap_or_else(|| Lane::of(placement));
-            let number = number_of(rows.slot(origin)?.row)?;
+            // A clip in a folded group is on no row that holds clips.
+            let number = number_of(rows.slot(origin)?.row);
             Some((*id, placement, origin, number))
         })
         .collect();
     let Some((_, held, _, held_number)) = members.iter().find(|(id, ..)| *id == anchor) else {
         return Vec::new();
     };
-    let Some(target) = number_of(row) else {
-        return Vec::new();
-    };
     let earliest = members.iter().map(|(_, p, ..)| p.range.start.0).min();
     let ticks = (start.0.cast_signed() - held.range.start.0.cast_signed())
         .max(-earliest.unwrap_or(0).cast_signed());
-    let highest = members.iter().map(|(.., n)| *n).min().unwrap_or(0);
-    let lowest = members.iter().map(|(.., n)| *n).max().unwrap_or(0);
-    let last = lanes.len().cast_signed() - 1;
-    let mut shift = (target - held_number).clamp(-highest, last - lowest);
     let lane_at = |number: isize| lanes[number.cast_unsigned()].1;
-    let refused = members
-        .iter()
-        .any(|(id, .., n)| drop_refusal(state, *id, lane_at(n + shift).track).is_some());
-    if refused {
-        shift = 0;
+    // With a clip that has no row number, the whole selection moves in time only.
+    let numbers: Option<Vec<isize>> = members.iter().map(|(.., n)| *n).collect();
+    let mut shift = 0;
+    let mut refused = false;
+    if let (Some(numbers), Some(held_number)) = (numbers, held_number) {
+        let Some(target) = number_of(row) else {
+            return Vec::new();
+        };
+        let highest = numbers.iter().copied().min().unwrap_or(0);
+        let lowest = numbers.iter().copied().max().unwrap_or(0);
+        let last = lanes.len().cast_signed() - 1;
+        shift = (target - held_number).clamp(-highest, last - lowest);
+        refused = members
+            .iter()
+            .zip(&numbers)
+            .any(|((id, ..), n)| drop_refusal(state, *id, lane_at(n + shift).track).is_some());
+        if refused {
+            shift = 0;
+        }
     }
     members
         .iter()
@@ -190,10 +198,10 @@ pub fn group_moves(
             // A strip of a folded track is not a row's own lane, so it is kept as it is.
             let lane = if refused {
                 Lane::of(placement)
-            } else if shift == 0 {
-                *origin
-            } else {
+            } else if let Some(n) = n.filter(|_| shift != 0) {
                 lane_at(n + shift)
+            } else {
+                *origin
             };
             (*id, Tick(start.cast_unsigned()), lane)
         })
@@ -298,8 +306,8 @@ mod tests {
             let track = TrackId::new(state.allocate_id());
             state
                 .tracks
-                .insert(track, Track::new(name.to_owned(), OutputTarget::Master));
-            state.track_order.push(track);
+                .insert(track, Track::new(name.to_owned(), OutputTarget::Parent));
+            state.layout.push(daw_model::LayoutItem::Track(track));
             let id = PlacementId::new(state.allocate_id());
             state.placements.insert(
                 id,
@@ -325,7 +333,7 @@ mod tests {
     }
 
     fn rows(state: &ProjectState) -> ArrangeRows {
-        ArrangeRows::new(state, &HashSet::new())
+        ArrangeRows::new(state, &HashSet::new(), &HashSet::new())
     }
 
     /// Gives the first track a sub-track holding a placement like its own, and returns both.
@@ -337,7 +345,7 @@ mod tests {
             solo: false,
         };
         state.sub_tracks.insert(sub_track, sub);
-        let track = state.track_order[0];
+        let track = state.tracks_in_order()[0];
         state
             .tracks
             .get_mut(&track)
@@ -444,7 +452,11 @@ mod tests {
         assert_eq!(hit(&open, RULER_HEIGHT + 26.0), Some(first));
         assert_eq!(hit(&open, RULER_HEIGHT + 66.0), Some(under));
 
-        let folded = ArrangeRows::new(&state, &HashSet::from([state.track_order[0]]));
+        let folded = ArrangeRows::new(
+            &state,
+            &HashSet::from([state.tracks_in_order()[0]]),
+            &HashSet::new(),
+        );
         assert_eq!(hit(&folded, RULER_HEIGHT + 12.0), Some(first));
         assert_eq!(hit(&folded, RULER_HEIGHT + 35.0), Some(under));
 
@@ -467,7 +479,7 @@ mod tests {
     fn a_group_moves_by_rows_and_stays_when_a_track_refuses_it() {
         let (mut state, _, [first, second]) = project();
         let (sub_track, under) = add_sub_track(&mut state, first);
-        let [a, b] = [state.track_order[0], state.track_order[1]];
+        let [a, b] = [state.tracks_in_order()[0], state.tracks_in_order()[1]];
         let list = rows(&state);
         let both = BTreeSet::from([first, under]);
         let lanes = |moves: Vec<(PlacementId, Tick, Lane)>| {

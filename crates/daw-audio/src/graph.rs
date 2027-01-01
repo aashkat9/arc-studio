@@ -11,7 +11,7 @@ mod schedule;
 mod swap;
 
 use daw_dsp::{ProcessConfig, ramp_frames};
-use daw_model::{ChainId, DeviceId, GAIN_DB_RANGE, PAN_RANGE, ParamId, TrackId};
+use daw_model::{ChainId, DeviceId, GAIN_DB_RANGE, GroupId, PAN_RANGE, ParamId, TrackId};
 use std::time::Instant;
 
 use crate::engine::HeldNotes;
@@ -138,6 +138,26 @@ impl Graph {
         let owner = NodeOwner::Track(track);
         if !self.schedule.last_nodes.contains_key(&owner) {
             return Err(EngineError::UnknownTrack(track));
+        }
+        self.set_mixer(owner, gain_db, pan)
+    }
+
+    /// Moves a group's fader and pan, like [`Graph::set_track_mixer`]. At the centre the pan
+    /// leaves the level alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::UnknownGroup`] when the group is not in the graph and
+    /// [`EngineError::NotFinite`] when a value is NaN or infinite.
+    pub fn set_group_mixer(
+        &mut self,
+        group: GroupId,
+        gain_db: f32,
+        pan: f32,
+    ) -> Result<(), EngineError> {
+        let owner = NodeOwner::Group(group);
+        if !self.schedule.last_nodes.contains_key(&owner) {
+            return Err(EngineError::UnknownGroup(group));
         }
         self.set_mixer(owner, gain_db, pan)
     }

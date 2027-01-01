@@ -11,6 +11,9 @@ pub const TOOLBAR_HEIGHT: f32 = 32.0;
 pub const TRACK_HEADER_WIDTH: f32 = 208.0;
 pub const TRACK_ROW_HEIGHT: f32 = 52.0;
 pub const SUB_TRACK_ROW_HEIGHT: f32 = 28.0;
+pub const GROUP_ROW_HEIGHT: f32 = 40.0;
+/// How far the headers of a group's tracks are moved to the right.
+pub const GROUP_INDENT: f32 = 12.0;
 pub const MENU_ITEM_HEIGHT: f32 = 24.0;
 pub const MENU_WIDTH: f32 = 248.0;
 /// Wider than a menu: "Add instrument track" and its key must fit on one line beside the swatch.

@@ -815,7 +815,7 @@ mod tests {
             }),
         );
         let state = app.session.as_ref().unwrap().state();
-        let track = *state.track_order.last().unwrap();
+        let track = *state.tracks_in_order().last().unwrap();
         send(
             &mut app,
             Message::PencilClick {

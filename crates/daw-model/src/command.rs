@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AudioOutputSettings, AuditionNote, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
-    MonitorMode, NoteId, OutputTarget, ParamId, PartNumber, PlacementId, SubTrackId, Tick,
-    TickRange, TrackId, TrackInput, TrackKind,
+    GroupId, MixerChannel, MonitorMode, NoteId, OutputTarget, ParamId, PartNumber, PlacementId,
+    SubTrackId, Tick, TickRange, TrackId, TrackInput, TrackKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,8 +59,12 @@ pub enum EditCommand {
     TrackMove {
         /// The track.
         track: TrackId,
-        /// The row it ends up in, from 0.
+        /// Where it ends up, from 0: among the top-level items without `group`, else among
+        /// that group's tracks.
         index: usize,
+        #[serde(default)]
+        /// The group it ends up in; the top level when left out.
+        group: Option<GroupId>,
     },
     /// Changes a track's fader, pan, mute or solo. Values left out stay as they are.
     TrackSetMixer {
@@ -79,7 +83,7 @@ pub enum EditCommand {
         /// Whether only soloed tracks are heard, this one among them.
         solo: Option<bool>,
     },
-    /// Sends a track's signal to the master or a bus.
+    /// Sends a track's signal to its group, the master or a bus.
     TrackSetOutput {
         /// The track.
         track: TrackId,
@@ -140,6 +144,59 @@ pub enum EditCommand {
         /// Whether only soloed rows of the track are heard, this one among them.
         solo: Option<bool>,
     },
+    /// Adds a group and moves the tracks into it, keeping project order.
+    GroupAdd {
+        #[serde(default)]
+        /// Its name. When left out, "Group N" with the lowest N that no group has.
+        name: Option<String>,
+        #[serde(default)]
+        /// The tracks it takes in.
+        tracks: Vec<TrackId>,
+    },
+    /// Ungroups: the tracks take the group's place. Its devices and sends go.
+    GroupRemove {
+        /// The group.
+        group: GroupId,
+    },
+    /// Moves a group with its tracks.
+    GroupMove {
+        /// The group.
+        group: GroupId,
+        /// Its new position among the top-level items, from 0.
+        index: usize,
+    },
+    /// Renames a group.
+    GroupRename {
+        /// The group.
+        group: GroupId,
+        /// Its new name.
+        name: String,
+    },
+    /// Changes a group's fader, pan, mute or solo. Values left out stay as they are.
+    GroupSetMixer {
+        /// The group.
+        group: GroupId,
+        #[serde(default)]
+        /// Fader level in dB.
+        gain_db: Option<f32>,
+        #[serde(default)]
+        /// Pan from -1.0 (left) to 1.0 (right).
+        pan: Option<f32>,
+        #[serde(default)]
+        /// Whether the group's channel is silenced.
+        mute: Option<bool>,
+        #[serde(default)]
+        /// Whether the group is soloed.
+        solo: Option<bool>,
+    },
+    /// Sends a group's signal to the master or a bus.
+    GroupSetOutput {
+        /// The group.
+        group: GroupId,
+        /// Where the signal goes.
+        output: OutputTarget,
+    },
+
     /// Changes the master fader or mute. Values left out stay as they are.
     MasterSetMixer {
         #[serde(default)]
@@ -644,10 +701,10 @@ pub enum EditCommand {
         part: Option<PartNumber>,
     },
 
-    /// Sends a copy of a track's signal to a bus.
+    /// Sends a copy of a track's or group's signal to a bus.
     RoutingAddSend {
-        /// The sending track.
-        from_track: TrackId,
+        /// The sending track or group.
+        from: MixerChannel,
         /// The receiving bus.
         to_bus: TrackId,
         #[serde(default)]
@@ -659,15 +716,15 @@ pub enum EditCommand {
     },
     /// Removes a send.
     RoutingRemoveSend {
-        /// The sending track.
-        from_track: TrackId,
+        /// The sending track or group.
+        from: MixerChannel,
         /// The receiving bus.
         to_bus: TrackId,
     },
     /// Changes an existing send in place. A field left out keeps its value.
     RoutingSetSend {
-        /// The sending track.
-        from_track: TrackId,
+        /// The sending track or group.
+        from: MixerChannel,
         /// The receiving bus.
         to_bus: TrackId,
         #[serde(default)]

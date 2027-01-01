@@ -18,7 +18,7 @@ fn project() -> (ProjectState, TrackId) {
     let track = TrackId::new(state.allocate_id());
     state
         .tracks
-        .insert(track, Track::new("track".to_owned(), OutputTarget::Master));
+        .insert(track, Track::new("track".to_owned(), OutputTarget::Parent));
     (state, track)
 }
 

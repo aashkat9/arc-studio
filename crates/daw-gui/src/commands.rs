@@ -1,7 +1,7 @@
 //! What the menus do that the zones do not already: deleting, placing, toggling, and opening
 //! cards or fields. Each is built from the same `EditCommand`s the CLI uses.
 
-use daw_model::{ClipId, DeviceCategory, DeviceTarget, EditCommand, PlacementId};
+use daw_model::{ClipId, DeviceCategory, DeviceTarget, EditCommand, GroupId, PlacementId};
 use iced::Task;
 use iced::widget::operation;
 
@@ -11,6 +11,7 @@ use crate::app::{App, ClipFade, ClipFadeKind, MenuMessage, MenuState, Message};
 use crate::control_bar::{signature_id, tempo_id};
 use crate::dialogs::{Dialog, Recovery};
 use crate::dock::{chain_of, selected_device_slot, selected_effects};
+use crate::track_drag::Dragged;
 
 impl App {
     pub(crate) fn menu_message(&mut self, message: MenuMessage) {
@@ -64,6 +65,41 @@ impl App {
             .is_some_and(|track| !state.tracks.contains_key(&track))
         {
             self.view.selected_track = None;
+        }
+        if self
+            .view
+            .selected_group
+            .is_some_and(|group| !state.groups.contains_key(&group))
+        {
+            self.view.selected_group = None;
+        }
+        // A drag draws what it drags, so it ends with it. With one of several gone it ends
+        // too: moving only the rest would be a surprise.
+        if self
+            .view
+            .track_drag
+            .as_ref()
+            .is_some_and(|drag| match &drag.dragged {
+                Dragged::Tracks(tracks) => {
+                    tracks.iter().any(|track| !state.tracks.contains_key(track))
+                }
+                Dragged::Group(group) => !state.groups.contains_key(group),
+            })
+        {
+            self.view.track_drag = None;
+        }
+        // A folded group hides its tracks, and a hidden one is not among several.
+        let folded = &self.view.folded_groups;
+        self.view.selected_tracks.retain(|track| {
+            state.tracks.contains_key(track)
+                && state
+                    .group_of(*track)
+                    .is_none_or(|group| !folded.contains(&group))
+        });
+        if self.view.selected_tracks.len() < 2 {
+            self.view.selected_tracks.clear();
+        } else if self.view.selected_track.is_none() {
+            self.view.selected_track = self.view.selected_tracks.first().copied();
         }
         if self
             .view
@@ -175,7 +211,18 @@ impl App {
             self.delete_sub_track(sub_track);
             return;
         }
-        if let Some(track) = self.view.selected_track {
+        // The key does nothing with several tracks selected.
+        if !self.view.selected_tracks.is_empty() {
+            return;
+        }
+        if let Some(group) = self.view.selected_group {
+            self.delete_group(group);
+            return;
+        }
+        // A clip selected in a folded group selects its track, which has no row to light.
+        if let Some(track) = self.view.selected_track
+            && !self.is_hidden(track)
+        {
             self.apply_edit(EditCommand::TrackRemove { track });
         }
     }
@@ -251,6 +298,13 @@ impl App {
 
     /// Flips mute (`mute` true) or solo on the selected track.
     pub(crate) fn toggle_selected_track(&mut self, mute: bool) {
+        if !self.view.selected_tracks.is_empty() {
+            return;
+        }
+        if let Some(group) = self.view.selected_group {
+            self.toggle_group_mixer(group, mute);
+            return;
+        }
         let Some(track) = self.view.selected_track else {
             return;
         };
@@ -267,6 +321,28 @@ impl App {
         };
         self.apply_edit(EditCommand::TrackSetMixer {
             track,
+            gain_db: None,
+            pan: None,
+            mute,
+            solo,
+        });
+    }
+
+    fn toggle_group_mixer(&mut self, group: GroupId, mute: bool) {
+        let found = self
+            .session
+            .as_ref()
+            .and_then(|session| session.state().groups.get(&group));
+        let Some(found) = found else {
+            return;
+        };
+        let (mute, solo) = if mute {
+            (Some(!found.mute), None)
+        } else {
+            (None, Some(!found.solo))
+        };
+        self.apply_edit(EditCommand::GroupSetMixer {
+            group,
             gain_db: None,
             pan: None,
             mute,

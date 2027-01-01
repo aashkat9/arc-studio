@@ -332,7 +332,7 @@ fn own_track(state: &ProjectState, container: DeviceId) -> Result<Option<TrackId
     }
     match chain_owner(state, container)? {
         DeviceTarget::Track(track) => Ok(Some(track)),
-        DeviceTarget::Master | DeviceTarget::Chain(_) => Ok(None),
+        DeviceTarget::Master | DeviceTarget::Group(_) | DeviceTarget::Chain(_) => Ok(None),
     }
 }
 

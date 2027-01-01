@@ -135,7 +135,7 @@ fn node(seen: &Arc<Mutex<Seen>>, latency: u32, generation: u64, value: f64) -> P
 
 fn setup(output_rate: u32, sizes: QueueSizes) -> Setup {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = add_plugin(&mut project, track, 1.0);
     let (controller, engine) =
         engine_pair(offline_config(SAMPLE_RATE), output_rate, sizes).unwrap();

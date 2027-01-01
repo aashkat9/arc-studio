@@ -65,6 +65,13 @@ fn is_live_edit(command: &EditCommand) -> bool {
             mute: None,
             solo: None,
             ..
+        }
+        | EditCommand::GroupSetMixer {
+            gain_db,
+            pan,
+            mute: None,
+            solo: None,
+            ..
         } => gain_db.is_some() != pan.is_some(),
         EditCommand::MasterSetMixer {
             gain_db: Some(_),

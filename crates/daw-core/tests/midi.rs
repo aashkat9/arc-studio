@@ -30,7 +30,7 @@ fn add_track(session: &mut Session) -> TrackId {
         session,
         EditCommand::TrackAdd {
             name: "Keys".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         },
     ))

@@ -1,12 +1,14 @@
 //! The menu bar as data: what each menu holds, which items are enabled, and what they send.
 //! Drawing lives in `menu_bar.rs`; nothing here knows about iced widgets.
 
+use crate::groups::GroupMessage;
+use crate::track_style::parent_choice;
 use daw_core::{routing_targets, sends_from};
 use daw_model::SubTrackId;
 use daw_model::{
     ChainId, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, GainParams,
-    OutputTarget, ParametricEqParams, PartNumber, PlacementId, ProjectState, StockDevice, TrackId,
-    TrackKind,
+    GroupId, LayoutItem, MixerChannel, OutputTarget, ParametricEqParams, PartNumber, PlacementId,
+    ProjectState, StockDevice, TrackId, TrackKind,
 };
 use iced::keyboard::{Key, Modifiers, key::Named};
 
@@ -301,6 +303,7 @@ pub fn build(app: &App) -> Vec<Menu> {
                     "Delete",
                     Command::Delete,
                     selection.track.is_some()
+                        || selection.group.is_some()
                         || selection.placement.is_some()
                         || !app.view.selected_placements.is_empty()
                         || selected_device_slot(app).is_some(),
@@ -350,21 +353,37 @@ fn file_menu(app: &App, has_project: bool) -> Menu {
 
 /// What is selected, checked against the project so a stale id never reaches a menu.
 struct Selection {
+    /// The one selected track. `None` with several, which the one-track items do not act on.
     track: Option<TrackId>,
+    /// How many tracks Group Track would take.
+    tracks: usize,
+    group: Option<GroupId>,
     placement: Option<PlacementId>,
 }
 
 impl Selection {
     fn read(app: &App, state: &ProjectState) -> Self {
-        let track = app
+        let selected = app
             .view
             .selected_track
             .filter(|id| state.tracks.contains_key(id));
+        let several = app.view.selected_tracks.len();
+        let track = selected.filter(|_| several == 0);
+        let tracks = several.max(usize::from(selected.is_some()));
+        let group = app
+            .view
+            .selected_group
+            .filter(|id| state.groups.contains_key(id));
         let placement = app
             .view
             .selected_placement
             .filter(|id| state.placements.contains_key(id));
-        Self { track, placement }
+        Self {
+            track,
+            tracks,
+            group,
+            placement,
+        }
     }
 }
 
@@ -382,9 +401,9 @@ fn output_items(state: &ProjectState, track: TrackId) -> Vec<Item> {
             Some(Message::Edit(EditCommand::TrackSetOutput { track, output })),
         )
     };
-    let mut items = vec![choice("Master".to_owned(), OutputTarget::Master)];
+    let mut items = vec![choice(parent_choice(state, track), OutputTarget::Parent)];
     items.extend(
-        routing_targets(state, track)
+        routing_targets(state, MixerChannel::Track(track))
             .into_iter()
             .map(|bus| choice(track_name(state, bus), OutputTarget::Bus(bus))),
     );
@@ -393,15 +412,16 @@ fn output_items(state: &ProjectState, track: TrackId) -> Vec<Item> {
 
 /// The buses `from` may still send to.
 fn add_send_items(state: &ProjectState, from: TrackId) -> Vec<Item> {
-    let sends = sends_from(state, from);
-    routing_targets(state, from)
+    let channel = MixerChannel::Track(from);
+    let sends = sends_from(state, channel);
+    routing_targets(state, channel)
         .into_iter()
         .filter(|to| sends.iter().all(|send| send.to_bus != *to))
         .map(|to| {
             item(
                 track_name(state, to),
                 Some(Message::Edit(EditCommand::RoutingAddSend {
-                    from_track: from,
+                    from: MixerChannel::Track(from),
                     to_bus: to,
                     gain_db: 0.0,
                     pre_fader: false,
@@ -416,12 +436,12 @@ fn remove_send_items(state: &ProjectState, from: TrackId) -> Vec<Item> {
         .routing
         .sends
         .iter()
-        .filter(|send| send.from_track == from)
+        .filter(|send| send.from == MixerChannel::Track(from))
         .map(|send| {
             item(
                 track_name(state, send.to_bus),
                 Some(Message::Edit(EditCommand::RoutingRemoveSend {
-                    from_track: from,
+                    from: MixerChannel::Track(from),
                     to_bus: send.to_bus,
                 })),
             )
@@ -448,6 +468,15 @@ fn track_menu(state: &ProjectState, selection: &Selection) -> Menu {
                     true,
                 )),
                 Entry::Item(rename_track(selected)),
+                Entry::Separator,
+                Entry::Item(group_tracks(selection.tracks)),
+                Entry::Item(item("Add Group", Some(Message::Groups(GroupMessage::Add)))),
+                Entry::Item(ungroup(
+                    selection
+                        .group
+                        .or_else(|| selected.and_then(|track| state.group_of(track))),
+                )),
+                Entry::Separator,
             ],
             sub_track_entries(state, selected),
             vec![
@@ -468,8 +497,16 @@ fn track_menu(state: &ProjectState, selection: &Selection) -> Menu {
                     items: remove_send_items,
                 },
                 Entry::Separator,
-                Entry::Item(keyed("Mute", Command::Mute, selected.is_some())),
-                Entry::Item(keyed("Solo", Command::Solo, selected.is_some())),
+                Entry::Item(keyed(
+                    "Mute",
+                    Command::Mute,
+                    selected.is_some() || selection.group.is_some(),
+                )),
+                Entry::Item(keyed(
+                    "Solo",
+                    Command::Solo,
+                    selected.is_some() || selection.group.is_some(),
+                )),
                 Entry::Separator,
                 Entry::Item(delete_track(selected)),
             ],
@@ -488,16 +525,104 @@ fn delete_track(track: Option<TrackId>) -> Item {
     item("Delete Track", message)
 }
 
-/// Moving `track` by `step` places, or `None` past either end.
-fn move_track(state: &ProjectState, track: TrackId, step: isize) -> Option<Message> {
-    let index = state.track_order.iter().position(|id| *id == track)?;
-    let target = index
+fn group_tracks(count: usize) -> Item {
+    let label = if count > 1 {
+        format!("Group {count} Tracks")
+    } else {
+        "Group Track".to_owned()
+    };
+    let message = (count > 0).then_some(Message::Groups(GroupMessage::GroupSelection));
+    item(label, message)
+}
+
+fn ungroup(group: Option<GroupId>) -> Item {
+    let message = group.map(|group| Message::Groups(GroupMessage::Ungroup(group)));
+    item("Ungroup", message)
+}
+
+/// Where `index` goes `step` places on in a list of `len`, or `None` past either end.
+fn stepped(index: usize, step: isize, len: usize) -> Option<usize> {
+    index
         .checked_add_signed(step)
-        .filter(|target| *target < state.track_order.len())?;
+        .filter(|target| *target < len)
+}
+
+/// Moving `track` one place in its group, or among the loose tracks and the groups.
+fn move_track(state: &ProjectState, track: TrackId, step: isize) -> Option<Message> {
+    let group = state.group_of(track);
+    let index = match group {
+        Some(group) => {
+            let tracks = &state.groups[&group].tracks;
+            let at = tracks.iter().position(|id| *id == track)?;
+            stepped(at, step, tracks.len())
+        }
+        None => {
+            let wanted = LayoutItem::Track(track);
+            let at = state.layout.iter().position(|item| *item == wanted)?;
+            stepped(at, step, state.layout.len())
+        }
+    }?;
     Some(Message::Edit(EditCommand::TrackMove {
         track,
-        index: target,
+        index,
+        group,
     }))
+}
+
+/// The menu of a right-clicked group header. The click selected the group.
+fn group_header_entries(state: &ProjectState, group: GroupId) -> Vec<Entry> {
+    let Some(found) = state.groups.get(&group) else {
+        return Vec::new();
+    };
+    let wanted = LayoutItem::Group(group);
+    let at = state.layout.iter().position(|item| *item == wanted);
+    let move_by = |step: isize| {
+        let index = stepped(at?, step, state.layout.len())?;
+        Some(Message::Edit(EditCommand::GroupMove { group, index }))
+    };
+    let mixer = |label: &str, command, on: bool, mute, solo| Item {
+        checked: on,
+        shortcut: Some(Command::chord(command).label()),
+        ..item(
+            label,
+            Some(Message::Edit(EditCommand::GroupSetMixer {
+                group,
+                gain_db: None,
+                pan: None,
+                mute,
+                solo,
+            })),
+        )
+    };
+    let rename = Message::RenameStart(RowKind::Group(group));
+    let delete = Message::Groups(GroupMessage::Delete(group));
+    vec![
+        Entry::Item(item("Rename Group\u{2026}", Some(rename))),
+        Entry::Separator,
+        Entry::Item(mixer(
+            "Mute",
+            Command::Mute,
+            found.mute,
+            Some(!found.mute),
+            None,
+        )),
+        Entry::Item(mixer(
+            "Solo",
+            Command::Solo,
+            found.solo,
+            None,
+            Some(!found.solo),
+        )),
+        Entry::Separator,
+        Entry::Item(item("Move Up", move_by(-1))),
+        Entry::Item(item("Move Down", move_by(1))),
+        Entry::Separator,
+        Entry::Item(ungroup(Some(group))),
+        Entry::Item(Item {
+            destructive: true,
+            ..item("Delete Group and Tracks", Some(delete))
+        }),
+    ]
 }
 
 /// The sub-track items of a track, for the Track menu and the header's right-click.
@@ -519,13 +644,26 @@ fn sub_track_entries(state: &ProjectState, track: Option<TrackId>) -> Vec<Entry>
     ]
 }
 
-/// The menu of a right-clicked track header. The click selected the track.
-fn track_header_entries(state: &ProjectState, track: TrackId) -> Vec<Entry> {
+/// The menu of a right-clicked track header. The click selected the track, or kept the
+/// `selected` several it is one of.
+fn track_header_entries(state: &ProjectState, track: TrackId, several: usize) -> Vec<Entry> {
     if !state.tracks.contains_key(&track) {
         return Vec::new();
     }
     let selected = Some(track);
+    let group = vec![Entry::Item(group_tracks(several.max(1))), Entry::Separator];
+    // With several, only what acts on all of them is on.
+    if several > 1 {
+        let off = |label: &str| Entry::Item(item(label, None));
+        let rest = vec![
+            off("Rename Track\u{2026}"),
+            off("Add Sub-Track"),
+            off("Delete Track"),
+        ];
+        return [group, rest].concat();
+    }
     [
+        group,
         vec![Entry::Item(rename_track(selected))],
         sub_track_entries(state, selected),
         vec![
@@ -599,9 +737,8 @@ fn clip_menu(selection: &Selection, state: &ProjectState) -> Menu {
 
     let move_items = placement.map_or_else(Vec::new, |(id, current)| {
         state
-            .track_order
-            .iter()
-            .copied()
+            .tracks_in_order()
+            .into_iter()
             .filter(|track| *track != current.track && accepts(state, *track, current.clip))
             .map(|track| {
                 item(
@@ -892,12 +1029,17 @@ pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
         MenuSubject::AddTo(chain) => return add_to_entries(chain),
         MenuSubject::Track(track) => {
             return app.session.as_ref().map_or_else(Vec::new, |session| {
-                track_header_entries(session.state(), track)
+                track_header_entries(session.state(), track, app.view.selected_tracks.len())
             });
         }
         MenuSubject::SubTrack(sub_track) => {
             return app.session.as_ref().map_or_else(Vec::new, |session| {
                 sub_track_header_entries(session.state(), sub_track)
+            });
+        }
+        MenuSubject::Group(group) => {
+            return app.session.as_ref().map_or_else(Vec::new, |session| {
+                group_header_entries(session.state(), group)
             });
         }
         MenuSubject::Instrument(_) | MenuSubject::Unplayed(_) | MenuSubject::Notes => {}
@@ -919,7 +1061,8 @@ pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
         | MenuSubject::Chain(_)
         | MenuSubject::AddTo(_)
         | MenuSubject::Track(_)
-        | MenuSubject::SubTrack(_) => Vec::new(),
+        | MenuSubject::SubTrack(_)
+        | MenuSubject::Group(_) => Vec::new(),
     }
 }
 

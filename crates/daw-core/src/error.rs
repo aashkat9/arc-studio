@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use daw_audio::{DecodeError, EngineError, ScanError};
-use daw_model::{ModelError, ParamError};
+use daw_model::{MixerChannel, ModelError, ParamError};
 
 use crate::project::file::AutosaveId;
 use crate::project::lock::LockInfo;
@@ -27,6 +27,8 @@ pub enum EntityKind {
     Chain,
     /// An extra row of clips on a track.
     SubTrack,
+    /// A group of tracks.
+    Group,
 }
 
 impl fmt::Display for EntityKind {
@@ -37,6 +39,7 @@ impl fmt::Display for EntityKind {
             EntityKind::Placement => "placement",
             EntityKind::Device => "device",
             EntityKind::Track => "track",
+            EntityKind::Group => "group",
             EntityKind::Note => "note",
             EntityKind::Chain => "chain",
             EntityKind::SubTrack => "sub-track",
@@ -160,21 +163,31 @@ pub enum CoreError {
         /// The controller asked for.
         controller: u8,
     },
-    #[error("there is no send from track {from} to track {to}")]
-    /// There is no send between these tracks.
+    #[error("there is no send from {from} to track {to}")]
+    /// There is no send between these.
     SendNotFound {
-        /// The sending track's ID.
-        from: u64,
+        /// The sender.
+        from: MixerChannel,
         /// The bus's ID.
         to: u64,
     },
-    #[error("there is already a send from track {from} to track {to}")]
+    #[error("there is already a send from {from} to track {to}")]
     /// The send already exists.
     DuplicateSend {
-        /// The sending track's ID.
-        from: u64,
+        /// The sender.
+        from: MixerChannel,
         /// The bus's ID.
         to: u64,
+    },
+    #[error("{group} {verb} {track}, so {track} cannot be in {group}")]
+    /// A track the group already feeds cannot join it.
+    GroupLoop {
+        /// The group's name.
+        group: String,
+        /// How the group reaches the track.
+        verb: &'static str,
+        /// The track's name.
+        track: String,
     },
     #[error("sub-track {sub_track} is not on track {track}")]
     /// A row was named together with a track that does not have it.

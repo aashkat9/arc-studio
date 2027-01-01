@@ -1,11 +1,10 @@
 //! The plugins of the session: their states and editors.
 
 use super::Session;
-use crate::edit::{self};
 use crate::engine::render::PluginStates;
 use crate::error::{CoreError, EntityKind};
 use crate::plugins::states::named_states;
-use daw_model::{AudioEvent, DeviceId, DeviceKind, EditCommand};
+use daw_model::{AudioEvent, DeviceId, DeviceKind, DeviceTarget, EditCommand};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,10 +91,27 @@ impl Session {
         if !matches!(instance.kind, DeviceKind::External(_)) {
             return Err(CoreError::NotAPlugin(device.get()));
         }
-        let owner =
-            edit::track_of(&self.state, device)?.and_then(|track| self.state.tracks.get(&track));
-        let owner = owner.map_or("Master", |track| track.name.as_str());
+        let owner = self.owner_name(device)?;
         Ok(format!("{owner} \u{2014} {}", instance.name))
+    }
+
+    /// The name of the track or group whose chain holds `device`, however deep in
+    /// containers, else "Master".
+    fn owner_name(&self, mut device: DeviceId) -> Result<&str, CoreError> {
+        loop {
+            let owner = self.state.chain_owner(device);
+            match owner.ok_or_else(|| CoreError::not_found(EntityKind::Device, device.get()))? {
+                DeviceTarget::Track(id) => return Ok(&self.state.tracks[&id].name),
+                DeviceTarget::Group(id) => return Ok(&self.state.groups[&id].name),
+                DeviceTarget::Master => return Ok("Master"),
+                DeviceTarget::Chain(chain) => {
+                    device = self
+                        .state
+                        .container_of(chain)
+                        .ok_or_else(|| CoreError::not_found(EntityKind::Chain, chain.get()))?;
+                }
+            }
+        }
     }
 
     /// Gives the engine the plugin nodes that are ready and takes out the ones that are not

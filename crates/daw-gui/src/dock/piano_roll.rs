@@ -1194,7 +1194,7 @@ mod tests {
             kind: TrackKind::Instrument,
         })));
         let state = app.session.as_ref().unwrap().state();
-        let track = *state.track_order.last().unwrap();
+        let track = *state.tracks_in_order().last().unwrap();
         drop(app.update(Message::PencilClick {
             lane: Lane::main(track),
             tick: Tick(start),

@@ -50,6 +50,25 @@ pub fn knob<'a, Message: Clone + 'a>(
     on_release: Message,
     on_reset: Message,
 ) -> Element<'a, Message> {
+    sized_knob(
+        layout::KNOB_SIZE,
+        value,
+        fill,
+        on_change,
+        on_release,
+        on_reset,
+    )
+}
+
+/// A [`knob`] of `size` px, for a row too low for the usual one.
+pub fn sized_knob<'a, Message: Clone + 'a>(
+    size: f32,
+    value: f32,
+    fill: Color,
+    on_change: impl Fn(f32) -> Message + 'a,
+    on_release: Message,
+    on_reset: Message,
+) -> Element<'a, Message> {
     Canvas::new(Knob {
         value,
         look: Look::Disc,
@@ -60,8 +79,8 @@ pub fn knob<'a, Message: Clone + 'a>(
         on_release,
         on_reset,
     })
-    .width(layout::KNOB_SIZE)
-    .height(layout::KNOB_SIZE)
+    .width(size)
+    .height(size)
     .into()
 }
 

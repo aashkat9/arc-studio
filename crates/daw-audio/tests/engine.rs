@@ -21,7 +21,7 @@ use daw_dsp::{AudioBuffers, AudioProcessor, Event, ProcessConfig, ProcessContext
 use daw_math::gain_to_db;
 use daw_model::{
     AuditionNote, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EqParam,
-    ExternalDevice, GainParam, GainParams, MidiController, MidiNote, MonitorMode, NoteId,
+    ExternalDevice, GainParam, GainParams, GroupId, MidiController, MidiNote, MonitorMode, NoteId,
     NoteSupport, OutputTarget, ParamId, ParametricEqParams, PluginFormat, PluginStateRef,
     StockDevice, SubTrackId, SynthParams, Tick, TickRange, TrackId, TrackInput, tick_to_sample,
 };
@@ -80,7 +80,7 @@ fn eq_boost() -> StockDevice {
 #[test]
 fn a_swap_that_adds_an_unrelated_track_does_not_disturb_a_running_eq() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, eq_boost());
     project.place_audio(
         track,
@@ -98,7 +98,7 @@ fn a_swap_that_adds_an_unrelated_track_does_not_disturb_a_running_eq() {
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
     controller.play();
     let mut live = fill_left(&mut engine, total_blocks / 2);
-    project.add_track(OutputTarget::Master);
+    project.add_track(OutputTarget::Parent);
     controller.sync(&project.state, &project.assets).unwrap();
     live.extend(fill_left(&mut engine, total_blocks / 2));
 
@@ -161,7 +161,7 @@ fn gain_device() -> StockDevice {
 fn a_removed_device_comes_back_through_the_garbage_queue_and_a_new_one_runs_next_block() {
     let counters = ProbeCounters::default();
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let first = project.add_device(track, gain_device());
     project.place_audio(track, constant_audio(1.0, 48_000), 0, 2_000);
     let (mut controller, engine) = start(&project, QueueSizes::default());
@@ -197,7 +197,7 @@ fn a_removed_device_comes_back_through_the_garbage_queue_and_a_new_one_runs_next
 fn a_swap_waits_while_the_garbage_queue_and_staging_are_full_and_nothing_is_dropped_early() {
     let counters = ProbeCounters::default();
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let mut device = project.add_device(track, gain_device());
     project.place_audio(track, constant_audio(1.0, 480_000), 0, 20_000);
     let sizes = QueueSizes {
@@ -256,7 +256,7 @@ fn level_after_maintain(
 #[test]
 fn parameter_changes_lost_to_a_full_queue_are_restored_by_maintain() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = project.add_device(track, gain_device());
     project.place_audio(track, constant_audio(1.0, 480_000), 0, 20_000);
     let sizes = QueueSizes {
@@ -296,7 +296,7 @@ fn impulse_audio(frames: usize) -> Vec<f32> {
 #[test]
 fn play_pause_and_seek_move_the_reported_position() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(0.5, 480_000), 0, 20_000);
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
 
@@ -326,7 +326,7 @@ fn play_pause_and_seek_move_the_reported_position() {
 #[test]
 fn a_loop_repeats_sample_accurately_across_blocks() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, impulse_audio(5_000), 0, 200);
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
     // 1 000 frames is 40 ticks at 120 BPM.
@@ -352,7 +352,7 @@ fn a_loop_repeats_sample_accurately_across_blocks() {
 #[test]
 fn stop_clears_processor_history_so_a_replay_matches_a_fresh_start() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let mut params = ParametricEqParams::default();
     params.bands[0].enabled = true;
     params.bands[0].freq_hz = 80.0;
@@ -392,7 +392,7 @@ fn stop_clears_processor_history_so_a_replay_matches_a_fresh_start() {
 #[test]
 fn meters_report_the_peak_since_the_last_reading() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.state.tracks.get_mut(&track).unwrap().pan = 0.0;
     project.place_audio(
         track,
@@ -419,7 +419,7 @@ fn meters_report_the_peak_since_the_last_reading() {
 #[test]
 fn a_hard_left_pan_meters_only_the_left_channel() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.state.tracks.get_mut(&track).unwrap().pan = -1.0;
     project.place_audio(
         track,
@@ -446,7 +446,7 @@ fn a_hard_left_pan_meters_only_the_left_channel() {
 #[test]
 fn a_transient_survives_later_blocks_until_the_meters_are_read() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let mut audio = constant_audio(0.05, 4_000);
     audio[0] = 0.9;
     audio[1] = 0.9;
@@ -470,7 +470,7 @@ fn a_slow_callback_counts_as_an_xrun() {
         }
     }
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, gain_device());
     project.place_audio(track, constant_audio(0.5, 48_000), 0, 2_000);
     let (mut controller, mut engine) = start(&project, QueueSizes::default());
@@ -499,7 +499,7 @@ fn rising_zero_crossings(samples: &[f32]) -> usize {
 fn a_44_1_khz_project_is_resampled_to_a_48_khz_output() {
     let project_rate = 44_100;
     let mut project = TestProject::with_rate(project_rate);
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(
         track,
         sine_audio(1_000.0, 0.5, 88_200, project_rate),
@@ -528,7 +528,7 @@ fn a_44_1_khz_project_is_resampled_to_a_48_khz_output() {
 #[test]
 fn the_analyser_finds_a_sine_in_the_right_bin() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = project.add_device(
         track,
         StockDevice::ParametricEq(ParametricEqParams::default()),
@@ -575,7 +575,7 @@ fn the_analyser_finds_a_sine_in_the_right_bin() {
 #[test]
 fn unknown_ids_in_commands_do_not_break_the_engine() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(0.5, 48_000), 0, 2_000);
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
     controller.play();
@@ -593,7 +593,7 @@ fn unknown_ids_in_commands_do_not_break_the_engine() {
 #[test]
 fn a_swap_during_a_fader_glide_continues_the_glide() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.state.tracks.get_mut(&track).unwrap().pan = 0.0;
     project.place_audio(track, constant_audio(1.0, 96_000), 0, 4_000);
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
@@ -603,7 +603,7 @@ fn a_swap_during_a_fader_glide_continues_the_glide() {
     controller.set_track_mixer(track, -20.0, 0.0);
     project.state.tracks.get_mut(&track).unwrap().gain_db = -20.0;
     let before_swap = fill_left(&mut engine, 2);
-    project.add_track(OutputTarget::Master);
+    project.add_track(OutputTarget::Parent);
     controller.sync(&project.state, &project.assets).unwrap();
     let after_swap = fill_left(&mut engine, 2);
 
@@ -629,9 +629,9 @@ impl AudioProcessor for Laggy {
 #[test]
 fn a_swap_keeps_the_audio_inside_a_delay_compensation_line() {
     let mut project = TestProject::new();
-    let laggy_track = project.add_track(OutputTarget::Master);
+    let laggy_track = project.add_track(OutputTarget::Parent);
     project.add_device(laggy_track, gain_device());
-    let steady = project.add_track(OutputTarget::Master);
+    let steady = project.add_track(OutputTarget::Parent);
     project.state.tracks.get_mut(&steady).unwrap().pan = 0.0;
     project.place_audio(steady, constant_audio(1.0, 96_000), 0, 4_000);
     let (mut controller, mut engine) = start(&project, QueueSizes::default());
@@ -640,7 +640,7 @@ fn a_swap_keeps_the_audio_inside_a_delay_compensation_line() {
     controller.play();
     fill_left(&mut engine, 8);
 
-    project.add_track(OutputTarget::Master);
+    project.add_track(OutputTarget::Parent);
     controller.sync(&project.state, &project.assets).unwrap();
     let after_swap = fill_left(&mut engine, 8);
 
@@ -652,7 +652,7 @@ fn a_swap_keeps_the_audio_inside_a_delay_compensation_line() {
 fn bypassing_a_device_keeps_its_processor_and_the_audio_passes_through() {
     let counters = ProbeCounters::default();
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.state.tracks.get_mut(&track).unwrap().pan = 0.0;
     project.place_audio(track, constant_audio(1.0, 96_000), 0, 4_000);
     let device = project.add_device(track, gain_device());
@@ -682,7 +682,7 @@ fn level_after(
     change: impl Fn(&mut TestProject, TrackId, DeviceId, &mut dyn FnMut(&TestProject)),
 ) -> f32 {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 96_000), 0, 4_000);
     let device = project.add_device(track, gain_device());
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
@@ -735,7 +735,7 @@ fn a_parameter_changed_while_its_device_does_not_run_applies_when_it_runs_again(
 #[test]
 fn any_number_of_parameter_changes_before_a_block_ends_at_the_last_one() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 96_000), 0, 4_000);
     let gain = project.add_device(track, gain_device());
     let sizes = QueueSizes {
@@ -785,7 +785,7 @@ fn midi_that_overflows_a_device_is_reported() {
 #[test]
 fn a_mono_sound_card_gets_the_average_of_left_and_right() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(0.5, 4_800), 0, 100);
     let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
     controller.play();
@@ -814,7 +814,7 @@ struct MidiRig {
 impl MidiRig {
     fn new(notes: &[MidiNote], controllers: &[MidiController]) -> Self {
         let mut project = TestProject::new();
-        let track = project.add_track(OutputTarget::Master);
+        let track = project.add_track(OutputTarget::Parent);
         let device = project.add_device(track, gain_device());
         let clip = project.place_midi(track, notes, controllers, 0, 1_000);
         let (mut controller, engine) = start(&project, QueueSizes::default());
@@ -962,7 +962,7 @@ fn a_jump_lifts_every_kind_of_hold_pedal() {
 #[test]
 fn an_edit_releases_a_held_note_only_when_it_no_longer_covers_the_playhead() {
     let unrelated: fn(&mut MidiRig) = |rig| {
-        rig.project.add_track(OutputTarget::Master);
+        rig.project.add_track(OutputTarget::Parent);
     };
     let delete: fn(&mut MidiRig) = |rig| rig.project.midi_part(rig.clip).notes.clear();
     let shorten: fn(&mut MidiRig) = |rig| rig.only_note().length = Tick(2);
@@ -1257,9 +1257,9 @@ fn peak(samples: &[f32]) -> f32 {
 /// A project with one synth track, and a second track with no device.
 fn synth_project() -> (TestProject, TrackId, TrackId) {
     let mut project = TestProject::new();
-    let synth = project.add_track(OutputTarget::Master);
+    let synth = project.add_track(OutputTarget::Parent);
     project.add_device(synth, StockDevice::Synth(SynthParams::default()));
-    let plain = project.add_track(OutputTarget::Master);
+    let plain = project.add_track(OutputTarget::Parent);
     (project, synth, plain)
 }
 
@@ -1386,7 +1386,7 @@ fn a_swap_keeps_the_auditioned_note_held() {
     let mut rig = MidiRig::new(&[], &[]);
     rig.controller.audition(audition_of(rig.track, 60));
     rig.run(1);
-    rig.project.add_track(OutputTarget::Master);
+    rig.project.add_track(OutputTarget::Parent);
     rig.sync();
 
     assert_eq!(rig.run(2), []);
@@ -1498,7 +1498,7 @@ fn moved_past_a_ringing_reverb(
     drain_cost: Duration,
 ) -> (daw_audio::EngineController, daw_audio::AudioEngine) {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, gain_device());
     project.place_audio(track, constant_audio(0.5, 4_000), 0, 160);
     let (mut controller, mut engine) = start(&project, QueueSizes::default());
@@ -1551,7 +1551,7 @@ struct RowRig {
 impl RowRig {
     fn new() -> Self {
         let mut project = TestProject::new();
-        let track = project.add_track(OutputTarget::Master);
+        let track = project.add_track(OutputTarget::Parent);
         let row = project.add_sub_track(track);
         project.place_audio(track, constant_audio(0.25, 48_000), 0, 2_000);
         project.place_audio(track, constant_audio(0.5, 48_000), 0, 2_000);
@@ -1620,7 +1620,7 @@ fn a_second_swap_continues_a_row_fade() {
     let mut out = rig.fill(4);
     rig.mute(true);
     out.extend(rig.fill(2));
-    rig.project.add_track(OutputTarget::Master);
+    rig.project.add_track(OutputTarget::Parent);
     rig.sync();
     out.extend(rig.fill(10));
 
@@ -1693,9 +1693,9 @@ fn a_row_muted_while_paused_is_silent_from_the_first_sample() {
 #[test]
 fn muting_a_midi_row_releases_it_and_unmuting_starts_its_notes_but_no_drum_hit() {
     let mut project = TestProject::new();
-    let keys = project.add_track(OutputTarget::Master);
+    let keys = project.add_track(OutputTarget::Parent);
     project.add_device(keys, StockDevice::Synth(Default::default()));
-    let drums = project.add_track(OutputTarget::Master);
+    let drums = project.add_track(OutputTarget::Parent);
     project.add_drum_kit(drums, &[36], 100);
     let rows = [keys, drums].map(|track| project.add_sub_track(track));
     project.place_midi(keys, &[note(0, 4_000, 60)], &[cc(0, 64, 127)], 0, 4_000);
@@ -1742,4 +1742,53 @@ fn muting_a_midi_row_releases_it_and_unmuting_starts_its_notes_but_no_drum_hit()
         .iter()
         .any(|(_, event)| matches!(event, Event::NoteOn { .. }));
     assert!(!new_hits, "a drum hit started again");
+}
+
+/// A loose track at 0.25 and a group holding one track at 0.5, both playing.
+fn playing_group() -> (TestProject, GroupId, EngineController, AudioEngine) {
+    let mut project = TestProject::new();
+    let [loose, grouped] = [(); 2].map(|()| project.add_track(OutputTarget::Parent));
+    project.place_audio(loose, constant_audio(0.25, 96_000), 0, 4_000);
+    project.place_audio(grouped, constant_audio(0.5, 96_000), 0, 4_000);
+    let group = project.add_group(&[grouped]);
+    let (mut controller, mut engine) = start_synced(&project, QueueSizes::default());
+    controller.play();
+    fill_left(&mut engine, 8);
+    (project, group, controller, engine)
+}
+
+#[test]
+fn a_group_fader_glides_and_stays_through_an_edit_elsewhere() {
+    let (mut project, group, mut controller, mut engine) = playing_group();
+
+    controller.set_group_mixer(group, -100.0, 0.0);
+    let moving = fill_left(&mut engine, 40);
+
+    assert!(
+        (moving[0] - 0.75).abs() < 0.01,
+        "it starts at {}",
+        moving[0]
+    );
+    assert!(moving.windows(2).all(|two| (two[0] - two[1]).abs() < 0.01));
+    assert!((moving[moving.len() - 1] - 0.25).abs() < 1e-4);
+
+    project.group(group).gain_db = -100.0;
+    project.add_track(OutputTarget::Parent);
+    controller.sync(&project.state, &project.assets).unwrap();
+    let after = fill_left(&mut engine, 8);
+    assert!(after.iter().all(|sample| (sample - 0.25).abs() < 1e-4));
+    assert!(controller.meters().groups.contains_key(&group));
+}
+
+#[test]
+fn muting_a_group_during_playback_leaves_other_tracks_alone() {
+    let (mut project, group, mut controller, mut engine) = playing_group();
+    assert!((controller.meters().groups[&group].left - 0.5).abs() < 1e-3);
+
+    project.group(group).mute = true;
+    controller.sync(&project.state, &project.assets).unwrap();
+    let out = fill_left(&mut engine, 40);
+
+    assert!(out.iter().all(|sample| *sample > 0.249));
+    assert!((out[out.len() - 1] - 0.25).abs() < 1e-4);
 }

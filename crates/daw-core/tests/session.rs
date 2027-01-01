@@ -10,8 +10,8 @@ use daw_core::{
 };
 use daw_model::{
     Clip, ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EmptyClip, GainParams,
-    OutputTarget, Pad, ParamId, PartNumber, PlacementId, SCHEMA_VERSION, StockDevice, SynthParams,
-    Tick, TrackId, TrackInput, TrackKind,
+    MixerChannel, OutputTarget, Pad, ParamId, PartNumber, PlacementId, SCHEMA_VERSION, StockDevice,
+    SynthParams, Tick, TrackId, TrackInput, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -32,7 +32,7 @@ fn add_track(session: &mut Session, name: &str) -> TrackId {
     let applied = session
         .apply(EditCommand::TrackAdd {
             name: name.to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap();
@@ -100,7 +100,7 @@ fn a_routing_cycle_is_refused_and_rolled_back() {
         output: OutputTarget::Bus(a),
     });
     let by_send = session.apply(EditCommand::RoutingAddSend {
-        from_track: b,
+        from: MixerChannel::Track(b),
         to_bus: a,
         gain_db: 0.0,
         pre_fader: false,
@@ -163,7 +163,7 @@ fn removing_a_track_that_uses_a_bus_cascades_to_its_placements_and_devices() {
     let state = session.state();
     assert!(state.placements.is_empty());
     assert!(state.devices.is_empty());
-    assert_eq!(state.track_order, vec![bus]);
+    assert_eq!(state.tracks_in_order(), vec![bus]);
 }
 
 #[test]
@@ -189,9 +189,9 @@ fn removing_a_bus_sends_the_tracks_that_output_to_it_to_master_and_one_undo_rest
         .unwrap();
 
     let state = session.state();
-    assert_eq!(state.track_order, vec![drums, bass]);
-    assert_eq!(state.tracks[&drums].output, OutputTarget::Master);
-    assert_eq!(state.tracks[&bass].output, OutputTarget::Master);
+    assert_eq!(state.tracks_in_order(), vec![drums, bass]);
+    assert_eq!(state.tracks[&drums].output, OutputTarget::Parent);
+    assert_eq!(state.tracks[&bass].output, OutputTarget::Parent);
     assert!(state.routing.sends.is_empty());
 
     assert!(session.undo().unwrap());
@@ -205,7 +205,7 @@ fn a_second_send_between_the_same_tracks_is_refused() {
     let a = add_track(&mut session, "A");
     let bus = add_track(&mut session, "Bus");
     let send = EditCommand::RoutingAddSend {
-        from_track: a,
+        from: MixerChannel::Track(a),
         to_bus: bus,
         gain_db: -3.0,
         pre_fader: true,
@@ -370,7 +370,7 @@ fn a_transaction_collapses_a_drag_into_one_undo_step() {
 fn add_send(session: &mut Session, from_track: TrackId, to_bus: TrackId) {
     session
         .apply(EditCommand::RoutingAddSend {
-            from_track,
+            from: MixerChannel::Track(from_track),
             to_bus,
             gain_db: 0.0,
             pre_fader: false,
@@ -392,7 +392,7 @@ fn a_send_changes_in_place_and_a_missing_field_keeps_its_value() {
 
     session
         .apply(EditCommand::RoutingSetSend {
-            from_track: a,
+            from: MixerChannel::Track(a),
             to_bus: b,
             gain_db: Some(-6.0),
             pre_fader: None,
@@ -400,7 +400,7 @@ fn a_send_changes_in_place_and_a_missing_field_keeps_its_value() {
         .unwrap();
     session
         .apply(EditCommand::RoutingSetSend {
-            from_track: a,
+            from: MixerChannel::Track(a),
             to_bus: b,
             gain_db: None,
             pre_fader: Some(true),
@@ -430,13 +430,13 @@ fn changing_a_send_that_does_not_exist_or_is_not_finite_leaves_the_state_alone()
     let before = session.state().clone();
 
     let missing = session.apply(EditCommand::RoutingSetSend {
-        from_track: a,
+        from: MixerChannel::Track(a),
         to_bus: c,
         gain_db: Some(-3.0),
         pre_fader: None,
     });
     let not_finite = session.apply(EditCommand::RoutingSetSend {
-        from_track: a,
+        from: MixerChannel::Track(a),
         to_bus: b,
         gain_db: Some(f32::NAN),
         pre_fader: Some(true),
@@ -459,7 +459,7 @@ fn a_send_gain_drag_is_live_and_one_undo_step() {
     for gain_db in [-3.0, -6.0, -9.0] {
         session
             .apply_live(EditCommand::RoutingSetSend {
-                from_track: a,
+                from: MixerChannel::Track(a),
                 to_bus: b,
                 gain_db: Some(gain_db),
                 pre_fader: None,
@@ -696,7 +696,7 @@ fn a_project_file_with_an_out_of_range_send_gain_does_not_open() {
     let reverb = add_track(&mut session, "Reverb");
     session
         .apply(EditCommand::RoutingAddSend {
-            from_track: drums,
+            from: MixerChannel::Track(drums),
             to_bus: reverb,
             gain_db: -6.0,
             pre_fader: false,
@@ -772,7 +772,7 @@ fn add_keys(session: &mut Session) -> TrackId {
     let applied = session
         .apply(EditCommand::TrackAdd {
             name: "Keys".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         })
         .unwrap();
@@ -1517,7 +1517,7 @@ fn a_command_that_cannot_run_in_place_goes_through_apply() {
     session
         .apply_live(EditCommand::TrackAdd {
             name: "A".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap();
@@ -1900,7 +1900,7 @@ fn a_track_cannot_be_added_or_renamed_with_a_blank_name() {
 
     let added = session.apply(EditCommand::TrackAdd {
         name: "  ".to_owned(),
-        output: OutputTarget::Master,
+        output: OutputTarget::Parent,
         kind: Default::default(),
     });
     let renamed = session.apply(EditCommand::TrackRename {
@@ -2028,7 +2028,7 @@ fn edits_that_point_outside_the_project_are_refused_and_change_nothing() {
         let id = session
             .apply(EditCommand::TrackAdd {
                 name: name.to_owned(),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: Default::default(),
             })
             .unwrap()
@@ -2056,7 +2056,7 @@ fn edits_that_point_outside_the_project_are_refused_and_change_nothing() {
         Err(CoreError::IndexOutOfRange { index: 3, len: 0 })
     ));
     let no_send = session.apply(EditCommand::RoutingRemoveSend {
-        from_track: track,
+        from: MixerChannel::Track(track),
         to_bus: bus,
     });
     assert!(matches!(no_send, Err(CoreError::SendNotFound { .. })));
@@ -2067,7 +2067,11 @@ fn edits_that_point_outside_the_project_are_refused_and_change_nothing() {
         sub_track: None,
     });
     assert!(matches!(empty, Err(CoreError::EmptyRange)));
-    let moved = session.apply(EditCommand::TrackMove { track, index: 9 });
+    let moved = session.apply(EditCommand::TrackMove {
+        track,
+        index: 9,
+        group: None,
+    });
     assert!(matches!(moved, Err(CoreError::IndexOutOfRange { .. })));
     let no_clip = session.apply(EditCommand::ClipSetGain {
         clip: ClipId::new(404),
@@ -2128,7 +2132,7 @@ fn tempos_and_positions_far_outside_music_are_refused() {
     let track = session
         .apply(EditCommand::TrackAdd {
             name: "A".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap()
@@ -2170,7 +2174,7 @@ fn a_project_too_long_for_one_wav_file_is_not_rendered() {
     let track = session
         .apply(EditCommand::TrackAdd {
             name: "A".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap()
@@ -2213,7 +2217,7 @@ fn stored_audio_that_does_not_match_its_hash_is_not_loaded() {
     let track = session
         .apply(EditCommand::TrackAdd {
             name: "A".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: Default::default(),
         })
         .unwrap()
@@ -2267,7 +2271,7 @@ fn add_instrument(session: &mut Session, name: &str) -> TrackId {
     let applied = session
         .apply(EditCommand::TrackAdd {
             name: name.to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         })
         .unwrap();
@@ -2383,20 +2387,20 @@ fn nothing_outputs_or_sends_to_an_instrument_track() {
     assert_wrong_kind(
         &mut session,
         EditCommand::RoutingAddSend {
-            from_track: audio,
+            from: MixerChannel::Track(audio),
             to_bus: keys,
             gain_db: 0.0,
             pre_fader: false,
         },
     );
-    assert!(daw_core::routing_targets(session.state(), audio).is_empty());
+    assert!(daw_core::routing_targets(session.state(), MixerChannel::Track(audio)).is_empty());
 }
 
 fn add_drum_kit(session: &mut Session) -> DeviceId {
     let track = session
         .apply(EditCommand::TrackAdd {
             name: "Drums".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         })
         .unwrap();

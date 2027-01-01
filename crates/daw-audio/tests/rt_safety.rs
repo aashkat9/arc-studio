@@ -51,7 +51,7 @@ impl AudioProcessor for MidiCounter {
 #[test]
 fn processing_and_parameter_changes_do_not_allocate() {
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
     let first = project.add_track(OutputTarget::Bus(bus));
     let second = project.add_track(OutputTarget::Bus(bus));
     let gain = project.add_device(first, StockDevice::Gain(GainParams::default()));
@@ -104,7 +104,7 @@ fn the_live_callback_does_not_allocate_through_swaps_transport_and_resampling() 
     use daw_model::{Tick, TickRange};
 
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
     let first = project.add_track(OutputTarget::Bus(bus));
     let second = project.add_track(OutputTarget::Bus(bus));
     let gain = project.add_device(first, StockDevice::Gain(GainParams::default()));
@@ -148,7 +148,7 @@ fn the_live_callback_does_not_allocate_through_swaps_transport_and_resampling() 
         // Everything on the control side may allocate, so it stays outside the guard.
         match call % 100 {
             0 if call > 0 => {
-                project.add_track(OutputTarget::Master);
+                project.add_track(OutputTarget::Parent);
                 controller.sync(&project.state, &project.assets).unwrap();
             }
             10 => {
@@ -216,7 +216,7 @@ fn reading_streamed_audio_does_not_allocate() {
     use std::time::{Duration, Instant};
 
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let frames = 4 * SAMPLE_RATE as usize;
     let samples = sine(frames);
     // At 120 BPM one tick is 25 frames.
@@ -271,7 +271,7 @@ fn monitoring_and_recording_the_input_do_not_allocate() {
     use daw_model::{MonitorMode, Tick, TrackInput};
 
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let input = TrackInput {
         first_channel: 0,
         stereo: false,
@@ -331,7 +331,7 @@ fn monitoring_and_recording_the_input_do_not_allocate() {
 #[test]
 fn playing_the_synth_does_not_allocate() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let synth = project.add_device(track, StockDevice::Synth(SynthParams::default()));
     let notes: Vec<_> = (0..2_000)
         .map(|i| note(i * 7, 200, (i % 100) as u8 + 20))
@@ -372,7 +372,7 @@ fn playing_the_synth_does_not_allocate() {
 #[test]
 fn playing_the_drum_kit_does_not_allocate() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let kit = project.add_drum_kit(track, &[36, 37, 38], 48_000);
     let notes: Vec<_> = (0..2_000)
         .map(|i| note(i * 7, 5, (i % 3) as u8 + 36))
@@ -409,7 +409,7 @@ fn a_graph_with_plugin_nodes_does_not_allocate(plugins: &TestPlugins) {
     let dir = tempfile::TempDir::new().unwrap();
     let bundle = plugins.install(dir.path(), "test").unwrap();
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let config = offline_config(SAMPLE_RATE);
     let mut nodes: HashMap<DeviceId, Box<dyn AudioProcessor>> = HashMap::new();
     for (plugin_id, category) in [
@@ -485,7 +485,7 @@ fn auditioning_does_not_allocate() {
     use daw_model::AuditionNote;
 
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, StockDevice::Synth(SynthParams::default()));
     // The clip holds the previewed key for the whole test.
     project.place_midi(track, &[note(0, 7_680, 60)], &[], 0, 7_680);
@@ -512,7 +512,7 @@ fn auditioning_does_not_allocate() {
                 velocity: 100,
             })),
             220 => {
-                project.add_track(OutputTarget::Master);
+                project.add_track(OutputTarget::Parent);
                 controller.sync(&project.state, &project.assets).unwrap();
             }
             _ => {}
@@ -542,7 +542,7 @@ fn flushing_and_swapping_plugins_does_not_allocate(plugins: &TestPlugins) {
     let dir = tempfile::TempDir::new().unwrap();
     let bundle = plugins.install(dir.path(), "test").unwrap();
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = DeviceId::new(project.state.allocate_id());
     let external = ExternalDevice {
         format: plugins.format,
@@ -642,7 +642,7 @@ impl AudioProcessor for NoteSink {
 #[test]
 fn a_full_note_list_and_a_mode_change_do_not_allocate() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = DeviceId::new(project.state.allocate_id());
     let external = ExternalDevice {
         format: PluginFormat::Clap,
@@ -718,7 +718,7 @@ fn containers_play_and_change_without_allocating() {
 
     let gain = || StockDevice::Gain(GainParams::default());
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
     let audio = project.add_track(OutputTarget::Bus(bus));
     let keys = project.add_track(OutputTarget::Bus(bus));
     project.add_send(audio, bus, true);
@@ -852,4 +852,59 @@ impl AudioProcessor for Late {
         300
     }
     fn process(&mut self, _ctx: &mut ProcessContext, _buffers: &mut AudioBuffers) {}
+}
+
+#[test]
+fn groups_change_without_allocating() {
+    let mut project = TestProject::new();
+    let bus = project.add_track(OutputTarget::Parent);
+    let [first, second] = [(); 2].map(|()| project.add_track(OutputTarget::Parent));
+    let frames = BLOCK_FRAMES * BLOCKS;
+    project.place_audio(first, sine(frames), 0, 100_000);
+    project.place_audio(second, sine(frames), 0, 100_000);
+    let (mut controller, mut engine) = engine_pair(
+        offline_config(SAMPLE_RATE),
+        SAMPLE_RATE,
+        QueueSizes::default(),
+    )
+    .unwrap();
+    controller.sync(&project.state, &project.assets).unwrap();
+    controller.play();
+    let ungrouped = project.state.clone();
+    let mut output = vec![0.0_f32; 256 * 2];
+    let mut group = None;
+    let mut peak = 0.0_f32;
+
+    for call in 0..500_usize {
+        match call % 50 {
+            5 => {
+                let id = project.add_group(&[first, second]);
+                project.add_send(first, bus, true);
+                group = Some(id);
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
+            15 => controller.set_group_mixer(group.unwrap(), -((call % 30) as f32), 0.5),
+            25 | 35 => {
+                project.group(group.unwrap()).solo ^= true;
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
+            45 => {
+                let next_id = project.state.next_id;
+                project.state = ungrouped.clone();
+                project.state.next_id = next_id;
+                controller.sync(&project.state, &project.assets).unwrap();
+            }
+            _ => {}
+        }
+        controller
+            .maintain(&project.state, &project.assets)
+            .unwrap();
+
+        assert_no_alloc(|| engine.fill(&mut output, 2));
+        peak = output
+            .iter()
+            .fold(peak, |peak, sample| peak.max(sample.abs()));
+    }
+
+    assert!(peak > 0.0);
 }

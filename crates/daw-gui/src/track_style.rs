@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use daw_model::{
-    ChainId, DeviceCategory, DeviceInstance, DeviceTarget, OutputTarget, PartNumber, ProjectState,
-    TrackId, TrackKind,
+    ChainId, DeviceCategory, DeviceInstance, DeviceTarget, MixerChannel, OutputTarget, PartNumber,
+    ProjectState, TrackId, TrackKind,
 };
 use iced::Color;
 
@@ -72,6 +72,7 @@ pub fn chain_color(state: &ProjectState, chain: ChainId) -> Color {
             part.and_then(|part| part_colors(state, track).remove(&part))
                 .unwrap_or_else(|| track_color(state, track))
         }
+        Some(DeviceTarget::Group(_)) => theme::TEXT_MUTED,
         Some(DeviceTarget::Master) | None => theme::PLAY,
     }
 }
@@ -94,19 +95,18 @@ pub fn chain_number(state: &ProjectState, chain: ChainId) -> Option<usize> {
 
 /// Every track's color. A bus is grey; the others cycle their own kind's palette in row order.
 pub fn track_colors(state: &ProjectState) -> HashMap<TrackId, Color> {
-    let outputs = state
-        .tracks
-        .values()
-        .filter_map(|track| match track.output {
-            OutputTarget::Bus(bus) => Some(bus),
-            OutputTarget::Master => None,
-        });
+    let tracks = state.tracks.values().map(|track| track.output);
+    let groups = state.groups.values().map(|group| group.output);
+    let outputs = tracks.chain(groups).filter_map(|output| match output {
+        OutputTarget::Bus(bus) => Some(bus),
+        OutputTarget::Parent => None,
+    });
     let sends = state.routing.sends.iter().map(|send| send.to_bus);
     let buses: HashSet<TrackId> = outputs.chain(sends).collect();
 
     let (mut audio, mut instruments) = (0, 0);
     state
-        .track_order
+        .tracks_in_order()
         .iter()
         .map(|id| {
             let color = if buses.contains(id) {
@@ -177,11 +177,37 @@ pub fn clip_label(asset_path: &str) -> &str {
         .map_or(file_name, |(stem, _)| stem)
 }
 
-/// The names of the tracks that feed `bus`, for the "Bus: X and Y send here" hint.
+/// The name of a track or group.
+pub fn channel_name(state: &ProjectState, channel: MixerChannel) -> &str {
+    match channel {
+        MixerChannel::Track(id) => &state.tracks[&id].name,
+        MixerChannel::Group(id) => &state.groups[&id].name,
+    }
+}
+
+/// What the `parent` output of `track` is called: its group, or "Master".
+pub fn parent_name(state: &ProjectState, track: TrackId) -> String {
+    match state.group_of(track) {
+        Some(group) => state.groups[&group].name.clone(),
+        None => "Master".to_owned(),
+    }
+}
+
+/// The `parent` item of an output list: "Synths (group)", or "Master".
+pub fn parent_choice(state: &ProjectState, track: TrackId) -> String {
+    let name = parent_name(state, track);
+    if state.group_of(track).is_some() {
+        format!("{name} (group)")
+    } else {
+        name
+    }
+}
+
+/// The names of the tracks and groups that feed `bus`, for the "Bus: X and Y send here" hint.
 pub fn bus_source_names(state: &ProjectState, bus: TrackId) -> Vec<&str> {
     daw_core::bus_sources(state, bus)
         .into_iter()
-        .map(|id| state.tracks[&id].name.as_str())
+        .map(|channel| channel_name(state, channel))
         .collect()
 }
 
@@ -206,15 +232,15 @@ mod tests {
             let id = TrackId::new(state.allocate_id());
             state.tracks.insert(
                 id,
-                daw_model::Track::new(name.to_owned(), OutputTarget::Master),
+                daw_model::Track::new(name.to_owned(), OutputTarget::Parent),
             );
-            state.track_order.push(id);
+            state.layout.push(daw_model::LayoutItem::Track(id));
             id
         };
         let (drums, bass, reverb) = (add("Drums"), add("Bass"), add("Reverb"));
         state.tracks.get_mut(&drums).unwrap().output = OutputTarget::Bus(reverb);
         state.routing.sends.push(daw_model::SendEdge {
-            from_track: bass,
+            from: MixerChannel::Track(bass),
             to_bus: reverb,
             gain_db: -6.0,
             pre_fader: false,
@@ -234,10 +260,10 @@ mod tests {
         ]
         .map(|kind| {
             let id = TrackId::new(state.allocate_id());
-            let mut track = daw_model::Track::new("T".to_owned(), OutputTarget::Master);
+            let mut track = daw_model::Track::new("T".to_owned(), OutputTarget::Parent);
             track.kind = kind;
             state.tracks.insert(id, track);
-            state.track_order.push(id);
+            state.layout.push(daw_model::LayoutItem::Track(id));
             id
         });
 
@@ -258,7 +284,10 @@ mod tests {
     #[test]
     fn a_bus_is_grey_and_takes_no_place_in_the_warm_colors() {
         let (mut state, drums, bass, reverb) = project_with_a_bus();
-        state.track_order = vec![reverb, drums, bass];
+        state.layout = [reverb, drums, bass]
+            .map(daw_model::LayoutItem::Track)
+            .into_iter()
+            .collect();
 
         assert_eq!(track_color(&state, reverb), BUS_COLOR);
         assert_eq!(track_color(&state, drums), AUDIO_PALETTE[0]);
@@ -272,6 +301,18 @@ mod tests {
         assert_eq!(track_icon(&state, drums), Icon::Mic);
         assert_eq!(track_icon(&state, bass), Icon::Piano);
         assert_eq!(track_icon(&state, reverb), Icon::AudioLines);
+    }
+
+    #[test]
+    fn the_parent_output_is_named_after_the_group_or_master() {
+        let (mut state, drums, bass, _) = project_with_a_bus();
+        let group = daw_model::GroupId::new(state.allocate_id());
+        let mut kit = daw_model::Group::new("Kit".to_owned());
+        kit.tracks.push(bass);
+        state.groups.insert(group, kit);
+
+        assert_eq!(parent_name(&state, bass), "Kit");
+        assert_eq!(parent_name(&state, drums), "Master");
     }
 
     #[test]
@@ -292,10 +333,10 @@ mod tests {
     fn a_part_takes_its_instruments_color_and_an_unplayed_one_has_none() {
         let mut state = ProjectState::new(48_000, 120.0).expect("a valid project");
         let track = TrackId::new(1);
-        let mut found = Track::new("Keys".to_owned(), OutputTarget::Master);
+        let mut found = Track::new("Keys".to_owned(), OutputTarget::Parent);
         found.kind = TrackKind::Instrument;
         state.tracks.insert(track, found);
-        state.track_order.push(track);
+        state.layout.push(daw_model::LayoutItem::Track(track));
         let one = PartNumber::FIRST;
         let two: PartNumber = "2".parse().expect("a part number");
 

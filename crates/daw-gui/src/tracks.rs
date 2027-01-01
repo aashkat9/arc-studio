@@ -1,4 +1,4 @@
-use daw_model::{EditCommand, ProjectState, SubTrackId, Track, TrackId, TrackKind};
+use daw_model::{EditCommand, GroupId, ProjectState, SubTrackId, Track, TrackId, TrackKind};
 use iced::widget::canvas::{self, Canvas, Geometry};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
@@ -10,12 +10,13 @@ use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, 
 use crate::app::{App, Message};
 use crate::arrange_rows::RowKind;
 use crate::dock::external_card::clipped;
+use crate::groups::GroupMessage;
 use crate::inspector::gain_text;
 use crate::layout;
 use crate::sub_tracks::SubTrackMessage;
 use crate::theme::{self, Icon};
 use crate::track_style::{is_bus, track_color, track_icon};
-use crate::widgets::knob::knob;
+use crate::widgets::knob::{knob, sized_knob};
 
 const KEY_BAR_WIDTH: f32 = 10.0;
 /// The row height the keys of [`KeyBar`] are drawn for.
@@ -35,6 +36,9 @@ const BRANCH_WIDTH: f32 = 8.0;
 const BRANCH_COLOR: Color = Color::from_rgb8(0x5A, 0x5D, 0x63);
 const SUB_NAME_X: f32 = 40.0;
 const SUB_NAME_SIZE: f32 = 11.5;
+const GROUP_LINE_ALPHA: f32 = 0.7;
+/// Smaller than a track's, for the lower row.
+const GROUP_KNOB_SIZE: f32 = 14.0;
 
 /// The bar beside an instrument track: its color, notched like a piano keyboard.
 struct KeyBar(Color);
@@ -102,12 +106,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
             app.arrange_rows()
                 .rows()
                 .iter()
-                .filter_map(|row| match row.kind {
-                    RowKind::Track(id) => Some(header_row(app, state, id)),
-                    RowKind::SubTrack(id) => {
-                        let track = row.lane?.track;
-                        Some(sub_header(app, state, track, id))
-                    }
+                .filter_map(|row| {
+                    let header = match row.kind {
+                        RowKind::Track(id) => header_row(app, state, id),
+                        RowKind::SubTrack(id) => sub_header(app, state, row.lane?.track, id),
+                        RowKind::Group(id) => return Some(group_header(app, state, id)),
+                    };
+                    Some(match row.group {
+                        Some(_) => indented(header, row.height),
+                        None => header,
+                    })
                 })
                 .collect()
         }
@@ -123,7 +131,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .on_scroll(|viewport| Message::HeaderScrolled(viewport.absolute_offset().y))
             .height(Length::Fill);
         mouse_area(headers)
-            .on_move(|point| Message::ReorderMove(point.y))
+            .on_move(Message::ReorderMove)
+            .on_exit(Message::ReorderLeave)
             .on_release(Message::ReorderEnd)
             .into()
     };
@@ -144,7 +153,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
     let track = &state.tracks[&id];
     // With one of its sub-tracks selected, only that row is lit.
-    let selected = app.view.selected_track == Some(id) && app.view.selected_sub_track.is_none();
+    let selected = app.is_selected(id) && app.view.selected_sub_track.is_none();
     // Controls sit on a darker grey than the row, and a selected row is the lighter one.
     let (background, rest) = if selected {
         (theme::RAISED, theme::WINDOW)
@@ -190,7 +199,7 @@ fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
     .height(layout::TRACK_ROW_HEIGHT)
     .style(theme::zone(background));
     mouse_area(body)
-        .on_press(Message::ReorderStart(id))
+        .on_press(Message::ReorderStart(RowKind::Track(id)))
         .on_right_press(Message::SubTracks(SubTrackMessage::OpenTrackMenu(id)))
         .into()
 }
@@ -297,6 +306,151 @@ fn sub_header<'a>(
         .into()
 }
 
+/// A grey strip and line beside the header of a track in a group.
+fn indented<'a>(header: Element<'a, Message>, height: f32) -> Element<'a, Message> {
+    let line = container(Space::new())
+        .width(3)
+        .height(Length::Fill)
+        .style(theme::zone(Color {
+            a: GROUP_LINE_ALPHA,
+            ..theme::TEXT_MUTED
+        }));
+    let strip = container(row![Space::new().width(3), line])
+        .width(layout::GROUP_INDENT)
+        .height(height)
+        .style(theme::zone(theme::GROUP));
+    row![strip, header].into()
+}
+
+/// The fold arrow, folder, name and track count, mute and solo, above the volume and pan.
+fn group_header<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element<'a, Message> {
+    let group = &state.groups[&id];
+    let (background, rest) = if app.view.selected_group == Some(id) {
+        (theme::RAISED, theme::WINDOW)
+    } else {
+        (theme::GROUP, theme::PANEL)
+    };
+    let folded = app.view.folded_groups.contains(&id);
+    let (arrow, folder) = if folded {
+        (Icon::ChevronRight, Icon::Folder)
+    } else {
+        (Icon::ChevronDown, Icon::FolderOpen)
+    };
+    let press = Message::ReorderStart(RowKind::Group(id));
+    let name: Element<'_, Message> = match &app.view.renaming {
+        Some((RowKind::Group(renaming), text)) if *renaming == id => {
+            rename_field("Group name", text)
+        }
+        _ => {
+            let title = row![
+                theme::body(group.name.as_str())
+                    .font(theme::SEMIBOLD_FONT)
+                    .wrapping(text::Wrapping::None),
+                theme::small(group.tracks.len().to_string()).color(theme::TEXT_FAINT),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            mouse_area(container(title).width(Length::Fill).clip(true))
+                .on_press(press.clone())
+                .on_double_click(Message::RenameStart(RowKind::Group(id)))
+                .into()
+        }
+    };
+    let mixer = move |gain_db, pan, mute, solo| EditCommand::GroupSetMixer {
+        group: id,
+        gain_db,
+        pan,
+        mute,
+        solo,
+    };
+    let top = row![
+        mouse_area(theme::icon(arrow).size(ARROW_SIZE).color(theme::TEXT_MUTED))
+            .on_press(Message::Groups(GroupMessage::ToggleFold(id))),
+        theme::icon(folder),
+        name,
+        mute_solo_button(
+            "M",
+            group.mute,
+            theme::MUTE,
+            rest,
+            Message::Edit(mixer(None, None, Some(!group.mute), None)),
+        ),
+        mute_solo_button(
+            "S",
+            group.solo,
+            theme::CYCLE,
+            rest,
+            Message::Edit(mixer(None, None, None, Some(!group.solo))),
+        ),
+    ]
+    .spacing(layout::TOGGLE_GAP)
+    .height(LINE_HEIGHT)
+    .align_y(Alignment::Center);
+
+    let volume = slider(
+        layout::VOLUME_RANGE_DB.0..=layout::VOLUME_RANGE_DB.1,
+        group
+            .gain_db
+            .clamp(layout::VOLUME_RANGE_DB.0, layout::VOLUME_RANGE_DB.1),
+        move |value| {
+            Message::DragEdit(
+                "Group volume".to_owned(),
+                mixer(Some(value), None, None, None),
+            )
+        },
+    )
+    .step(0.1_f32)
+    .on_release(Message::EndGesture)
+    .style(theme::thin_slider(rest))
+    .width(Length::Fill);
+    let volume = tooltip(
+        volume,
+        container(theme::small(gain_text(group.gain_db)))
+            .padding(6)
+            .style(theme::card(theme::RAISED, 6.0)),
+        tooltip::Position::Top,
+    );
+    let pan = sized_knob(
+        GROUP_KNOB_SIZE,
+        group.pan,
+        rest,
+        move |value| {
+            Message::DragEdit("Group pan".to_owned(), mixer(None, Some(value), None, None))
+        },
+        Message::EndGesture,
+        Message::Edit(mixer(None, Some(0.0), None, None)),
+    );
+    let bottom = row![volume, pan]
+        .spacing(8)
+        .height(GROUP_KNOB_SIZE)
+        .align_y(Alignment::Center);
+
+    let bar = container(Space::new())
+        .width(10)
+        .height(Length::Fill)
+        .style(theme::zone(theme::TEXT_MUTED));
+    let content = container(column![top, bottom].spacing(1))
+        .padding(iced::Padding {
+            top: 3.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 8.0,
+        })
+        .width(Length::Fill);
+    // The line under the row is the group's own.
+    let line = container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::zone(theme::SUBTLE_LINE));
+    let body = container(column![row![bar, content].height(Length::Fill), line])
+        .height(layout::GROUP_ROW_HEIGHT)
+        .style(theme::zone(background));
+    mouse_area(body)
+        .on_press(press)
+        .on_right_press(Message::Groups(GroupMessage::OpenMenu(id)))
+        .into()
+}
+
 fn rename_field<'a>(placeholder: &'static str, text: &str) -> Element<'a, Message> {
     text_input(placeholder, text)
         .on_input(Message::RenameChanged)
@@ -336,7 +490,7 @@ fn name_row<'a>(
             rename_field("Track name", text)
         }
         _ => mouse_area(clipped(theme::body(track.name.as_str())))
-            .on_press(Message::ReorderStart(id))
+            .on_press(Message::ReorderStart(RowKind::Track(id)))
             .on_double_click(Message::RenameStart(RowKind::Track(id)))
             .into(),
     };

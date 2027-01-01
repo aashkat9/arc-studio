@@ -5,9 +5,9 @@ use super::media::MAX_SAMPLES;
 use super::scope::Scope;
 use super::scope::Selection;
 use daw_model::{
-    Asset, DeviceInstance, GainParams, MidiController, MidiNote, MidiPart, NoteId,
-    ParametricEqParams, PartNumber, Placement, SendEdge, SidechainEdge, SubTrack, SubTrackId, Tick,
-    TickRange, Track,
+    Asset, DeviceInstance, GainParams, Group, GroupId, LayoutItem, MidiController, MidiNote,
+    MidiPart, MixerChannel, NoteId, ParametricEqParams, PartNumber, Placement, SendEdge,
+    SidechainEdge, SubTrack, SubTrackId, Tick, TickRange, Track,
 };
 
 use super::*;
@@ -159,8 +159,8 @@ fn base_project() -> ProjectState {
         let id = TrackId::new(state.allocate_id());
         state
             .tracks
-            .insert(id, Track::new(format!("T{index}"), OutputTarget::Master));
-        state.track_order.push(id);
+            .insert(id, Track::new(format!("T{index}"), OutputTarget::Parent));
+        state.layout.push(LayoutItem::Track(id));
         tracks.push(id);
     }
     // The fourth track holds the MIDI placements.
@@ -258,7 +258,7 @@ fn base_project() -> ProjectState {
     }
     add_containers(&mut state, tracks[3]);
     state.routing.sends.push(SendEdge {
-        from_track: tracks[1],
+        from: MixerChannel::Track(tracks[1]),
         to_bus: tracks[4],
         gain_db: -6.0,
         pre_fader: false,
@@ -269,8 +269,105 @@ fn base_project() -> ProjectState {
         to_device: sidechain_target,
         port: 0,
     });
+    add_groups(&mut state, &tracks);
     check(&state).unwrap();
     state
+}
+
+/// The first two tracks in a group with an effect and a send, and the third in one that
+/// outputs to the fifth track.
+fn add_groups(state: &mut ProjectState, tracks: &[TrackId]) {
+    let [first, second] = [(); 2].map(|()| GroupId::new(state.allocate_id()));
+    let effect = DeviceId::new(state.allocate_id());
+    let kind = DeviceKind::Stock(StockDevice::Gain(GainParams::default()));
+    state.devices.insert(
+        effect,
+        DeviceInstance {
+            id: effect,
+            name: "Glue".to_owned(),
+            bypassed: false,
+            kind,
+        },
+    );
+    let mut group = Group::new("Group 1".to_owned());
+    group.tracks = tracks[0..2].to_vec();
+    group.device_chain.push(effect);
+    state.groups.insert(first, group);
+    let mut group = Group::new("Group 2".to_owned());
+    group.tracks = vec![tracks[2]];
+    group.output = OutputTarget::Bus(tracks[4]);
+    state.groups.insert(second, group);
+    state.layout = vec![LayoutItem::Group(first), LayoutItem::Group(second)];
+    let loose = tracks[3..].iter().map(|track| LayoutItem::Track(*track));
+    state.layout.extend(loose);
+    state.routing.sends.push(SendEdge {
+        from: MixerChannel::Group(first),
+        to_bus: tracks[4],
+        gain_db: -9.0,
+        pre_fader: true,
+    });
+}
+
+/// Takes `id` out of wherever the layout or a group lists it.
+fn unlist(state: &mut ProjectState, id: TrackId) {
+    state.layout.retain(|item| *item != LayoutItem::Track(id));
+    for (_, group) in state.groups.iter_mut() {
+        group.tracks.retain(|track| *track != id);
+    }
+}
+
+/// Changes a group by hand, or runs a group command on a sound project.
+fn mutate_groups(state: &mut ProjectState, rng: &mut Rng) {
+    let (Some(group), Some(track)) = (rng.key(&state.groups), rng.key(&state.tracks)) else {
+        return;
+    };
+    let bus = match rng.below(3) {
+        0 => OutputTarget::Parent,
+        1 => OutputTarget::Bus(TrackId::new(9_999)),
+        _ => OutputTarget::Bus(track),
+    };
+    match rng.below(10) {
+        0 => state.groups.get_mut(&group).unwrap().output = bus,
+        1 => state.groups.get_mut(&group).unwrap().gain_db = rng.float(),
+        2 => state.groups.get_mut(&group).unwrap().tracks.push(track),
+        3 => state.groups.get_mut(&group).unwrap().tracks.clear(),
+        4 => {
+            state.groups.remove(&group);
+        }
+        5 => state.layout.push(LayoutItem::Group(group)),
+        6 => state.routing.sends.push(SendEdge {
+            from: MixerChannel::Group(group),
+            to_bus: track,
+            gain_db: 0.0,
+            pre_fader: false,
+        }),
+        7 => {
+            let chain = &mut state.groups.get_mut(&group).unwrap().device_chain;
+            chain.pop();
+        }
+        _ => {
+            if check(state).is_err() {
+                return;
+            }
+            let command = match rng.below(4) {
+                0 => EditCommand::GroupRemove { group },
+                1 => EditCommand::GroupAdd {
+                    name: None,
+                    tracks: vec![track],
+                },
+                2 => EditCommand::TrackRemove { track },
+                _ => EditCommand::TrackMove {
+                    track,
+                    index: rng.below(2),
+                    group: (rng.below(2) == 0).then_some(group),
+                },
+            };
+            let mut edited = state.clone();
+            if crate::edit::execute(&mut edited, command, None, None).is_ok() {
+                *state = edited;
+            }
+        }
+    }
 }
 
 struct Rng(u64);
@@ -298,7 +395,8 @@ impl Rng {
 /// One random change to the project: some keep it valid, some break one rule.
 #[expect(clippy::too_many_lines, reason = "a flat menu of mutations")]
 fn mutate(state: &mut ProjectState, rng: &mut Rng) {
-    match rng.below(47) {
+    match rng.below(51) {
+        47..=50 => mutate_groups(state, rng),
         43..=46 => mutate_rows(state, rng),
         41 | 42 => run_container_command(state, rng),
         37..=40 => mutate_containers(state, rng),
@@ -329,7 +427,7 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
         3 => {
             if let Some(id) = rng.key(&state.tracks) {
                 state.tracks.remove(&id);
-                state.track_order.retain(|track| *track != id);
+                unlist(state, id);
             }
         }
         4 => {
@@ -344,7 +442,7 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
         }
         6 => {
             let target = match rng.below(4) {
-                0 => OutputTarget::Master,
+                0 => OutputTarget::Parent,
                 1 => OutputTarget::Bus(rng.key(&state.tracks).unwrap_or(TrackId::new(1))),
                 2 => OutputTarget::Bus(TrackId::new(9_999)),
                 _ => OutputTarget::Bus(rng.key(&state.tracks).unwrap_or(TrackId::new(1))),
@@ -372,16 +470,13 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
         }
         10 => state.master.gain_db = rng.float(),
         11 => match rng.below(3) {
-            0 if state.track_order.len() > 1 => {
-                let (a, b) = (
-                    rng.below(state.track_order.len()),
-                    rng.below(state.track_order.len()),
-                );
-                state.track_order.swap(a, b);
+            0 if state.layout.len() > 1 => {
+                let (a, b) = (rng.below(state.layout.len()), rng.below(state.layout.len()));
+                state.layout.swap(a, b);
             }
-            1 => state.track_order.push(TrackId::new(9_999)),
+            1 => state.layout.push(LayoutItem::Track(TrackId::new(9_999))),
             _ => {
-                state.track_order.pop();
+                state.layout.pop();
             }
         },
         12..=15 => mutate_chains(state, rng),
@@ -413,7 +508,7 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
             };
             if let (Some(from_track), Some(to_bus)) = (from, to) {
                 state.routing.sends.push(SendEdge {
-                    from_track,
+                    from: MixerChannel::Track(from_track),
                     to_bus,
                     gain_db: -3.0,
                     pre_fader: rng.below(2) == 0,
@@ -489,9 +584,9 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
             let id = TrackId::new(state.allocate_id());
             state
                 .tracks
-                .insert(id, Track::new("New".to_owned(), OutputTarget::Master));
+                .insert(id, Track::new("New".to_owned(), OutputTarget::Parent));
             if rng.below(5) != 0 {
-                state.track_order.push(id);
+                state.layout.push(LayoutItem::Track(id));
             }
         }
         28 => {
@@ -798,7 +893,7 @@ fn an_edit_that_changes_nothing_has_nothing_to_check() {
     assert!(matches!(&scope.tracks, Selection::Only(ids) if ids.is_empty()));
     assert!(matches!(&scope.devices, Selection::Only(ids) if ids.is_empty()));
     assert!(matches!(&scope.placements, Selection::Only(ids) if ids.is_empty()));
-    assert!(!scope.device_chains && !scope.routing && !scope.track_order);
+    assert!(!scope.device_chains && !scope.routing && !scope.layout);
 }
 
 #[test]
@@ -811,7 +906,7 @@ fn a_mixer_edit_looks_at_that_track_alone() {
     let scope = Scope::of_changes(&before, &after);
 
     assert!(matches!(&scope.tracks, Selection::Only(ids) if ids == &[track]));
-    assert!(!scope.device_chains && !scope.routing && !scope.track_order);
+    assert!(!scope.device_chains && !scope.routing && !scope.layout);
 }
 
 /// `OrdMap` equality and diffs skip subtrees two maps share, so they treat a value as
@@ -1066,13 +1161,13 @@ fn damaged_sub_tracks_are_refused() {
     assert_each_refused(&[
         // Listed twice.
         |state| {
-            let track = state.track_order[0];
+            let track = state.tracks_in_order()[0];
             let row = state.tracks[&track].sub_tracks[0];
             state.tracks.get_mut(&track).unwrap().sub_tracks.push(row);
         },
         // On no track.
         |state| {
-            let track = state.track_order[1];
+            let track = state.tracks_in_order()[1];
             state.tracks.get_mut(&track).unwrap().sub_tracks.clear();
             let ids: Vec<PlacementId> = state.placements.keys().copied().collect();
             for id in ids {
@@ -1081,14 +1176,14 @@ fn damaged_sub_tracks_are_refused() {
         },
         // Listed but missing.
         |state| {
-            let track = state.track_order[2];
+            let track = state.tracks_in_order()[2];
             let row = SubTrackId::new(9_999);
             state.tracks.get_mut(&track).unwrap().sub_tracks.push(row);
         },
         // A placement on a row its track does not have.
         |state| {
             let row = *state.sub_tracks.keys().next().unwrap();
-            let third = state.track_order[2];
+            let third = state.tracks_in_order()[2];
             let placement = first_placement(state);
             (placement.track, placement.sub_track) = (third, Some(row));
         },
@@ -1101,7 +1196,7 @@ fn damaged_sub_tracks_are_refused() {
             };
             let id = SubTrackId::new(state.next_id);
             state.sub_tracks.insert(id, row);
-            let track = state.track_order[2];
+            let track = state.tracks_in_order()[2];
             state.tracks.get_mut(&track).unwrap().sub_tracks.push(id);
         },
     ]);
@@ -1137,8 +1232,8 @@ fn damaged_media_is_refused() {
             state.clips.insert(id, Clip::Empty(empty));
         },
         |state| {
-            let first = state.track_order[0];
-            state.track_order.push(first);
+            let first = state.tracks_in_order()[0];
+            state.layout.push(LayoutItem::Track(first));
         },
     ]);
 }
@@ -1207,11 +1302,11 @@ fn project_with_two_buses() -> (ProjectState, TrackId, TrackId) {
     let output_bus = TrackId::new(state.allocate_id());
     let send_bus = TrackId::new(state.allocate_id());
     for bus in [output_bus, send_bus] {
-        let track = Track::new("Bus".to_owned(), OutputTarget::Master);
+        let track = Track::new("Bus".to_owned(), OutputTarget::Parent);
         state.tracks.insert(bus, track);
-        state.track_order.push(bus);
+        state.layout.push(LayoutItem::Track(bus));
     }
-    let fourth = state.track_order[3];
+    let fourth = state.tracks_in_order()[3];
     state.tracks.get_mut(&fourth).unwrap().output = OutputTarget::Bus(output_bus);
     state.routing.sends[0].to_bus = send_bus;
     assert!(check(&state).is_ok());
@@ -1220,7 +1315,7 @@ fn project_with_two_buses() -> (ProjectState, TrackId, TrackId) {
 
 fn remove_track(state: &mut ProjectState, id: TrackId) {
     state.tracks.remove(&id);
-    state.track_order.retain(|track| *track != id);
+    unlist(state, id);
 }
 
 /// Debug builds also fail here when the incremental check misses what the full one finds.
@@ -1246,7 +1341,7 @@ fn an_edit_that_breaks_what_depends_on_it_is_refused() {
     let mut after = before.clone();
     let tapped = after.routing.sidechains[0].to_device;
     after.devices.remove(&tapped);
-    for id in after.track_order.clone() {
+    for id in after.tracks_in_order() {
         let track = after.tracks.get_mut(&id).unwrap();
         track.device_chain.retain(|device| *device != tapped);
     }
@@ -1370,4 +1465,64 @@ fn damaged_containers_are_refused() {
             container(state, DeviceCategory::Effect).chains = vec![ahead];
         },
     ]);
+}
+
+#[test]
+fn damaged_groups_are_refused() {
+    assert_each_refused(&[
+        // A track in two groups.
+        |state| {
+            let track = state.tracks_in_order()[0];
+            let other = *state.groups.keys().nth(1).unwrap();
+            state.groups.get_mut(&other).unwrap().tracks.push(track);
+        },
+        // A track in a group and at the top level.
+        |state| {
+            let track = state.tracks_in_order()[0];
+            state.layout.push(LayoutItem::Track(track));
+        },
+        // A group listed twice, not listed, and listed but missing.
+        |state| {
+            let first = state.layout[0];
+            state.layout.push(first);
+        },
+        |state| {
+            state.layout.remove(0);
+        },
+        |state| {
+            state.layout.push(LayoutItem::Group(GroupId::new(9_999)));
+        },
+        // An output to a missing bus, and to an instrument track.
+        |state| first_group(state).output = OutputTarget::Bus(TrackId::new(9_999)),
+        |state| {
+            let keys = state.tracks_in_order()[3];
+            first_group(state).output = OutputTarget::Bus(keys);
+        },
+        // A send from a missing group.
+        |state| state.routing.sends[1].from = MixerChannel::Group(GroupId::new(9_999)),
+        // Loops through membership.
+        |state| {
+            let member = first_group(state).tracks[0];
+            first_group(state).output = OutputTarget::Bus(member);
+        },
+        |state| first_group(state).gain_db = 30.0,
+        |state| first_group(state).pan = 2.0,
+        // An instrument on a group.
+        |state| {
+            let effect = first_group(state).device_chain[0];
+            let synth = StockDevice::Synth(Default::default());
+            state.devices.get_mut(&effect).unwrap().kind = DeviceKind::Stock(synth);
+        },
+        // An ID that `next_id` has not passed.
+        |state| {
+            let id = GroupId::new(state.next_id);
+            state.groups.insert(id, Group::new("late".to_owned()));
+            state.layout.push(LayoutItem::Group(id));
+        },
+    ]);
+}
+
+fn first_group(state: &mut ProjectState) -> &mut Group {
+    let id = *state.groups.keys().next().unwrap();
+    state.groups.get_mut(&id).unwrap()
 }

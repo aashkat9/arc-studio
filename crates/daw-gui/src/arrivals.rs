@@ -271,7 +271,7 @@ mod tests {
     fn add_track(app: &mut App, name: &str) -> TrackId {
         let command = EditCommand::TrackAdd {
             name: name.to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind: TrackKind::Instrument,
         };
         TrackId::new(edit(app, command).unwrap())

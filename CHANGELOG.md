@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- Projects from 0.3.0 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 15).arc`.
+- Track groups: select several tracks with Ctrl+click or Shift+click and group them, or add an empty group. A group has its own level, pan, mute, solo, output, sends and effects, and its tracks play through it unless they output elsewhere.
+- Fold a group in the Arrange view, drag tracks into and out of it, and drag the whole group. Ungroup it, or delete it with its tracks.
+- The Mixer shows a strip for each group, which unfolds into its tracks. Click the strip to open the group's effects. Folded strips, also those of tracks with containers, look different.
+- `arc group` adds, removes, moves, renames and mixes groups, `arc track move --group` puts a track in one, and `arc send`, `arc device insert` and `arc inspect` work with groups.
+- Changed, which breaks older scripts: the output `master` is now `parent` (the track's group, or else the master), and in `arc batch` a send's `"from_track": 1` is now `"from": {"track": 1}`.
+
 ## 0.3.0
 
 - Projects from 0.2.2 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 14).arc`.

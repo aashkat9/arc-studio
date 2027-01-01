@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use daw_dsp::Ramp;
 use daw_math::{chain_pan_gains, db_to_gain, pan_gains};
-use daw_model::{ChainId, DeviceId, MonitorMode, SubTrackId, TrackId, TrackInput};
+use daw_model::{
+    ChainId, DeviceId, GroupId, MixerChannel, MonitorMode, SubTrackId, TrackId, TrackInput,
+};
 
 use super::delay::DelayLine;
 use super::midi::MidiSchedule;
@@ -15,19 +17,30 @@ use crate::media::AudioSource;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum NodeOwner {
     Track(TrackId),
+    Group(GroupId),
     Chain(ChainId),
     Master,
 }
 
+impl From<MixerChannel> for NodeOwner {
+    fn from(channel: MixerChannel) -> Self {
+        match channel {
+            MixerChannel::Track(id) => NodeOwner::Track(id),
+            MixerChannel::Group(id) => NodeOwner::Group(id),
+        }
+    }
+}
+
 impl NodeOwner {
-    /// The left and right factors of its fader. A chain's pan leaves the level alone at the
-    /// centre, so that putting a device in a container does not make it quieter. The master
+    /// The left and right factors of its fader. A chain's or group's pan leaves the level
+    /// alone at the centre, so that putting a device in a container, or tracks in a group,
+    /// does not make them quieter. The master
     /// has no pan.
     pub(crate) fn fader_gains(self, gain_db: f32, pan: f32) -> (f32, f32) {
         let gain = db_to_gain(gain_db);
         let (left, right) = match self {
             NodeOwner::Track(_) => pan_gains(pan),
-            NodeOwner::Chain(_) => chain_pan_gains(pan),
+            NodeOwner::Group(_) | NodeOwner::Chain(_) => chain_pan_gains(pan),
             NodeOwner::Master => (1.0, 1.0),
         };
         (gain * left, gain * right)

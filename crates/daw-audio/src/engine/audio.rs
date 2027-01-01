@@ -233,6 +233,13 @@ impl AudioEngine {
             } => {
                 let _ = graph.set_track_mixer(track, gain_db, pan);
             }
+            EngineCommand::SetGroupMixer {
+                group,
+                gain_db,
+                pan,
+            } => {
+                let _ = graph.set_group_mixer(group, gain_db, pan);
+            }
             EngineCommand::SetChainMixer {
                 chain,
                 gain_db,

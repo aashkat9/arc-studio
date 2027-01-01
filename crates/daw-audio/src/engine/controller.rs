@@ -264,10 +264,10 @@ mod tests {
         let mut state = ProjectState::new(RATE, 120.0).unwrap();
         let track = TrackId::new(state.allocate_id());
         let device = DeviceId::new(state.allocate_id());
-        let mut added = Track::new("T".to_owned(), OutputTarget::Master);
+        let mut added = Track::new("T".to_owned(), OutputTarget::Parent);
         added.device_chain.push(device);
         state.tracks.insert(track, added);
-        state.track_order.push(track);
+        state.layout.push(daw_model::LayoutItem::Track(track));
         state.devices.insert(
             device,
             DeviceInstance {

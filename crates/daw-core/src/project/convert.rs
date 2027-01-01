@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 pub(crate) const OLDEST_SCHEMA: u32 = 12;
 
 /// `STEPS[n]` turns format `OLDEST_SCHEMA + n` into the next one.
-const STEPS: [fn(&mut Value); (SCHEMA_VERSION - OLDEST_SCHEMA) as usize] = [to_13, to_14, to_15];
+const STEPS: [fn(&mut Value); (SCHEMA_VERSION - OLDEST_SCHEMA) as usize] =
+    [to_13, to_14, to_15, to_16];
 
 /// Brings project JSON in format `found` up to this build's. The JSON is untrusted: a step
 /// leaves anything it does not recognise, for the typed parse to refuse.
@@ -65,5 +66,42 @@ fn to_14(project: &mut Value) {
 fn to_15(project: &mut Value) {
     if let Some(project) = project.as_object_mut() {
         project.entry("sub_tracks").or_insert_with(|| json!({}));
+    }
+}
+
+/// Groups arrive: the flat track order becomes a layout, the `master` output becomes
+/// `parent`, and a send names its source as a track or a group.
+fn to_16(project: &mut Value) {
+    let Some(project) = project.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(order)) = project.get("track_order")
+        && !project.contains_key("layout")
+    {
+        let layout: Vec<Value> = order.iter().map(|id| json!({ "track": id })).collect();
+        project.remove("track_order");
+        project.insert("layout".to_owned(), Value::Array(layout));
+    }
+    project.entry("groups").or_insert_with(|| json!({}));
+    if let Some(Value::Object(tracks)) = project.get_mut("tracks") {
+        for track in tracks.values_mut() {
+            if let Some(output) = track.get_mut("output")
+                && output == "master"
+            {
+                *output = json!("parent");
+            }
+        }
+    }
+    let sends = project
+        .get_mut("routing")
+        .and_then(|routing| routing.get_mut("sends"))
+        .and_then(Value::as_array_mut);
+    for send in sends.into_iter().flatten() {
+        if let Some(send) = send.as_object_mut()
+            && !send.contains_key("from")
+            && let Some(track) = send.remove("from_track")
+        {
+            send.insert("from".to_owned(), json!({ "track": track }));
+        }
     }
 }

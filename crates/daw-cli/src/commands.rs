@@ -8,9 +8,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use daw_core::catalog_plugin;
 use daw_model::{
     ChainId, ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind,
-    DeviceTarget, DrumKit, EditCommand, ExternalDevice, GainParams, MonitorMode, NoteId,
-    OutputTarget, ParamId, ParametricEqParams, PartNumber, PlacementId, PluginFormat, StockDevice,
-    SubTrackId, SynthParams, Tick, TrackId, TrackInput, TrackKind,
+    DeviceTarget, DrumKit, EditCommand, ExternalDevice, GainParams, GroupId, MixerChannel,
+    MonitorMode, NoteId, OutputTarget, ParamId, ParametricEqParams, PartNumber, PlacementId,
+    PluginFormat, StockDevice, SubTrackId, SynthParams, Tick, TrackId, TrackInput, TrackKind,
 };
 
 /// The environment variable that names the project file. A test checks it matches
@@ -167,6 +167,9 @@ pub enum EditCommands {
     /// Add, remove, reorder and mix tracks
     #[command(subcommand)]
     Track(TrackCommands),
+    /// Mix and process several tracks as one. `device insert group:<ID>` gives a group effects
+    #[command(subcommand)]
+    Group(GroupCommands),
     /// Add and mix the extra rows of clips under a track. They play through the track's devices
     #[command(subcommand)]
     SubTrack(SubTrackCommands),
@@ -198,7 +201,7 @@ pub enum EditCommands {
     /// Add, remove, reorder and mix the chains of a container
     #[command(subcommand)]
     Chain(ChainCommands),
-    /// Route a track to a bus with a send
+    /// Route a track or a group to a bus with a send
     #[command(subcommand)]
     Send(SendCommands),
 }
@@ -208,8 +211,8 @@ pub enum TrackCommands {
     Add {
         #[arg(long)]
         name: String,
-        /// `master`, or the ID of a track to use as a bus
-        #[arg(long, default_value_t = OutputTarget::Master)]
+        /// `parent` (the track's group, else the master), or the ID of a track to use as a bus
+        #[arg(long, default_value_t = OutputTarget::Parent)]
         output: OutputTarget,
         /// What the track is for
         #[arg(long, value_enum, default_value_t = TrackKindArg::Audio)]
@@ -222,10 +225,14 @@ pub enum TrackCommands {
         track: TrackId,
         name: String,
     },
-    /// Move a track to a position in the track list, counting from 0
+    /// Move a track to a position, counting from 0. Without `--group` it goes to the top level,
+    /// where a group counts as one place; this takes a grouped track out of its group
     Move {
         track: TrackId,
         index: usize,
+        /// The group to put the track in, at this position among its tracks
+        #[arg(long)]
+        group: Option<GroupId>,
     },
     Mixer {
         track: TrackId,
@@ -238,7 +245,7 @@ pub enum TrackCommands {
         #[arg(long)]
         solo: Option<bool>,
     },
-    /// Route a track to `master` or to another track
+    /// Route a track to `parent` (its group, else the master) or to another track
     Output {
         track: TrackId,
         output: OutputTarget,
@@ -261,6 +268,47 @@ pub enum TrackCommands {
         track: TrackId,
         #[arg(value_enum)]
         mode: MonitorChoice,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupCommands {
+    /// Make a group of these tracks, or an empty one. Prints the group ID
+    Add {
+        tracks: Vec<TrackId>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Ungroup. The tracks stay where the group was. To delete them too, run `track remove` for
+    /// each and `group remove` in one `batch`
+    Remove {
+        group: GroupId,
+    },
+    /// Move a group to a position in the top level, counting from 0
+    Move {
+        group: GroupId,
+        index: usize,
+    },
+    Rename {
+        group: GroupId,
+        name: String,
+    },
+    /// Set a group's fader. A setting left out keeps its value
+    Mixer {
+        group: GroupId,
+        #[arg(long, allow_negative_numbers = true)]
+        gain_db: Option<f32>,
+        #[arg(long, allow_negative_numbers = true)]
+        pan: Option<f32>,
+        #[arg(long)]
+        mute: Option<bool>,
+        #[arg(long)]
+        solo: Option<bool>,
+    },
+    /// Route a group to `parent` (the master) or to a bus track
+    Output {
+        group: GroupId,
+        output: OutputTarget,
     },
 }
 
@@ -616,12 +664,13 @@ pub enum OverlapChoice {
 
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommands {
-    /// Add an effect to a track's chain, to the master, or to `chain:<id>`. Prints the device ID
+    /// Add an effect to the chain of a track, `group:<id>`, `chain:<id>` or `master`. Prints the
+    /// device ID
     #[command(
         override_usage = "arc device insert <TARGET> <KIND|--clap <PLUGIN_ID>|--vst3 <CLASS_ID>>"
     )]
     Insert {
-        /// `master`, a track ID or `chain:<id>`
+        /// `master`, a track ID, `group:<id>` or `chain:<id>`
         target: DeviceTarget,
         #[command(flatten)]
         effect: EffectChoice,
@@ -649,7 +698,7 @@ pub enum DeviceCommands {
         device: DeviceId,
         /// Position in the chain, counting from 0
         index: usize,
-        /// `master`, a track ID or `chain:<id>`
+        /// `master`, a track ID, `group:<id>` or `chain:<id>`
         #[arg(long)]
         to: Option<DeviceTarget>,
     },
@@ -705,7 +754,7 @@ pub enum ContainerCommands {
     /// Add an effect container with one empty chain, which passes the sound through. Prints the
     /// container's device ID
     Add {
-        /// `master`, a track ID or `chain:<id>`
+        /// `master`, a track ID, `group:<id>` or `chain:<id>`
         target: DeviceTarget,
         /// Position in the chain, counting from 0. Defaults to the end
         #[arg(long)]
@@ -881,7 +930,8 @@ pub enum StateCommands {
 #[derive(Debug, Subcommand)]
 pub enum SendCommands {
     Add {
-        from: TrackId,
+        /// A track ID, or `group:<ID>`
+        from: MixerChannel,
         to: TrackId,
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         gain_db: f32,
@@ -889,12 +939,14 @@ pub enum SendCommands {
         pre_fader: bool,
     },
     Remove {
-        from: TrackId,
+        /// A track ID, or `group:<ID>`
+        from: MixerChannel,
         to: TrackId,
     },
     /// Change a send that already exists. A setting left out keeps its value.
     Set {
-        from: TrackId,
+        /// A track ID, or `group:<ID>`
+        from: MixerChannel,
         to: TrackId,
         #[arg(long, allow_negative_numbers = true)]
         gain_db: Option<f32>,
@@ -920,6 +972,7 @@ impl EditCommands {
                 denominator,
             },
             EditCommands::Track(command) => command.into_edit_command(),
+            EditCommands::Group(command) => command.into_edit_command(),
             EditCommands::SubTrack(command) => command.into_edit_command(),
             EditCommands::Master(MasterCommands::Mixer { gain_db, mute }) => {
                 EditCommand::MasterSetMixer { gain_db, mute }
@@ -951,7 +1004,15 @@ impl TrackCommands {
             },
             TrackCommands::Remove { track } => EditCommand::TrackRemove { track },
             TrackCommands::Rename { track, name } => EditCommand::TrackRename { track, name },
-            TrackCommands::Move { track, index } => EditCommand::TrackMove { track, index },
+            TrackCommands::Move {
+                track,
+                index,
+                group,
+            } => EditCommand::TrackMove {
+                track,
+                index,
+                group,
+            },
             TrackCommands::Mixer {
                 track,
                 gain_db,
@@ -987,6 +1048,33 @@ impl TrackCommands {
                 track,
                 mode: mode.into(),
             },
+        }
+    }
+}
+
+impl GroupCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            GroupCommands::Add { tracks, name } => EditCommand::GroupAdd { name, tracks },
+            GroupCommands::Remove { group } => EditCommand::GroupRemove { group },
+            GroupCommands::Move { group, index } => EditCommand::GroupMove { group, index },
+            GroupCommands::Rename { group, name } => EditCommand::GroupRename { group, name },
+            GroupCommands::Mixer {
+                group,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            } => EditCommand::GroupSetMixer {
+                group,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            },
+            GroupCommands::Output { group, output } => {
+                EditCommand::GroupSetOutput { group, output }
+            }
         }
     }
 }
@@ -1423,22 +1511,21 @@ impl SendCommands {
                 gain_db,
                 pre_fader,
             } => EditCommand::RoutingAddSend {
-                from_track: from,
+                from,
                 to_bus: to,
                 gain_db,
                 pre_fader,
             },
-            SendCommands::Remove { from, to } => EditCommand::RoutingRemoveSend {
-                from_track: from,
-                to_bus: to,
-            },
+            SendCommands::Remove { from, to } => {
+                EditCommand::RoutingRemoveSend { from, to_bus: to }
+            }
             SendCommands::Set {
                 from,
                 to,
                 gain_db,
                 pre_fader,
             } => EditCommand::RoutingSetSend {
-                from_track: from,
+                from,
                 to_bus: to,
                 gain_db,
                 pre_fader,

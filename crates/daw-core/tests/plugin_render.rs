@@ -9,7 +9,7 @@ use common::project_path;
 use daw_core::{ProcessKind, RenderOptions, RenderReport, Session, render_mixdown_cancellable};
 use daw_model::{
     ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice,
-    ExternalParam, OutputTarget, PartNumber, PluginCatalog, PluginInfo, PluginParamInfo,
+    ExternalParam, GroupId, OutputTarget, PartNumber, PluginCatalog, PluginInfo, PluginParamInfo,
     PluginRole, PluginStateRef, Tick, TrackId, TrackKind,
 };
 use daw_test_plugins::{CLAP, Fault, TestPlugins, VST3, both_formats};
@@ -50,7 +50,7 @@ impl Setup {
     fn add_track(&mut self, kind: TrackKind) -> TrackId {
         TrackId::new(self.created(EditCommand::TrackAdd {
             name: "Track".to_owned(),
-            output: OutputTarget::Master,
+            output: OutputTarget::Parent,
             kind,
         }))
     }
@@ -419,7 +419,32 @@ fn a_plugin_in_a_bypassed_container_is_not_loaded(plugins: &'static TestPlugins)
     assert_eq!(on.warnings.len(), 1, "{:?}", on.warnings);
 }
 
+fn a_plugin_on_a_group_is_exported(plugins: &'static TestPlugins) {
+    let dry = dry_peak(plugins);
+    let mut setup = setup(plugins, None);
+    let track = setup.add_click_track();
+    let group = GroupId::new(setup.created(EditCommand::GroupAdd {
+        name: None,
+        tracks: vec![track],
+    }));
+    let values = [(plugins.gain_param(), plugins.gain_value(-6.0))];
+    let device = plugin(plugins, setup.gain, &values);
+    setup.created(EditCommand::DeviceInsert {
+        target: DeviceTarget::Group(group),
+        index: None,
+        name: None,
+        device,
+    });
+
+    let (report, left) = setup.render();
+
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let expected = dry * 10.0_f32.powf(-6.0 / 20.0);
+    assert!(close(left[CLICK_FRAME], expected), "{}", left[CLICK_FRAME]);
+}
+
 both_formats!(
+    a_plugin_on_a_group_is_exported,
     a_plugin_in_a_bypassed_container_is_not_loaded,
     a_delayed_plugin_track_stays_aligned,
     a_synth_note_is_heard_and_its_release_is_not_cut,

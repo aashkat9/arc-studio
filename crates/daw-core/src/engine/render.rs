@@ -174,6 +174,9 @@ fn heard_plugins(state: &ProjectState) -> Vec<(&DeviceInstance, &ExternalDevice)
     for track in state.tracks.values() {
         waiting.extend(&track.device_chain);
     }
+    for group in state.groups.values() {
+        waiting.extend(&group.device_chain);
+    }
     while let Some(id) = waiting.pop() {
         let device = &state.devices[&id];
         if device.bypassed {

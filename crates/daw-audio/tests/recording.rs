@@ -31,7 +31,7 @@ struct Rig {
 impl Rig {
     fn new(device_channels: usize, input: TrackInput) -> Self {
         let mut project = TestProject::new();
-        let track = project.add_track(OutputTarget::Master);
+        let track = project.add_track(OutputTarget::Parent);
         project.state.tracks.get_mut(&track).unwrap().input = Some(input);
         let (feed, engine_input) = simulated_input(device_channels, 0, SAMPLE_RATE);
         let (controller, engine) = engine_pair_with_input(

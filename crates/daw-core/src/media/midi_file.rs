@@ -203,7 +203,7 @@ fn named_after(
         placements.any(|placement| placement.clip == clip && placement.track == track)
     };
     let Some(track) = wanted else {
-        let mut tracks = state.track_order.iter().copied();
+        let mut tracks = state.tracks_in_order().into_iter();
         return Ok(tracks.find(|track| is_on(*track)));
     };
     if !state.tracks.contains_key(&track) {

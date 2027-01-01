@@ -70,6 +70,10 @@ define_id!(
     TrackId
 );
 define_id!(
+    /// Identifies a group of tracks in `ProjectState::groups`.
+    GroupId
+);
+define_id!(
     /// Identifies an extra row of clips in `ProjectState::sub_tracks`.
     SubTrackId
 );

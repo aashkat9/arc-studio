@@ -10,8 +10,8 @@ use daw_audio::{
 use daw_dsp::{AudioBuffers, AudioProcessor, Event, ProcessConfig, ProcessContext};
 use daw_math::gain_to_db;
 use daw_model::{
-    DeviceId, GainParams, MidiNote, OutputTarget, ParametricEqParams, StockDevice, SubTrackId,
-    SynthParams, Tick, TrackId,
+    DeviceId, DeviceTarget, GainParams, GroupId, MidiNote, OutputTarget, ParametricEqParams,
+    StockDevice, SubTrackId, SynthParams, Tick, TrackId,
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -54,7 +54,7 @@ fn an_empty_project_renders_no_frames() {
 #[test]
 fn a_placement_shorter_than_its_clip_cuts_the_audio() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 1000), 0, 20);
     let mut graph = graph_of(&project);
 
@@ -72,7 +72,7 @@ fn a_placement_shorter_than_its_clip_cuts_the_audio() {
 #[test]
 fn a_placement_longer_than_its_clip_ends_in_silence() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 400), 0, 20);
     let mut graph = graph_of(&project);
 
@@ -89,7 +89,7 @@ fn a_tempo_change_moves_the_start_but_not_the_audio_length() {
     let render_frames = |bpm: f64| {
         let mut project = TestProject::new();
         project.state.tempo_map.set(Tick(0), bpm).unwrap();
-        let track = project.add_track(OutputTarget::Master);
+        let track = project.add_track(OutputTarget::Parent);
         project.place_audio(track, constant_audio(1.0, 300), placement_start_tick, 1000);
         let mut graph = graph_of(&project);
         let end = graph.length_samples();
@@ -116,9 +116,9 @@ struct MuteSoloRig {
 /// master directly.
 fn mute_solo_rig() -> MuteSoloRig {
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
     let track_a = project.add_track(OutputTarget::Bus(bus));
-    let track_b = project.add_track(OutputTarget::Master);
+    let track_b = project.add_track(OutputTarget::Parent);
     project.place_audio(track_a, constant_audio(1.0, 100), 0, 4);
     project.place_audio(track_b, constant_audio(0.25, 100), 0, 4);
     MuteSoloRig {
@@ -185,8 +185,8 @@ fn mute_wins_over_solo() {
 /// Track 1.0 with its fader at -6 dB sends to a bus. Returns the first output sample.
 fn send_level(pre_fader: bool) -> f32 {
     let mut project = TestProject::new();
-    let bus = project.add_track(OutputTarget::Master);
-    let track = project.add_track(OutputTarget::Master);
+    let bus = project.add_track(OutputTarget::Parent);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 100), 0, 4);
     project.state.tracks.get_mut(&track).unwrap().gain_db = gain_to_db(0.5);
     project.add_send(track, bus, pre_fader);
@@ -251,8 +251,8 @@ impl AudioProcessor for DelayProcessor {
 fn delay_compensation_lines_up_paths_with_different_latencies() {
     const LATENCY: u32 = 700;
     let mut project = TestProject::new();
-    let delayed_track = project.add_track(OutputTarget::Master);
-    let plain_track = project.add_track(OutputTarget::Master);
+    let delayed_track = project.add_track(OutputTarget::Parent);
+    let plain_track = project.add_track(OutputTarget::Parent);
     // Gain devices get the delaying processor; EQs pass audio through untouched.
     project.add_device(delayed_track, StockDevice::Gain(GainParams::default()));
     project.add_device(
@@ -288,7 +288,7 @@ fn delay_compensation_lines_up_paths_with_different_latencies() {
 #[test]
 fn a_routing_cycle_is_an_error() {
     let mut project = TestProject::new();
-    let first = project.add_track(OutputTarget::Master);
+    let first = project.add_track(OutputTarget::Parent);
     let second = project.add_track(OutputTarget::Bus(first));
     project.state.tracks.get_mut(&first).unwrap().output = OutputTarget::Bus(second);
 
@@ -300,7 +300,7 @@ fn a_routing_cycle_is_an_error() {
 #[test]
 fn a_clip_whose_asset_was_not_loaded_is_an_error() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 10), 0, 4);
     project.assets = daw_audio::AssetCache::default();
 
@@ -312,7 +312,7 @@ fn a_clip_whose_asset_was_not_loaded_is_an_error() {
 #[test]
 fn a_device_gain_change_reaches_the_audio() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let device = project.add_device(track, StockDevice::Gain(GainParams::default()));
     project.place_audio(track, constant_audio(1.0, 4800), 0, 192);
     let mut graph = graph_of(&project);
@@ -340,7 +340,7 @@ fn a_device_gain_change_reaches_the_audio() {
 #[test]
 fn a_fader_move_glides_instead_of_jumping() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 4_800), 0, 192);
     let mut graph = graph_of(&project);
     let mut left = vec![0.0; 2_000];
@@ -362,7 +362,7 @@ fn a_fader_move_glides_instead_of_jumping() {
 #[test]
 fn the_master_fader_glides_and_bad_mixer_values_are_refused() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(1.0, 4_800), 0, 192);
     let mut graph = graph_of(&project);
     let mut left = vec![0.0; 2_000];
@@ -389,7 +389,7 @@ fn the_master_fader_glides_and_bad_mixer_values_are_refused() {
 #[test]
 fn a_long_clip_that_started_earlier_still_plays_past_later_short_clips() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(0.5, 20_000), 0, 1_000);
     for index in 0..20 {
         project.place_audio(track, constant_audio(0.25, 10), 40 + index * 2, 1);
@@ -424,7 +424,7 @@ fn devices_see_project_time_not_graph_time() {
     }
 
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, StockDevice::Gain(GainParams::default()));
     let last_tick = Arc::new(AtomicU64::new(u64::MAX));
     let recorder_tick = Arc::clone(&last_tick);
@@ -451,7 +451,7 @@ fn devices_see_project_time_not_graph_time() {
 #[test]
 fn a_project_that_names_a_missing_clip_or_asset_does_not_compile() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(track, constant_audio(0.5, 100), 0, 4);
     let config = daw_audio::offline_config(SAMPLE_RATE);
 
@@ -494,12 +494,12 @@ fn a_project_with_dangling_routing_or_devices_does_not_compile() {
     assert!(compile(&to_nowhere.state, &to_nowhere.assets, config).is_err());
 
     let mut sends_nowhere = TestProject::new();
-    let track = sends_nowhere.add_track(OutputTarget::Master);
+    let track = sends_nowhere.add_track(OutputTarget::Parent);
     sends_nowhere.add_send(track, nowhere, false);
     assert!(compile(&sends_nowhere.state, &sends_nowhere.assets, config).is_err());
 
     let mut lost_device = TestProject::new();
-    let track = lost_device.add_track(OutputTarget::Master);
+    let track = lost_device.add_track(OutputTarget::Parent);
     let chain = &mut lost_device
         .state
         .tracks
@@ -538,7 +538,7 @@ fn eq() -> StockDevice {
 
 fn midi_project(devices: &[StockDevice]) -> TestProject {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     for device in devices {
         project.add_device(track, device.clone());
     }
@@ -619,7 +619,7 @@ fn a_project_with_only_midi_lasts_until_its_last_clip_ends() {
 #[test]
 fn an_offline_render_counts_the_midi_it_had_no_room_for() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, gain());
     let notes: Vec<_> = (0..16_u8)
         .flat_map(|channel| {
@@ -651,7 +651,7 @@ fn an_offline_render_counts_the_midi_it_had_no_room_for() {
 /// One beat of a note on a synth track. At 120 BPM it is 24,000 frames.
 fn synth_project(notes: &[daw_model::MidiNote]) -> (TestProject, TrackId, DeviceId) {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let synth = project.add_device(track, StockDevice::Synth(SynthParams::default()));
     project.place_midi(track, notes, &[], 0, 960);
     (project, track, synth)
@@ -708,7 +708,7 @@ fn set_rows(project: &mut TestProject, rows: [SubTrackId; 2], settings: RowSetti
 #[test]
 fn mute_and_solo_say_which_audio_rows_are_heard() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     let rows = [(); 2].map(|()| project.add_sub_track(track));
     let levels = [0.125, 0.25, 0.5];
     for (index, level) in levels.into_iter().enumerate() {
@@ -738,7 +738,7 @@ fn mute_and_solo_say_which_audio_rows_are_heard() {
 #[test]
 fn mute_and_solo_say_which_midi_rows_are_heard() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.add_device(track, StockDevice::Synth(Default::default()));
     let rows = [(); 2].map(|()| project.add_sub_track(track));
     let keys = [60, 61, 62];
@@ -781,4 +781,185 @@ fn mute_and_solo_say_which_midi_rows_are_heard() {
             .collect();
         assert_eq!(started, expected, "{settings:?}");
     }
+}
+
+/// A group of A (1.0) and B (0.1) with its fader at -6 dB, a loose track C (0.01), a reverb
+/// bus that B sends to, and a plain bus outside the group.
+struct GroupRig {
+    project: TestProject,
+    group: GroupId,
+    a: TrackId,
+    c: TrackId,
+    outside: TrackId,
+}
+
+fn group_rig() -> GroupRig {
+    let mut project = TestProject::new();
+    let [a, b, c, reverb, outside] = [(); 5].map(|()| project.add_track(OutputTarget::Parent));
+    for (track, level) in [(a, 1.0), (b, 0.1), (c, 0.01)] {
+        project.place_audio(track, constant_audio(level, 100), 0, 4);
+    }
+    project.add_send(b, reverb, false);
+    let group = project.add_group(&[a, b]);
+    project.group(group).gain_db = gain_to_db(0.5);
+    GroupRig {
+        project,
+        group,
+        a,
+        c,
+        outside,
+    }
+}
+
+#[test]
+fn mute_and_solo_work_through_groups() {
+    /// What is muted or soloed, and whether A outputs to the bus outside the group.
+    #[derive(Debug, Default)]
+    struct Set {
+        group_mute: bool,
+        group_solo: bool,
+        a_solo: bool,
+        c_solo: bool,
+        a_outside: bool,
+    }
+    let set = Set::default;
+    let (yes, no) = (true, false);
+    let case = |group_mute, group_solo, a_solo, c_solo, a_outside| Set {
+        group_mute,
+        group_solo,
+        a_solo,
+        c_solo,
+        a_outside,
+    };
+    let cases: [(Set, f32); 10] = [
+        (set(), 0.5 + 0.05 + 0.1 + 0.01),
+        (case(no, yes, no, no, no), 0.5 + 0.05 + 0.1),
+        (case(no, no, yes, no, no), 0.5),
+        (case(no, yes, yes, no, no), 0.5),
+        (case(no, yes, no, yes, no), 0.5 + 0.05 + 0.1 + 0.01),
+        (case(yes, no, no, no, no), 0.01 + 0.1),
+        (case(yes, no, no, no, yes), 1.0 + 0.1 + 0.01),
+        (case(yes, no, yes, no, no), 0.0),
+        (case(yes, yes, no, no, no), 0.1),
+        (case(no, yes, no, no, yes), 1.0 + 0.05 + 0.1),
+    ];
+    for (set, expected) in cases {
+        let mut rig = group_rig();
+        let group = rig.project.group(rig.group);
+        (group.mute, group.solo) = (set.group_mute, set.group_solo);
+        let tracks = &mut rig.project.state.tracks;
+        tracks.get_mut(&rig.c).unwrap().solo = set.c_solo;
+        let a = tracks.get_mut(&rig.a).unwrap();
+        a.solo = set.a_solo;
+        if set.a_outside {
+            a.output = OutputTarget::Bus(rig.outside);
+        }
+
+        let heard = first_sample(&rig.project);
+
+        assert!(
+            (heard - expected).abs() < TOLERANCE,
+            "{set:?}: heard {heard}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn a_default_group_changes_nothing_and_its_fader_and_pan_apply_once() {
+    let mut project = TestProject::new();
+    let tracks = [0.3, 0.2].map(|level| {
+        let track = project.add_track(OutputTarget::Parent);
+        project.state.tracks.get_mut(&track).unwrap().pan = 0.25;
+        project.place_audio(track, constant_audio(level, 100), 0, 4);
+        track
+    });
+    let plain = render_all(&mut graph_of(&project));
+
+    let group = project.add_group(&tracks);
+    let grouped = render_all(&mut graph_of(&project));
+
+    for (frame, (got, want)) in grouped.left.iter().zip(&plain.left).enumerate() {
+        assert!((got - want).abs() < 1e-6, "frame {frame}");
+    }
+    for (frame, (got, want)) in grouped.right.iter().zip(&plain.right).enumerate() {
+        assert!((got - want).abs() < 1e-6, "frame {frame}");
+    }
+
+    let found = project.group(group);
+    (found.gain_db, found.pan) = (gain_to_db(0.5), -1.0);
+    let turned = render_all(&mut graph_of(&project));
+    // Hard left doubles nothing and takes the right channel away.
+    let (left, _) = daw_math::chain_pan_gains(-1.0);
+    assert_close(turned.left[0], plain.left[0] * 0.5 * left, 0);
+    assert_close(turned.right[0], 0.0, 0);
+}
+
+#[test]
+fn latency_on_a_group_keeps_a_loose_track_aligned() {
+    const LATENCY: u32 = 700;
+    let mut project = TestProject::new();
+    let [grouped, loose] = [(); 2].map(|()| project.add_track(OutputTarget::Parent));
+    let mut impulse = vec![0.0; 20];
+    impulse[0] = 1.0;
+    impulse[1] = 1.0;
+    project.place_audio(grouped, impulse.clone(), 0, 4);
+    project.place_audio(loose, impulse, 0, 4);
+    let group = project.add_group(&[grouped]);
+    project.add_device_to(
+        DeviceTarget::Group(group),
+        StockDevice::Gain(GainParams::default()),
+    );
+
+    let mut graph = compile_with(
+        &project.state,
+        &project.assets,
+        offline_config(SAMPLE_RATE),
+        &|_| Box::new(DelayProcessor::new(LATENCY)),
+    )
+    .unwrap();
+    let audio = render_all(&mut graph);
+
+    assert_eq!(graph.latency_samples(), u64::from(LATENCY));
+    assert_close(audio.left[0], 2.0, 0);
+    assert_close(audio.left[1], 0.0, 1);
+}
+
+#[test]
+fn a_group_send_is_taken_before_or_after_the_fader() {
+    for (pre_fader, expected) in [(true, 1.5), (false, 1.0)] {
+        let mut project = TestProject::new();
+        let [track, bus] = [(); 2].map(|()| project.add_track(OutputTarget::Parent));
+        project.place_audio(track, constant_audio(1.0, 100), 0, 4);
+        let group = project.add_group(&[track]);
+        project.group(group).gain_db = gain_to_db(0.5);
+        project.state.routing.sends.push(daw_model::SendEdge {
+            from: daw_model::MixerChannel::Group(group),
+            to_bus: bus,
+            gain_db: 0.0,
+            pre_fader,
+        });
+
+        assert_close(first_sample(&project), expected, 0);
+    }
+}
+
+#[test]
+fn a_container_works_on_a_group() {
+    let mut project = TestProject::new();
+    let track = project.add_track(OutputTarget::Parent);
+    project.place_audio(track, constant_audio(1.0, 100), 0, 4);
+    let group = project.add_group(&[track]);
+    let target = DeviceTarget::Group(group);
+    let gain = GainParams {
+        gain_db: gain_to_db(0.5),
+        pan: -1.0,
+        ..GainParams::default()
+    };
+    project.add_device_to(target, StockDevice::Gain(gain));
+    let straight = first_sample(&project);
+
+    project.wrap(target, 0..1);
+
+    assert_close(first_sample(&project), straight, 0);
+    assert!(straight < 0.9, "the effect is heard: {straight}");
 }

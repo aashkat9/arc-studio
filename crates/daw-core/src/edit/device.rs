@@ -2,11 +2,12 @@
 
 use super::Applied;
 use super::container::{chain_entry, container_holding};
+use super::group::group_mut;
 use super::track_mut;
 use crate::error::{CoreError, EntityKind};
 use daw_model::{
     ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, ExternalDevice,
-    ExternalParam, MAX_PINNED_PARAMS, ParamError, ParamId, PluginParamInfo, ProjectState, TrackId,
+    ExternalParam, MAX_PINNED_PARAMS, ParamError, ParamId, PluginParamInfo, ProjectState,
 };
 
 /// Adds a device to a chain, at the end unless `index` says where.
@@ -73,6 +74,7 @@ pub(super) fn chain_mut(
 ) -> Result<&mut Vec<DeviceId>, CoreError> {
     match target {
         DeviceTarget::Master => Ok(&mut state.master.device_chain),
+        DeviceTarget::Group(id) => Ok(&mut group_mut(state, id)?.device_chain),
         DeviceTarget::Track(id) => Ok(&mut track_mut(state, id)?.device_chain),
         DeviceTarget::Chain(id) => Ok(&mut chain_entry(state, id)?.devices),
     }
@@ -85,15 +87,6 @@ pub(super) fn chain_owner(
     state
         .chain_owner(device)
         .ok_or_else(|| CoreError::not_found(EntityKind::Device, device.get()))
-}
-
-/// The track a device is on, however deep in containers. `None` on the master.
-pub(crate) fn track_of(
-    state: &ProjectState,
-    device: DeviceId,
-) -> Result<Option<TrackId>, CoreError> {
-    chain_owner(state, device)?;
-    Ok(state.track_of_device(device))
 }
 
 pub(super) fn remove_device(state: &mut ProjectState, device: DeviceId) -> Result<(), CoreError> {

@@ -15,7 +15,7 @@ use common::{SAMPLE_RATE, TestProject, sine_audio};
 #[ignore = "plays through the default output device"]
 fn the_default_device_plays_for_two_seconds_without_a_glitch() {
     let mut project = TestProject::new();
-    let track = project.add_track(OutputTarget::Master);
+    let track = project.add_track(OutputTarget::Parent);
     project.place_audio(
         track,
         sine_audio(1_000.0, 0.1, 96_000, SAMPLE_RATE),

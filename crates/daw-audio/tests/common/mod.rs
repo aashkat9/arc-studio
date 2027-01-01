@@ -9,10 +9,10 @@ use daw_audio::{AssetCache, RamSource};
 use daw_dsp::{AudioBuffers, AudioProcessor, Event, PlayedNoteId, ProcessConfig, ProcessContext};
 use daw_model::{
     Asset, AssetId, AudioClip, Chain, ChainId, Clip, ClipId, Container, DeviceCategory, DeviceId,
-    DeviceInstance, DeviceKind, DeviceTarget, DrumKit, MidiClip, MidiController, MidiNote,
-    MidiPart, NoteId, NoteSupport, OutputTarget, Pad, PadLayer, PartNumber, Placement, PlacementId,
-    ProjectState, SendEdge, StockDevice, SubTrack, SubTrackId, Tick, TickRange, Track, TrackId,
-    TrackKind,
+    DeviceInstance, DeviceKind, DeviceTarget, DrumKit, Group, GroupId, LayoutItem, MidiClip,
+    MidiController, MidiNote, MidiPart, MixerChannel, NoteId, NoteSupport, OutputTarget, Pad,
+    PadLayer, PartNumber, Placement, PlacementId, ProjectState, SendEdge, StockDevice, SubTrack,
+    SubTrackId, Tick, TickRange, Track, TrackId, TrackKind,
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -67,8 +67,25 @@ impl TestProject {
         let mut track = Track::new(format!("track {id}"), output);
         track.pan = -1.0;
         self.state.tracks.insert(id, track);
-        self.state.track_order.push(id);
+        self.state.layout.push(LayoutItem::Track(id));
         id
+    }
+
+    /// Puts loose tracks in a new group at the bottom. It is panned to the centre, which leaves
+    /// the level alone.
+    pub fn add_group(&mut self, tracks: &[TrackId]) -> GroupId {
+        let id = GroupId::new(self.state.allocate_id());
+        let mut group = Group::new(format!("group {id}"));
+        group.tracks = tracks.to_vec();
+        let layout = &mut self.state.layout;
+        layout.retain(|item| !matches!(item, LayoutItem::Track(track) if tracks.contains(track)));
+        layout.push(LayoutItem::Group(id));
+        self.state.groups.insert(id, group);
+        id
+    }
+
+    pub fn group(&mut self, id: GroupId) -> &mut Group {
+        self.state.groups.get_mut(&id).unwrap()
     }
 
     pub fn add_sub_track(&mut self, track: TrackId) -> SubTrackId {
@@ -96,7 +113,7 @@ impl TestProject {
 
     pub fn add_send(&mut self, from_track: TrackId, to_bus: TrackId, pre_fader: bool) {
         self.state.routing.sends.push(SendEdge {
-            from_track,
+            from: MixerChannel::Track(from_track),
             to_bus,
             gain_db: 0.0,
             pre_fader,
@@ -171,6 +188,7 @@ impl TestProject {
         match target {
             DeviceTarget::Master => &mut self.state.master.device_chain,
             DeviceTarget::Track(id) => &mut self.state.tracks.get_mut(&id).unwrap().device_chain,
+            DeviceTarget::Group(id) => &mut self.group(id).device_chain,
             DeviceTarget::Chain(id) => &mut self.chain(id).devices,
         }
     }

@@ -5,7 +5,8 @@ use crate::engine::EngineHandle;
 use crate::engine::devices;
 use crate::error::CoreError;
 use daw_model::{
-    AudioOutputSettings, ChainId, DeviceId, DeviceKind, EditCommand, ParamId, TrackId, get_param,
+    AudioOutputSettings, ChainId, DeviceId, DeviceKind, EditCommand, GroupId, ParamId, TrackId,
+    get_param,
 };
 
 /// What the engine needs to hear about after an edit.
@@ -16,6 +17,7 @@ pub(super) enum EngineNotice {
     },
     TrackMixer(TrackId),
     ChainMixer(ChainId),
+    GroupMixer(GroupId),
     MasterGain,
     /// Anything that changes the graph: the engine rebuilds from the project state.
     Resync,
@@ -42,6 +44,12 @@ impl EngineNotice {
                 solo: None,
                 ..
             } => Self::ChainMixer(*chain),
+            EditCommand::GroupSetMixer {
+                group,
+                mute: None,
+                solo: None,
+                ..
+            } => Self::GroupMixer(*group),
             EditCommand::MasterSetMixer { mute: None, .. } => Self::MasterGain,
             _ => Self::Resync,
         }
@@ -172,6 +180,14 @@ impl Session {
                     engine
                         .controller()
                         .set_chain_mixer(*chain, found.gain_db, found.pan)
+                }
+                None => engine.sync(&self.state)?,
+            },
+            EngineNotice::GroupMixer(group) => match self.state.groups.get(group) {
+                Some(found) => {
+                    engine
+                        .controller()
+                        .set_group_mixer(*group, found.gain_db, found.pan)
                 }
                 None => engine.sync(&self.state)?,
             },

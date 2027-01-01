@@ -46,8 +46,8 @@ pub(super) struct Scope {
     pub(super) tracks: Selection<TrackId>,
     pub(super) devices: Selection<DeviceId>,
     pub(super) chains: Selection<ChainId>,
-    /// `track_order` lists every track exactly once.
-    pub(super) track_order: bool,
+    /// The layout lists every track and group exactly once.
+    pub(super) layout: bool,
     /// Every sub-track is listed exactly once, by one track.
     pub(super) sub_tracks: bool,
     /// The walk down every device chain: each device and chain is in exactly one place, and
@@ -66,7 +66,7 @@ impl Scope {
             tracks: Selection::All,
             devices: Selection::All,
             chains: Selection::All,
-            track_order: true,
+            layout: true,
             sub_tracks: true,
             device_chains: true,
             routing: true,
@@ -106,6 +106,14 @@ impl Scope {
             kind_changed |= old.kind != new.kind;
         });
 
+        let mut members_edited = false;
+        let groups = RegistryChanges::between(&before.groups, &after.groups, |old, new| {
+            members_edited |= old.tracks != new.tracks;
+            chain_edited |= old.device_chain != new.device_chain;
+            output_edited |= old.output != new.output;
+        });
+        let groups_added_or_removed = groups.membership_changed();
+
         // A clip must fit inside its asset, so a changed or missing asset affects its clips.
         let every_clip = assets.updated || assets.removed;
         // A placement needs its clip, its track, both their kinds, and its row on that track.
@@ -127,7 +135,10 @@ impl Scope {
             tracks: pick(every_track, tracks.touched),
             // A Drum Kit pad needs its asset.
             devices: pick(assets.removed, devices.touched),
-            track_order: tracks_added_or_removed || before.track_order != after.track_order,
+            layout: tracks_added_or_removed
+                || groups_added_or_removed
+                || members_edited
+                || before.layout != after.layout,
             chains: Selection::Only(chains.touched),
             sub_tracks: sub_tracks.membership_changed() || tracks_added_or_removed || rows_edited,
             device_chains: chain_edited
@@ -136,12 +147,15 @@ impl Scope {
                 || kind_changed
                 || tracks_added_or_removed
                 || devices_added_or_removed
-                || devices.updated,
+                || devices.updated
+                || groups_added_or_removed,
             routing: before.routing != after.routing
                 || output_edited
                 || kind_changed
                 || tracks_added_or_removed
-                || devices_added_or_removed,
+                || devices_added_or_removed
+                || members_edited
+                || groups_added_or_removed,
         }
     }
 }

@@ -168,9 +168,9 @@ mod tests {
         fn new() -> Self {
             let mut state = ProjectState::new(48_000, 120.0).unwrap();
             let track = TrackId::new(state.allocate_id());
-            let found = Track::new("A".to_owned(), OutputTarget::Master);
+            let found = Track::new("A".to_owned(), OutputTarget::Parent);
             state.tracks.insert(track, found);
-            state.track_order.push(track);
+            state.layout.push(daw_model::LayoutItem::Track(track));
             Self { state, track }
         }
 

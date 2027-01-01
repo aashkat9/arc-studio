@@ -55,7 +55,7 @@ fn a_long_asset_renders_from_its_cache_file_exactly_like_ram() {
         session
             .apply(EditCommand::TrackAdd {
                 name: "Long".to_owned(),
-                output: OutputTarget::Master,
+                output: OutputTarget::Parent,
                 kind: Default::default(),
             })
             .unwrap()

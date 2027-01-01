@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use daw_model::{ChainId, DeviceId, TrackId};
+use daw_model::{ChainId, DeviceId, GroupId, TrackId};
 
 /// How slowly the RMS value follows the signal, in seconds.
 const RMS_SMOOTHING_SECONDS: f64 = 0.3;
@@ -87,6 +87,8 @@ impl MeterBank {
 pub struct MeterLayout {
     /// The meter index of each track.
     pub tracks: BTreeMap<TrackId, usize>,
+    /// The meter index of each group.
+    pub groups: BTreeMap<GroupId, usize>,
     /// The meter index of each chain that is in the graph.
     pub chains: BTreeMap<ChainId, usize>,
     /// The meter index of the master.
@@ -119,6 +121,8 @@ impl Level {
 pub struct MeterReading {
     /// The level of each track.
     pub tracks: BTreeMap<TrackId, Level>,
+    /// The level of each group.
+    pub groups: BTreeMap<GroupId, Level>,
     /// The level of each chain, after its fader.
     pub chains: BTreeMap<ChainId, Level>,
     /// The level of the master.
@@ -147,6 +151,11 @@ impl MeterReading {
                 .tracks
                 .iter()
                 .map(|(track, index)| (*track, level(*index)))
+                .collect(),
+            groups: layout
+                .groups
+                .iter()
+                .map(|(group, index)| (*group, level(*index)))
                 .collect(),
             chains: layout
                 .chains

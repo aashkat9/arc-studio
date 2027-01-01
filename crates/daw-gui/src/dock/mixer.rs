@@ -1,21 +1,23 @@
-//! The Mixer tab: one channel strip per track in track order, then a divider and the master.
+//! The Mixer tab: one channel strip per track and group in layout order, then a divider and the
+//! master.
 //! Sizes, spacing and colours follow the "3 Mixer" frame of the FigCraft file.
 
 use std::collections::HashSet;
 
 use daw_core::sends_from;
 use daw_model::{
-    Chain, ChainId, DeviceId, DeviceKind, DeviceTarget, EditCommand, OutputTarget, ProjectState,
-    SendEdge, TrackId,
+    Chain, ChainId, DeviceId, DeviceKind, DeviceTarget, EditCommand, GroupId, LayoutItem,
+    MixerChannel, OutputTarget, ProjectState, SendEdge, TrackId,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text};
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::app::{App, Message, MeterKey};
+use crate::groups::GroupMessage;
 use crate::layout;
 use crate::theme::{self, Icon};
-use crate::track_style::{chain_color, chain_number, track_color, track_icon};
+use crate::track_style::{chain_color, chain_number, parent_name, track_color, track_icon};
 use crate::tracks::mute_solo_button;
 use crate::widgets::effect_slot::effect_slot;
 use crate::widgets::fader::fader;
@@ -50,6 +52,18 @@ const STACK_STEP: f32 = 14.0;
 const STACK_CARDS: usize = 3;
 /// Between an unfolded strip's chains and the frame around them.
 const FRAME_PADDING: f32 = 2.0;
+/// Between an unfolded group's strips and the frame around them.
+const GROUP_PADDING: f32 = 4.0;
+/// How much shorter, at each end, each card behind a folded strip is than the one before.
+const CARD_INSET: f32 = 8.0;
+const CARD_RADIUS: f32 = 8.0;
+/// The nearest card first: its fill, and how strong its border and top edge are in the color
+/// of what it stands for.
+const CARD_LOOKS: [(Color, f32, f32); STACK_CARDS] = [
+    (Color::from_rgb8(0x2A, 0x2C, 0x30), 0.6, 1.0),
+    (Color::from_rgb8(0x24, 0x26, 0x29), 0.5, 0.85),
+    (Color::from_rgb8(0x1F, 0x21, 0x23), 0.4, 0.7),
+];
 /// The shortest fader and meter the device slots and sends leave room for.
 const MIN_FADER_HEIGHT: f32 = 60.0;
 const DB_TEXT_HEIGHT: f32 = 15.0;
@@ -60,6 +74,7 @@ const BUTTONS_HEIGHT: f32 = layout::TOGGLE_SIZE;
 enum Channel {
     Track(TrackId),
     Chain(ChainId),
+    Group(GroupId),
     Master,
 }
 
@@ -68,6 +83,7 @@ impl Channel {
         match self {
             Channel::Track(track) => DeviceTarget::Track(track),
             Channel::Chain(chain) => DeviceTarget::Chain(chain),
+            Channel::Group(group) => DeviceTarget::Group(group),
             Channel::Master => DeviceTarget::Master,
         }
     }
@@ -76,6 +92,7 @@ impl Channel {
         match self {
             Channel::Track(track) => MeterKey::Track(track),
             Channel::Chain(chain) => MeterKey::Chain(chain),
+            Channel::Group(group) => MeterKey::Group(group),
             Channel::Master => MeterKey::Master,
         }
     }
@@ -98,6 +115,13 @@ impl Channel {
             },
             Channel::Chain(chain) => EditCommand::ChainSetMixer {
                 chain,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            },
+            Channel::Group(group) => EditCommand::GroupSetMixer {
+                group,
                 gain_db,
                 pan,
                 mute,
@@ -166,17 +190,51 @@ fn knob_to_send(position: f32) -> f32 {
     min + f32::midpoint(position.clamp(-1.0, 1.0), 1.0) * (max - min)
 }
 
-fn send_command(from_track: TrackId, to_bus: TrackId, gain_db: f32) -> EditCommand {
+fn send_command(from: MixerChannel, to_bus: TrackId, gain_db: f32) -> EditCommand {
     EditCommand::RoutingSetSend {
-        from_track,
+        from,
         to_bus,
         gain_db: Some(gain_db),
         pre_fader: None,
     }
 }
 
+/// The tracks of `group` whose strips follow its own: all of them when unfolded, else none.
+fn shown_tracks<'a>(
+    state: &'a ProjectState,
+    unfolded: &HashSet<DeviceTarget>,
+    group: GroupId,
+) -> &'a [TrackId] {
+    match state.groups.get(&group) {
+        Some(found) if unfolded.contains(&DeviceTarget::Group(group)) => &found.tracks,
+        _ => &[],
+    }
+}
+
+/// The colors of the cards behind the folded strip of `group`, the nearest first.
+fn group_cards(state: &ProjectState, group: GroupId) -> Vec<Color> {
+    let tracks = state
+        .groups
+        .get(&group)
+        .map(|found| found.tracks.as_slice());
+    tracks
+        .unwrap_or_default()
+        .iter()
+        .take(STACK_CARDS)
+        .map(|&track| track_color(state, track))
+        .collect()
+}
+
+/// Where a strip's signal goes, as its "Out" row shows it.
+struct Out {
+    name: String,
+    /// The track is in a group and goes to a bus instead.
+    skips_group: bool,
+}
+
 /// Everything one strip shows. `pan`, `solo` and `out` are `None` where the strip has none:
-/// the master has no pan, solo or output choice, and only a track has an output and sends.
+/// the master has no pan, solo or output choice, and only tracks and groups have an output and
+/// sends.
 struct Strip<'a> {
     channel: Channel,
     width: f32,
@@ -186,8 +244,12 @@ struct Strip<'a> {
     number: Option<usize>,
     color: Color,
     chain: &'a [DeviceId],
-    out: Option<String>,
+    out: Option<Out>,
     sends: Vec<&'a SendEdge>,
+    /// The group the dock and the inspector show, lit up.
+    selected: bool,
+    /// What a group's frame takes from the strip's height, at each end.
+    inset: f32,
     pan: Option<f32>,
     gain_db: f32,
     mute: bool,
@@ -232,25 +294,31 @@ pub fn body(app: &App) -> Element<'_, Message> {
     };
     let state = session.state();
 
-    let track_strips: Vec<Element<'_, Message>> = state
-        .track_order
+    let strips: Vec<Element<'_, Message>> = state
+        .layout
         .iter()
-        .map(|id| {
-            let strip = track_strip(app, state, *id);
-            let color = track_color(state, *id);
-            with_chains(app, state, DeviceTarget::Track(*id), color, strip)
+        .map(|item| match *item {
+            LayoutItem::Track(track) => mixed_track(app, state, track, 0.0),
+            LayoutItem::Group(group) => mixed_group(app, state, group),
         })
         .collect();
-    let has_tracks = !track_strips.is_empty();
+    let has_strips = !strips.is_empty();
 
     let mut content = row![]
-        .push(row(track_strips).spacing(STRIP_SPACING))
+        .push(row(strips).spacing(STRIP_SPACING))
         .height(Length::Fill);
-    if has_tracks {
+    if has_strips {
         content = content.push(divider());
     }
     let master = master_strip(app, state);
-    let master = with_chains(app, state, DeviceTarget::Master, theme::TEXT_MUTED, master);
+    let master = with_chains(
+        app,
+        state,
+        DeviceTarget::Master,
+        theme::TEXT_MUTED,
+        master,
+        0.0,
+    );
     content = content
         .push(master)
         .push(Space::new().width(FOOTER_OFFSET))
@@ -266,6 +334,52 @@ pub fn body(app: &App) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+/// A track's strip with the chains of its containers.
+fn mixed_track<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    id: TrackId,
+    inset: f32,
+) -> Element<'a, Message> {
+    let strip = track_strip(app, state, id, inset);
+    let color = track_color(state, id);
+    with_chains(app, state, DeviceTarget::Track(id), color, strip, inset)
+}
+
+/// A group's strip: beside its tracks' strips inside one frame when unfolded, and else over
+/// cards in their colors.
+fn mixed_group<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element<'a, Message> {
+    let strip = group_strip(app, state, id);
+    if !app.view.unfolded_strips.contains(&DeviceTarget::Group(id)) {
+        return stacked(&group_cards(state, id), STRIP_WIDTH, strip);
+    }
+    let tracks = shown_tracks(state, &app.view.unfolded_strips, id)
+        .iter()
+        .map(|&track| mixed_track(app, state, track, GROUP_PADDING));
+    container(row![strip].extend(tracks).spacing(STRIP_SPACING))
+        .padding(GROUP_PADDING)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(
+                Color {
+                    a: 0.1,
+                    ..theme::TEXT_MUTED
+                }
+                .into(),
+            ),
+            border: iced::Border {
+                color: Color {
+                    a: 0.55,
+                    ..theme::TEXT_MUTED
+                },
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 fn divider<'a>() -> Element<'a, Message> {
@@ -297,17 +411,24 @@ fn footer<'a>(has_chains: bool) -> Element<'a, Message> {
     .into()
 }
 
-fn track_strip<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
+fn track_strip<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    id: TrackId,
+    inset: f32,
+) -> Element<'a, Message> {
     let track = &state.tracks[&id];
     let out = match track.output {
-        OutputTarget::Master => "Master".to_owned(),
-        OutputTarget::Bus(bus) => state
-            .tracks
-            .get(&bus)
-            .map(|found| found.name.clone())
-            .unwrap_or_default(),
+        OutputTarget::Parent => Out {
+            name: parent_name(state, id),
+            skips_group: false,
+        },
+        OutputTarget::Bus(bus) => Out {
+            name: bus_name(state, bus),
+            skips_group: state.group_of(id).is_some(),
+        },
     };
-    let sends = sends_from(state, id);
+    let sends = sends_from(state, MixerChannel::Track(id));
     strip(
         app,
         state,
@@ -321,12 +442,56 @@ fn track_strip<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Elemen
             chain: &track.device_chain,
             out: Some(out),
             sends,
+            selected: false,
+            inset,
             pan: Some(track.pan),
             gain_db: track.gain_db,
             mute: track.mute,
             solo: Some(track.solo),
         },
     )
+}
+
+fn bus_name(state: &ProjectState, bus: TrackId) -> String {
+    let found = state.tracks.get(&bus);
+    found.map(|bus| bus.name.clone()).unwrap_or_default()
+}
+
+/// A group's strip. A press outside its controls opens its effects in the Devices tab.
+fn group_strip<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element<'a, Message> {
+    let group = &state.groups[&id];
+    let unfolded = app.view.unfolded_strips.contains(&DeviceTarget::Group(id));
+    let name = match group.output {
+        OutputTarget::Parent => "Master".to_owned(),
+        OutputTarget::Bus(bus) => bus_name(state, bus),
+    };
+    let spec = Strip {
+        channel: Channel::Group(id),
+        width: STRIP_WIDTH,
+        name: &group.name,
+        icon: Some(if unfolded {
+            Icon::FolderOpen
+        } else {
+            Icon::Folder
+        }),
+        number: None,
+        color: theme::TEXT_MUTED,
+        chain: &group.device_chain,
+        out: Some(Out {
+            name,
+            skips_group: false,
+        }),
+        sends: sends_from(state, MixerChannel::Group(id)),
+        selected: app.view.selected_group == Some(id),
+        inset: if unfolded { GROUP_PADDING } else { 0.0 },
+        pan: Some(group.pan),
+        gain_db: group.gain_db,
+        mute: group.mute,
+        solo: Some(group.solo),
+    };
+    mouse_area(strip(app, state, spec))
+        .on_press(Message::Groups(GroupMessage::Open(id)))
+        .into()
 }
 
 fn master_strip<'a>(app: &'a App, state: &'a ProjectState) -> Element<'a, Message> {
@@ -343,6 +508,8 @@ fn master_strip<'a>(app: &'a App, state: &'a ProjectState) -> Element<'a, Messag
             chain: &state.master.device_chain,
             out: None,
             sends: Vec::new(),
+            selected: false,
+            inset: 0.0,
             pan: None,
             gain_db: state.master.gain_db,
             mute: state.master.mute,
@@ -357,6 +524,7 @@ fn chain_strip<'a>(
     state: &'a ProjectState,
     id: ChainId,
     chain: &'a Chain,
+    inset: f32,
 ) -> Element<'a, Message> {
     let spec = Strip {
         channel: Channel::Chain(id),
@@ -368,6 +536,8 @@ fn chain_strip<'a>(
         chain: &chain.devices,
         out: None,
         sends: Vec::new(),
+        selected: false,
+        inset,
         pan: Some(chain.pan),
         gain_db: chain.gain_db,
         mute: chain.mute,
@@ -386,25 +556,27 @@ fn with_chains<'a>(
     target: DeviceTarget,
     color: Color,
     strip: Element<'a, Message>,
+    inset: f32,
 ) -> Element<'a, Message> {
     let children = child_chains(state, target);
     if children.is_empty() {
         return strip;
     }
     if !app.view.unfolded_strips.contains(&target) {
-        return stacked(state, &children, STRIP_WIDTH, strip);
+        return stacked(&chain_cards(state, &children), STRIP_WIDTH, strip);
     }
     let chains = shown_chains(state, &app.view.unfolded_strips, target)
         .into_iter()
         .filter_map(|id| {
             let chain = state.chains.get(&id)?;
-            let found = chain_strip(app, state, id, chain);
+            let found = chain_strip(app, state, id, chain, inset);
             let inside = DeviceTarget::Chain(id);
             let own = child_chains(state, inside);
             if own.is_empty() || app.view.unfolded_strips.contains(&inside) {
                 Some(found)
             } else {
-                Some(stacked(state, &own, CHAIN_STRIP_WIDTH, found))
+                let cards = chain_cards(state, &own);
+                Some(stacked(&cards, CHAIN_STRIP_WIDTH, found))
             }
         });
     let strips = row![strip].extend(chains).spacing(STRIP_SPACING);
@@ -422,31 +594,52 @@ fn with_chains<'a>(
         .into()
 }
 
-/// A folded strip over up to three cards in its chains' colors.
-fn stacked<'a>(
-    state: &ProjectState,
-    children: &[ChainId],
-    width: f32,
-    strip: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let count = children.len().min(STACK_CARDS);
+fn chain_cards(state: &ProjectState, chains: &[ChainId]) -> Vec<Color> {
+    chains.iter().map(|&id| chain_color(state, id)).collect()
+}
+
+/// A folded strip over a card for each of the first three `colors`.
+fn stacked<'a>(colors: &[Color], width: f32, strip: Element<'a, Message>) -> Element<'a, Message> {
+    let count = colors.len().min(STACK_CARDS);
+    if count == 0 {
+        return strip;
+    }
     let total = width + STACK_STEP * count as f32;
     // The furthest card is drawn first.
-    let cards = children[..count].iter().enumerate().rev().map(|(at, &id)| {
-        let left = STACK_STEP * (at + 1) as f32;
-        let inset = STRIP_PADDING / 2.0 * (at + 1) as f32;
-        let card = container(Space::new())
-            .width(width)
-            .height(Length::Fill)
-            .style(theme::rounded(chain_color(state, id), 4.0));
-        let placed = Padding {
-            top: inset,
-            bottom: inset,
-            left,
-            right: 0.0,
-        };
-        Element::from(container(card).padding(placed).height(Length::Fill))
-    });
+    let cards = colors[..count]
+        .iter()
+        .zip(CARD_LOOKS)
+        .enumerate()
+        .rev()
+        .map(|(at, (&color, (fill, border, edge)))| {
+            let top_edge = container(Space::new())
+                .width(Length::Fill)
+                .height(COLOR_BAR_HEIGHT)
+                .style(theme::rounded(
+                    Color { a: edge, ..color },
+                    iced::border::top(CARD_RADIUS),
+                ));
+            let card = container(top_edge)
+                .width(width)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(fill.into()),
+                    border: iced::Border {
+                        color: Color { a: border, ..color },
+                        width: 1.0,
+                        radius: CARD_RADIUS.into(),
+                    },
+                    ..container::Style::default()
+                });
+            let steps = (at + 1) as f32;
+            let placed = Padding {
+                top: CARD_INSET * steps,
+                bottom: CARD_INSET * steps,
+                left: STACK_STEP * steps,
+                right: 0.0,
+            };
+            Element::from(container(card).padding(placed).height(Length::Fill))
+        });
     // The first layer gives the stack its size, so it is an empty one as wide as the whole.
     stack![Space::new().width(total).height(Length::Fill)]
         .extend(cards)
@@ -456,7 +649,14 @@ fn stacked<'a>(
 
 fn strip<'a>(app: &'a App, state: &'a ProjectState, spec: Strip<'a>) -> Element<'a, Message> {
     let channel = spec.channel;
-    let body_height = app.dock_height() - 2.0 * STRIP_PADDING - TITLE_HEIGHT - STRIP_GAP;
+    // The selected strip is lighter, and so are the controls on it.
+    let (background, rest) = if spec.selected {
+        (theme::RAISED, theme::SELECTED_REST)
+    } else {
+        (theme::PANEL, theme::RAISED)
+    };
+    let body_height =
+        app.dock_height() - 2.0 * (STRIP_PADDING + spec.inset) - TITLE_HEIGHT - STRIP_GAP;
     // Under the slots: the pan knob, fader, dB text and buttons, with a gap above each.
     let pan_height = if spec.pan.is_some() {
         layout::KNOB_SIZE + STRIP_GAP
@@ -465,15 +665,7 @@ fn strip<'a>(app: &'a App, state: &'a ProjectState, spec: Strip<'a>) -> Element<
     };
     let below_effects =
         pan_height + MIN_FADER_HEIGHT + DB_TEXT_HEIGHT + BUTTONS_HEIGHT + 3.0 * STRIP_GAP;
-    let effects = effects(
-        app,
-        state,
-        channel,
-        spec.chain,
-        spec.out,
-        &spec.sends,
-        spec.width,
-    );
+    let effects = effects(app, state, &spec, rest);
     let hidden = Scrollbar::new().width(0).scroller_width(0);
     let effects = container(scrollable(effects).direction(Direction::Vertical(hidden)))
         .max_height(body_height - below_effects);
@@ -484,7 +676,7 @@ fn strip<'a>(app: &'a App, state: &'a ProjectState, spec: Strip<'a>) -> Element<
         .height(body_height);
 
     if let Some(pan) = spec.pan {
-        content = content.push(pan_knob(channel, pan));
+        content = content.push(pan_knob(channel, pan, rest));
     }
 
     let levels = app
@@ -510,7 +702,7 @@ fn strip<'a>(app: &'a App, state: &'a ProjectState, spec: Strip<'a>) -> Element<
                 .size(theme::LABEL_SIZE)
                 .font(theme::BODY_FONT),
         )
-        .push(buttons(channel, spec.mute, spec.solo));
+        .push(buttons(channel, spec.mute, spec.solo, rest));
 
     let hidden_scrollbar = Scrollbar::new().width(0).scroller_width(0);
     let below_title = scrollable(content)
@@ -522,7 +714,7 @@ fn strip<'a>(app: &'a App, state: &'a ProjectState, spec: Strip<'a>) -> Element<
         .width(spec.width)
         .height(Length::Fill)
         .padding(STRIP_PADDING)
-        .style(theme::zone(theme::PANEL));
+        .style(theme::zone(background));
     // The colour bar is drawn over the strip's padding, not inside it.
     let color_bar = container(Space::new())
         .width(Length::Fill)
@@ -538,12 +730,13 @@ fn volume_label(channel: Channel) -> String {
     match channel {
         Channel::Track(_) => "Track volume".to_owned(),
         Channel::Chain(_) => "Chain volume".to_owned(),
+        Channel::Group(_) => "Group volume".to_owned(),
         Channel::Master => "Master volume".to_owned(),
     }
 }
 
-/// The strip's icon or number and its name. One with chains has the arrow that unfolds them
-/// ahead of it, and while folded says how many there are.
+/// The strip's icon or number and its name. One with chains, or a group with tracks, has the
+/// arrow that unfolds them ahead of it, and while folded says how many there are.
 fn title<'a>(
     app: &App,
     state: &ProjectState,
@@ -553,7 +746,15 @@ fn title<'a>(
     name: &'a str,
 ) -> Element<'a, Message> {
     let target = channel.target();
-    let count = child_chains(state, target).len();
+    let count = match channel {
+        Channel::Group(group) => state
+            .groups
+            .get(&group)
+            .map_or(0, |found| found.tracks.len()),
+        Channel::Track(_) | Channel::Chain(_) | Channel::Master => {
+            child_chains(state, target).len()
+        }
+    };
     let unfolded = app.view.unfolded_strips.contains(&target);
     let arrow = (count > 0).then(|| {
         let glyph = if unfolded {
@@ -584,12 +785,10 @@ fn title<'a>(
 fn effects<'a>(
     app: &'a App,
     state: &'a ProjectState,
-    channel: Channel,
-    chain: &'a [DeviceId],
-    out: Option<String>,
-    sends: &[&SendEdge],
-    width: f32,
+    spec: &Strip<'a>,
+    rest: Color,
 ) -> Element<'a, Message> {
+    let (channel, chain, width) = (spec.channel, spec.chain, spec.width);
     let mut block = column![].spacing(SLOT_GAP).width(Length::Fill);
     if matches!(channel, Channel::Chain(_)) {
         let count = theme::small(chain.len().to_string());
@@ -611,6 +810,7 @@ fn effects<'a>(
                 app.view.selected_device == Some(id),
                 width - 2.0 * STRIP_PADDING,
                 slot_edge(state, device, channel.target()),
+                rest,
                 Message::Dock(DockMessage::ShowDevice {
                     target: channel.target(),
                     device: id,
@@ -621,12 +821,18 @@ fn effects<'a>(
     if !slots.is_empty() {
         block = block.push(column(slots).spacing(SLOT_GAP));
     }
-    if let Some(out) = out {
+    if let Some(out) = &spec.out {
+        let color = if out.skips_group {
+            theme::AMBER
+        } else {
+            theme::TEXT
+        };
         block = block.push(
             row![
                 theme::label("Out"),
                 Space::new().width(Length::Fill),
-                text(out)
+                text(out.name.clone())
+                    .color(color)
                     .size(theme::LABEL_SIZE)
                     .font(theme::BODY_FONT)
                     .wrapping(text::Wrapping::None),
@@ -635,9 +841,12 @@ fn effects<'a>(
             .align_y(Alignment::Center),
         );
     }
-    if !sends.is_empty() {
-        let rows: Vec<Element<'a, Message>> =
-            sends.iter().map(|send| send_row(state, send)).collect();
+    if !spec.sends.is_empty() {
+        let rows: Vec<Element<'a, Message>> = spec
+            .sends
+            .iter()
+            .map(|send| send_row(state, send, rest))
+            .collect();
         block = block.push(column(rows));
     }
     block.into()
@@ -645,7 +854,7 @@ fn effects<'a>(
 
 /// One send: the bus it goes to, its gain, and a knob that turns the gain. A drag is one undo
 /// step and a double-click resets the send to 0 dB, as on the inspector's slider.
-fn send_row<'a>(state: &ProjectState, send: &SendEdge) -> Element<'a, Message> {
+fn send_row<'a>(state: &ProjectState, send: &SendEdge, rest: Color) -> Element<'a, Message> {
     let target = state
         .tracks
         .get(&send.to_bus)
@@ -666,18 +875,18 @@ fn send_row<'a>(state: &ProjectState, send: &SendEdge) -> Element<'a, Message> {
             .font(theme::BODY_FONT),
     );
 
-    let (from_track, to_bus) = (send.from_track, send.to_bus);
+    let (from, to_bus) = (send.from, send.to_bus);
     let gain_knob = knob(
         send_to_knob(send.gain_db),
-        theme::RAISED,
+        rest,
         move |position| {
             Message::DragEdit(
                 "Change send".to_owned(),
-                send_command(from_track, to_bus, knob_to_send(position)),
+                send_command(from, to_bus, knob_to_send(position)),
             )
         },
         Message::EndGesture,
-        Message::Edit(send_command(from_track, to_bus, 0.0)),
+        Message::Edit(send_command(from, to_bus, 0.0)),
     );
     row![name, readout, gain_knob,]
         .spacing(4)
@@ -686,26 +895,32 @@ fn send_row<'a>(state: &ProjectState, send: &SendEdge) -> Element<'a, Message> {
         .into()
 }
 
-fn pan_knob<'a>(channel: Channel, pan: f32) -> Element<'a, Message> {
+fn pan_knob<'a>(channel: Channel, pan: f32, rest: Color) -> Element<'a, Message> {
     let label = match channel {
         Channel::Chain(_) => "Chain pan",
+        Channel::Group(_) => "Group pan",
         Channel::Track(_) | Channel::Master => "Track pan",
     };
     knob(
         pan,
-        theme::RAISED,
+        rest,
         move |value| Message::DragEdit(label.to_owned(), channel.pan_command(value)),
         Message::EndGesture,
         Message::Edit(channel.pan_command(0.0)),
     )
 }
 
-fn buttons<'a>(channel: Channel, mute: bool, solo: Option<bool>) -> Element<'a, Message> {
+fn buttons<'a>(
+    channel: Channel,
+    mute: bool,
+    solo: Option<bool>,
+    rest: Color,
+) -> Element<'a, Message> {
     let mute_button = mute_solo_button(
         "M",
         mute,
         theme::MUTE,
-        theme::RAISED,
+        rest,
         Message::Edit(channel.mute_command(!mute)),
     );
     let mut buttons = row![mute_button].spacing(BUTTON_GAP);
@@ -714,7 +929,7 @@ fn buttons<'a>(channel: Channel, mute: bool, solo: Option<bool>) -> Element<'a, 
             "S",
             solo,
             theme::CYCLE,
-            theme::RAISED,
+            rest,
             Message::Edit(channel.solo_command(!solo)),
         ));
     }
@@ -768,9 +983,9 @@ mod tests {
         let (from, to) = (TrackId::new(1), TrackId::new(2));
 
         assert_eq!(
-            send_command(from, to, -6.0),
+            send_command(MixerChannel::Track(from), to, -6.0),
             EditCommand::RoutingSetSend {
-                from_track: from,
+                from: MixerChannel::Track(from),
                 to_bus: to,
                 gain_db: Some(-6.0),
                 pre_fader: None,
@@ -829,5 +1044,71 @@ mod tests {
         let state = app.session.as_ref().unwrap().state();
         assert_eq!(Some(part), state.chains[&second].part);
         assert!(state.devices.contains_key(&nested));
+    }
+
+    #[test]
+    fn a_folded_group_has_cards_for_up_to_three_tracks_and_an_unfolded_one_their_strips() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        for count in [0, 1, 3, 8] {
+            let tracks: Vec<TrackId> = (0..count)
+                .map(|_| {
+                    let command = EditCommand::TrackAdd {
+                        name: "Part".to_owned(),
+                        output: OutputTarget::Parent,
+                        kind: daw_model::TrackKind::Audio,
+                    };
+                    TrackId::new(edit(&mut app, command).unwrap())
+                })
+                .collect();
+            let command = EditCommand::GroupAdd {
+                name: None,
+                tracks: tracks.clone(),
+            };
+            let group = GroupId::new(edit(&mut app, command).unwrap());
+            let target = DeviceTarget::Group(group);
+            let state = app.session.as_ref().unwrap().state();
+
+            let colors: Vec<Color> = tracks.iter().map(|&id| track_color(state, id)).collect();
+            assert_eq!(group_cards(state, group), colors[..count.min(3)], "{count}");
+            assert!(shown_tracks(state, &app.view.unfolded_strips, group).is_empty());
+
+            drop(app.update(Message::Dock(DockMessage::ToggleStrip(target))));
+            let state = app.session.as_ref().unwrap().state();
+            assert_eq!(
+                shown_tracks(state, &app.view.unfolded_strips, group),
+                tracks
+            );
+            drop(app.update(Message::Dock(DockMessage::Tab(DockTab::Mixer))));
+            drop(app.view());
+        }
+    }
+
+    #[test]
+    fn chains_unfold_inside_a_group_and_a_press_on_the_group_opens_its_effects() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _) = wrap(&mut app);
+        add_chain(&mut app, container, "Lead", None, None);
+        let track = app.view.selected_track.unwrap();
+        let command = EditCommand::GroupAdd {
+            name: None,
+            tracks: vec![track],
+        };
+        let group = GroupId::new(edit(&mut app, command).unwrap());
+
+        drop(app.update(Message::Dock(DockMessage::Tab(DockTab::Mixer))));
+        for target in [DeviceTarget::Group(group), DeviceTarget::Track(track)] {
+            drop(app.update(Message::Dock(DockMessage::ToggleStrip(target))));
+            drop(app.view());
+        }
+        let state = app.session.as_ref().unwrap().state();
+        let chains = shown_chains(state, &app.view.unfolded_strips, DeviceTarget::Track(track));
+        assert_eq!(chains.len(), 2);
+
+        drop(app.update(Message::Groups(GroupMessage::Open(group))));
+        assert_eq!(app.view.dock_tab, DockTab::Devices);
+        assert_eq!(app.view.dock_target, Some(DeviceTarget::Group(group)));
+        assert_eq!(app.view.selected_group, Some(group));
     }
 }
