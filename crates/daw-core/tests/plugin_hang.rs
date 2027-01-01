@@ -39,9 +39,12 @@ fn save_gives_up_on_a_hung_plugin_and_does_not_wait_twice(plugins: &'static Test
         "{events:?}"
     );
 
+    // Waiting again would take the 5 s capture deadline. The limit is close under that, since
+    // the time also covers writing the file, which can be slow on a CI machine.
     let started = Instant::now();
     setup.session.save().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
 }
 
 both_formats!(save_gives_up_on_a_hung_plugin_and_does_not_wait_twice,);

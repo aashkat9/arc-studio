@@ -17,3 +17,5 @@ cargo clippy --target x86_64-pc-windows-msvc -p <crate> --all-targets --locked -
 ```
 
 `daw-core`, `daw-cli` and `daw-gui` cannot be checked this way, because SQLite does not cross-compile here. In those, check every `#[cfg]` you touch by reading both sides, and tell the user Windows was not checked. Tests only run on Windows in CI: a test must not depend on timing, path separators or file locking behaving as on Linux.
+
+A test that checks something did not wait for a timeout sets its limit close under that timeout, not at how fast it runs here, and prints the time it measured.
