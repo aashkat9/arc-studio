@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add a track in a wider card: filter instruments by Built in or Plugins, and start with **Layered instruments** to stack several on the same notes, as one undo step.
+- Hover between two device cards to add an effect there, or use **Add Effect After…** in a card's menu.
+- The effect plugin list has kinds, vendors and Up, Down and Enter.
+- An effect container is framed around its chains, or shows as a **Signal split**. A folded container shows as a stack of its chains.
+- Several instruments show as an **Instrument rack** that looks unlike a single instrument, as rows or as mixer strips, and **+ Layer** beside a single instrument layers a second one.
+
 ## 0.4.0
 
 - Projects from 0.3.0 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 15).arc`.

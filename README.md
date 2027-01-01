@@ -27,7 +27,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 - Sub-tracks: fold out extra rows under a track, each with its own mute and solo, that play through the track's devices. One menu entry moves overlapping clips onto rows of their own.
 - Record from the sound card with input monitoring.
 - Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with layered instruments or parallel effects unfolds into a strip for each chain.
-- Layer instruments and run effects in parallel with containers, which open in the device row, fold away, nest, and take effects dragged between their chains.
+- Layer instruments and run effects in parallel with containers, which open in the device row, fold into a stack, nest, and take effects dragged between their chains. Show parallel effects as a signal split, and layered instruments as a rack or as mixer strips. Hover between two cards to add an effect there, or start a track with several instruments already layered.
 - Two kinds of device. Every instrument track has one generator, which you can swap or layer with others in a container, and any track or the master takes effects.
 - Generators: Basic Synth, a two-oscillator polyphonic instrument, a Drum Kit with sixteen pads to a bank that plays one sound per note, with velocity layers, start, length, decay and gate (load a kit on its card, or drag kits and single sounds from the library), or an installed instrument plugin, picked from a searchable list. Effects: gain and parametric EQ.
 - A resizable bottom dock with the device chain, the editor and the mixer.
