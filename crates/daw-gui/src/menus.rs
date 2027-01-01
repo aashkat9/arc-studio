@@ -1,6 +1,7 @@
 //! The menu bar as data: what each menu holds, which items are enabled, and what they send.
 //! Drawing lives in `menu_bar.rs`; nothing here knows about iced widgets.
 
+use crate::dock::InsertAt;
 use crate::groups::GroupMessage;
 use crate::track_style::parent_choice;
 use daw_core::{routing_targets, sends_from};
@@ -790,7 +791,10 @@ fn device_entries(app: Option<&App>) -> Vec<Entry> {
     let gain = StockDevice::Gain(GainParams::default());
     let eq = StockDevice::ParametricEq(ParametricEqParams::default());
     let add = |label: &str, target: Option<DeviceTarget>, device: StockDevice| {
-        let message = target.map(|target| Message::Dock(DockMessage::AddDevice { target, device }));
+        let message = target.map(|target| {
+            let at = target.into();
+            Message::Dock(DockMessage::AddDevice { at, device })
+        });
         item(label, message)
     };
     // The chain of the selected device, or else the track's or the master's.
@@ -933,7 +937,15 @@ fn card_entries(app: &App, device: DeviceId) -> Vec<Entry> {
     if is_container {
         entries.extend([fold, unwrap]);
     }
+    let after = selected_device_slot(app).map(|slot| {
+        let at = InsertAt {
+            target: slot.owner,
+            index: Some(slot.index + 1),
+        };
+        Message::Dock(DockMessage::SlotMenu(at))
+    });
     entries.extend([
+        Entry::Item(item("Add Effect After\u{2026}", after)),
         rename,
         Entry::Item(item("Move Earlier", step(-1))),
         Entry::Item(item("Move Later", step(1))),
@@ -1006,19 +1018,18 @@ fn chain_entries(app: &App, chain: ChainId) -> Vec<Entry> {
     entries
 }
 
-/// What the + at the end of an open chain adds.
-fn add_to_entries(chain: ChainId) -> Vec<Entry> {
-    let target = DeviceTarget::Chain(chain);
+/// What a + in the row of cards adds.
+fn add_to_entries(at: InsertAt) -> Vec<Entry> {
     let dock = |label: &str, message| Entry::Item(item(label, Some(Message::Dock(message))));
-    let add = |label, device| dock(label, DockMessage::AddDevice { target, device });
+    let add = |label, device| dock(label, DockMessage::AddDevice { at, device });
     vec![
         add("Add Gain", StockDevice::Gain(GainParams::default())),
         add(
             "Add Parametric EQ",
             StockDevice::ParametricEq(ParametricEqParams::default()),
         ),
-        dock("Add Plugin\u{2026}", DockMessage::OpenPluginBrowser(target)),
-        dock("Add Effect Container", DockMessage::AddContainer(target)),
+        dock("Add Plugin\u{2026}", DockMessage::OpenPluginBrowser(at)),
+        dock("Add Effect Container", DockMessage::AddContainer(at)),
     ]
 }
 
@@ -1026,7 +1037,7 @@ pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
     match subject {
         MenuSubject::Device(device) => return card_entries(app, device),
         MenuSubject::Chain(chain) => return chain_entries(app, chain),
-        MenuSubject::AddTo(chain) => return add_to_entries(chain),
+        MenuSubject::AddTo(at) => return add_to_entries(at),
         MenuSubject::Track(track) => {
             return app.session.as_ref().map_or_else(Vec::new, |session| {
                 track_header_entries(session.state(), track, app.view.selected_tracks.len())

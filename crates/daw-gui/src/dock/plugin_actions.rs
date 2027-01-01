@@ -48,12 +48,12 @@ impl App {
     }
 
     pub(super) fn choose_plugin(&mut self, format: PluginFormat, plugin_id: &str) {
-        let Some(PluginPopup::Browser { target, .. }) = self.view.plugin_popup else {
+        let Some(PluginPopup::Browser { at, .. }) = self.view.plugin_popup else {
             return;
         };
         let Some(command) = self
             .plugin_info(format, plugin_id)
-            .map(|plugin| insert_effect(target, plugin))
+            .map(|plugin| insert_effect(at, plugin))
         else {
             return;
         };

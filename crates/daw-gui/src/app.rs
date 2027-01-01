@@ -3857,7 +3857,7 @@ pub(crate) mod tests {
         send(
             app,
             Message::Dock(DockMessage::AddDevice {
-                target: DeviceTarget::Track(track),
+                at: DeviceTarget::Track(track).into(),
                 device: StockDevice::Gain(Default::default()),
             }),
         );

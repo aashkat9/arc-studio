@@ -1,6 +1,7 @@
 //! What the dock does to the project and to the view: choosing what it shows, adding,
 //! selecting, moving and reordering devices, and dragging EQ nodes.
 
+use super::InsertAt;
 use daw_model::{
     ChainId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, ParamId,
     ProjectState, RuntimeAction, StockDevice, TrackId,
@@ -246,11 +247,11 @@ impl App {
                 }
                 self.select_device(device);
             }
-            DockMessage::AddDevice { target, device } => self.add_device(target, device),
+            DockMessage::AddDevice { at, device } => self.add_device(at, device),
             DockMessage::ToggleBypassSelected => self.toggle_selected_bypass(),
-            DockMessage::OpenPluginBrowser(target) => {
+            DockMessage::OpenPluginBrowser(at) => {
                 return self.open_plugin_popup(PluginPopup::Browser {
-                    target,
+                    at,
                     search: String::new(),
                 });
             }
@@ -311,7 +312,7 @@ impl App {
                     return self.open_picker(track, PickerPurpose::LayerIn(container));
                 }
             }
-            DockMessage::SlotMenu(chain) => self.open_slot_menu(chain),
+            DockMessage::SlotMenu(at) => self.open_slot_menu(at),
             DockMessage::MoveChain { chain, by } => self.move_chain(chain, by),
             DockMessage::RemoveChain(chain) => {
                 self.release_piano_roll();
@@ -389,7 +390,7 @@ impl App {
             DockMessage::DeleteSelected => self.delete_selected_devices(),
             DockMessage::GroupSelected => self.group_selected_devices(),
             DockMessage::InsertContainer => self.insert_container(),
-            DockMessage::AddContainer(target) => self.add_container(target, None),
+            DockMessage::AddContainer(at) => self.add_container(at),
             DockMessage::UnwrapSelected => self.unwrap_selected_container(),
             DockMessage::AddInstrument(track) => {
                 return self.open_picker(track, PickerPurpose::Add);
@@ -621,11 +622,11 @@ impl App {
         }
     }
 
-    /// Adds `device` at the end of `target`'s chain and shows and selects it.
-    fn add_device(&mut self, target: DeviceTarget, device: StockDevice) {
+    /// Adds `device` to a chain and shows and selects it.
+    fn add_device(&mut self, InsertAt { target, index }: InsertAt, device: StockDevice) {
         let applied = self.apply_edit(EditCommand::DeviceInsert {
             target,
-            index: None,
+            index,
             name: None,
             device: DeviceKind::Stock(device),
         });
@@ -749,16 +750,17 @@ impl App {
         }
     }
 
-    fn open_slot_menu(&mut self, chain: ChainId) {
-        let slot = self.device_row().and_then(|row| {
-            row.items
-                .iter()
-                .copied()
-                .find(|placed| placed.item == Item::Slot(chain))
+    fn open_slot_menu(&mut self, at: InsertAt) {
+        let placed = self.device_row().and_then(|row| {
+            row.items.iter().copied().find(|placed| match placed.item {
+                Item::Gap { owner, index } => owner == at.target && Some(index) == at.index,
+                Item::Slot(chain) => at.index.is_none() && at.target == DeviceTarget::Chain(chain),
+                Item::Card { .. } => false,
+            })
         });
-        if let Some(slot) = slot {
-            let at = self.under_header_at(slot.left);
-            self.open_context_menu(MenuSubject::AddTo(chain), at);
+        if let Some(placed) = placed {
+            let point = self.under_header_at(placed.left);
+            self.open_context_menu(MenuSubject::AddTo(at), point);
         }
     }
 
@@ -874,11 +876,12 @@ impl App {
             .zip(last)
             .and_then(|(chain, last)| chain.iter().position(|id| *id == last));
         if let Some(index) = index {
-            self.add_container(target, Some(index + 1));
+            let index = Some(index + 1);
+            self.add_container(InsertAt { target, index });
         }
     }
 
-    fn add_container(&mut self, target: DeviceTarget, index: Option<usize>) {
+    fn add_container(&mut self, InsertAt { target, index }: InsertAt) {
         let applied = self.apply_edit(EditCommand::ContainerAdd {
             target,
             index,
@@ -1102,7 +1105,7 @@ mod card_tests {
             send(
                 &mut app,
                 DockMessage::AddDevice {
-                    target,
+                    at: target.into(),
                     device: StockDevice::Gain(GainParams::default()),
                 },
             );
@@ -1207,6 +1210,7 @@ mod card_tests {
                 "Bypass",
                 "Group into Container",
                 "Insert Effect Container",
+                "Add Effect After\u{2026}",
                 "Rename\u{2026}",
                 "Move Later",
                 "Delete Device"
@@ -1267,6 +1271,47 @@ mod card_tests {
         instrument: DeviceId,
         first: DeviceId,
         second: DeviceId,
+    }
+
+    #[test]
+    fn an_effect_goes_in_at_the_gap_it_was_added_from() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        let gain = StockDevice::Gain(GainParams::default());
+        let add = |app: &mut App, index| {
+            let at = InsertAt {
+                target: master,
+                index,
+            };
+            send(
+                app,
+                DockMessage::AddDevice {
+                    at,
+                    device: gain.clone(),
+                },
+            );
+        };
+        add(&mut app, None);
+        add(&mut app, None);
+        let [first, last] = devices(&app, master)[..] else {
+            panic!("two effects");
+        };
+        let middle = InsertAt {
+            target: master,
+            index: Some(1),
+        };
+
+        add(&mut app, middle.index);
+        let stock = devices(&app, master);
+        assert_eq!((stock[0], stock[2]), (first, last));
+
+        send(&mut app, DockMessage::AddContainer(middle));
+        let with_container = devices(&app, master);
+        let container = &state(&app).devices[&with_container[1]];
+        assert!(matches!(container.kind, DeviceKind::Container(_)));
+        assert_eq!(with_container.len(), 4);
     }
 
     fn rig() -> Rig {
@@ -1385,14 +1430,14 @@ mod card_tests {
         send(
             &mut app,
             DockMessage::AddDevice {
-                target: inside,
+                at: inside.into(),
                 device: StockDevice::Gain(GainParams::default()),
             },
         );
         send(
             &mut app,
             DockMessage::AddDevice {
-                target: inside,
+                at: inside.into(),
                 device: StockDevice::Gain(GainParams::default()),
             },
         );

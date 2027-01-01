@@ -19,10 +19,13 @@ const DIVIDER_HEIGHT: f32 = 1.0;
 /// `target` is the chain the new device goes to; without one the buttons are disabled.
 pub fn view<'a>(target: Option<DeviceTarget>, height: f32) -> Element<'a, Message> {
     let add = |icon, label, device| {
-        let message = target.map(|target| Message::Dock(DockMessage::AddDevice { target, device }));
+        let message = target.map(|target| {
+            let at = target.into();
+            Message::Dock(DockMessage::AddDevice { at, device })
+        });
         tile(icon, label, message)
     };
-    let browse = target.map(|target| Message::Dock(DockMessage::OpenPluginBrowser(target)));
+    let browse = target.map(|target| Message::Dock(DockMessage::OpenPluginBrowser(target.into())));
     let plugins = button(center(theme::body("Plugins\u{2026}")))
         .width(Length::Fill)
         .height(layout::CARD_BUTTON_HEIGHT)
@@ -51,7 +54,9 @@ pub fn view<'a>(target: Option<DeviceTarget>, height: f32) -> Element<'a, Messag
         plugins,
         divider,
         heading("STRUCTURE", theme::TEXT_MUTED),
-        container_button(target.map(|target| Message::Dock(DockMessage::AddContainer(target)))),
+        container_button(
+            target.map(|target| Message::Dock(DockMessage::AddContainer(target.into())))
+        ),
     ]
     .spacing(GAP);
     container(content)

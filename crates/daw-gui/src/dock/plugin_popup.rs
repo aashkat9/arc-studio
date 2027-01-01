@@ -2,8 +2,8 @@
 //! parameter to a card. One pop-up is open at a time, over the middle of the window.
 
 use daw_model::{
-    DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice,
-    MAX_PINNED_PARAMS, ParamId, PluginCatalog, PluginInfo, PluginParamInfo,
+    DeviceCategory, DeviceId, DeviceKind, EditCommand, ExternalDevice, MAX_PINNED_PARAMS, ParamId,
+    PluginCatalog, PluginInfo, PluginParamInfo,
 };
 use iced::widget::{
     self, Space, button, center, column, container, mouse_area, opaque, row, scrollable, stack,
@@ -15,8 +15,8 @@ use crate::app::{App, Message};
 use crate::instruments::bridge_tag;
 use crate::theme::{self, Icon};
 
-use super::DockMessage;
 use super::external_card::clipped;
+use super::{DockMessage, InsertAt};
 
 const WIDTH: f32 = 360.0;
 const HEIGHT: f32 = 420.0;
@@ -27,9 +27,9 @@ const MAX_ROWS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginPopup {
-    /// Adds an effect to the end of this chain.
+    /// Adds an effect to a chain.
     Browser {
-        target: DeviceTarget,
+        at: InsertAt,
         search: String,
     },
     Pins {
@@ -60,11 +60,11 @@ pub(crate) fn matches(haystack: &str, search: &str) -> bool {
 }
 
 /// The edit that puts `plugin` at the end of `target`'s chain.
-pub(crate) fn insert_effect(target: DeviceTarget, plugin: &PluginInfo) -> EditCommand {
+pub(crate) fn insert_effect(at: InsertAt, plugin: &PluginInfo) -> EditCommand {
     let device = ExternalDevice::new(plugin, DeviceCategory::Effect);
     EditCommand::DeviceInsert {
-        target,
-        index: None,
+        target: at.target,
+        index: at.index,
         name: None,
         device: DeviceKind::External(device),
     }
@@ -299,6 +299,8 @@ fn pins<'a>(app: &'a App, device: DeviceId, search: &'a str) -> Option<Element<'
 
 #[cfg(test)]
 mod tests {
+    use daw_model::DeviceTarget;
+
     use super::*;
     use crate::instruments::tests::{catalog, plugin};
 
@@ -346,7 +348,8 @@ mod tests {
     #[test]
     fn a_plugin_that_is_both_goes_in_as_an_effect() {
         let both = plugin("Hybrid", "Acme", "both");
-        let EditCommand::DeviceInsert { device, .. } = insert_effect(DeviceTarget::Master, &both)
+        let EditCommand::DeviceInsert { device, .. } =
+            insert_effect(DeviceTarget::Master.into(), &both)
         else {
             panic!("not an edit that adds a device");
         };

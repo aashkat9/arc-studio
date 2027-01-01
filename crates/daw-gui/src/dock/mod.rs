@@ -61,6 +61,22 @@ pub enum DockTab {
     Mixer,
 }
 
+/// Where a new device goes: a chain, and the place in it. Without a place, at its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsertAt {
+    pub target: DeviceTarget,
+    pub index: Option<usize>,
+}
+
+impl From<DeviceTarget> for InsertAt {
+    fn from(target: DeviceTarget) -> Self {
+        Self {
+            target,
+            index: None,
+        }
+    }
+}
+
 /// Everything the dock sends that is not an edit command.
 #[derive(Debug, Clone)]
 pub enum DockMessage {
@@ -74,11 +90,11 @@ pub enum DockMessage {
         device: DeviceId,
     },
     AddDevice {
-        target: DeviceTarget,
+        at: InsertAt,
         device: StockDevice,
     },
     ToggleBypassSelected,
-    OpenPluginBrowser(DeviceTarget),
+    OpenPluginBrowser(InsertAt),
     OpenPinList(DeviceId),
     SearchPlugins(String),
     /// A row of the plugin browser, by plugin ID.
@@ -180,8 +196,8 @@ pub enum DockMessage {
     AddChain(DeviceId),
     /// Opens the picker that adds a layer to a nested instrument container.
     AddLayer(DeviceId),
-    /// The + at the end of an open chain: what it can add.
-    SlotMenu(ChainId),
+    /// A + in the row of cards: what it can add there.
+    SlotMenu(InsertAt),
     /// Moves a chain up (-1) or down (1) in its container.
     MoveChain {
         chain: ChainId,
@@ -205,7 +221,7 @@ pub enum DockMessage {
     /// Adds an empty effect container after the selected effects.
     InsertContainer,
     /// Adds an empty effect container at the end of a chain.
-    AddContainer(DeviceTarget),
+    AddContainer(InsertAt),
     /// Puts the devices of the selected container's only chain in its place.
     UnwrapSelected,
     /// Opens the picker that adds an instrument to a track.
@@ -650,7 +666,9 @@ fn add_slot<'a>(chain: ChainId, width: f32, height: f32) -> Element<'a, Message>
         .height(height)
         .padding(0)
         .style(theme::flat_button(false))
-        .on_press(Message::Dock(DockMessage::SlotMenu(chain)))
+        .on_press(Message::Dock(DockMessage::SlotMenu(
+            DeviceTarget::Chain(chain).into(),
+        )))
         .into()
 }
 
