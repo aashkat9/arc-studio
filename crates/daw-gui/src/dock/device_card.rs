@@ -20,7 +20,7 @@ use crate::widgets::meter::level_meter;
 use super::external_card::clipped;
 use super::{
     DockMessage, card_width, container_card, drum_card, eq_card, external_card, gain_card,
-    rename_device_id, selected_devices, split_view, stack_card, synth_card,
+    instrument_rack, rename_device_id, selected_devices, split_view, stack_card, synth_card,
 };
 
 /// Around a button in the header, the same on all four sides.
@@ -57,6 +57,12 @@ pub fn view<'a>(
     };
     let full_height = layout::card_height(app.dock_height());
     let height = full_height - stacked.map_or(0.0, stack_card::depth);
+    // A container of instruments, which is drawn outlined.
+    let rack = match &device.kind {
+        DeviceKind::Container(found) if found.category == DeviceCategory::Generator => Some(found),
+        _ => None,
+    };
+    let mixer = app.is_mixer(device);
     // The header and footer stay while the controls between them scroll in a short dock.
     let room = height - layout::CARD_HEADER_HEIGHT;
     let body_height = match &device.kind {
@@ -65,6 +71,8 @@ pub fn view<'a>(
         // As tall as what it shows, so there is no empty space to scroll through.
         DeviceKind::External(_) | DeviceKind::Container(_) => room,
     };
+    // Mixer strips take the card's height, as stock controls do.
+    let strip_height = room.max(layout::MIN_CARD_BODY_HEIGHT);
     let controls = match &device.kind {
         DeviceKind::Stock(stock) => match stock {
             StockDevice::Gain(params) => gain_card::body(device, params),
@@ -106,15 +114,24 @@ pub fn view<'a>(
         DeviceKind::Container(found) if app.is_split(device) => {
             split_view::body(app, state, device.id, found)
         }
+        DeviceKind::Container(found) if mixer => {
+            instrument_rack::strips(app, state, device.id, found, accent)
+        }
+        DeviceKind::Container(found) if rack.is_some() => {
+            instrument_rack::rows(app, state, device.id, found)
+        }
         DeviceKind::Container(found) => container_card::body(app, state, device.id, found),
     };
     let (scrolled_height, footer) = match &device.kind {
         DeviceKind::Stock(_) => (Length::Fixed(body_height), None),
-        DeviceKind::Container(found) => (
+        DeviceKind::Container(_) if mixer => (Length::Fixed(strip_height), None),
+        DeviceKind::Container(_) => (
             Length::Shrink,
             // A split has its "+ Chain" under the boxes.
-            (!app.is_split(device) && stacked.is_none())
-                .then(|| container_card::footer(state, device.id, found)),
+            (!app.is_split(device) && stacked.is_none()).then(|| match rack {
+                Some(_) => instrument_rack::footer(state, device.id, accent),
+                None => container_card::footer(device.id),
+            }),
         ),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
@@ -147,6 +164,11 @@ pub fn view<'a>(
     };
     let mut radius = iced::border::Radius::from(layout::CARD_RADIUS);
     let (content, fill) = match device.category() {
+        DeviceCategory::Generator if rack.is_some() => {
+            let header = rack_header(app, device, accent);
+            let content: Element<'a, Message> = column![header, controls].into();
+            (content, theme::CANVAS)
+        }
         // The card is the header's color, and the dark body sits on it, in from the left.
         DeviceCategory::Generator => {
             // Rounded more than the body over it, or its color shows around that corner.
@@ -172,7 +194,14 @@ pub fn view<'a>(
     let card = container::<Message, Theme, Renderer>(content)
         .width(width)
         .height(height)
-        .style(theme::rounded(fill, radius));
+        .style(move |theme| {
+            let mut style = theme::rounded(fill, radius)(theme);
+            if rack.is_some() {
+                style.border.color = accent;
+                style.border.width = 1.0;
+            }
+            style
+        });
 
     // Pressing anywhere that is not a control selects the card.
     let card = mouse_area(card).on_press(Message::Dock(DockMessage::SelectDevice(device.id)));
@@ -287,17 +316,6 @@ fn generator_header<'a>(
     accent: Color,
 ) -> Element<'a, Message> {
     let (background, ink) = generator_colors(device, accent);
-    if matches!(device.kind, DeviceKind::Container(_)) {
-        let content = row![
-            power_button(device, theme::TEXT_ON_COLOR),
-            theme::icon(Icon::Boxes).color(ink),
-            name(app, device, ink, None),
-            container_meter(app, device),
-            fold_button(app, device, ink),
-            menu_button(device, ink),
-        ];
-        return generator_bar(content, background);
-    }
     let tag = container(theme::small("Generator").color(ink))
         .padding([1, 7])
         .style(theme::rounded(
@@ -329,6 +347,22 @@ fn generator_header<'a>(
         change,
     ];
     generator_bar(content, background)
+}
+
+/// The header of an instrument rack: no fill, its words in the track's color.
+fn rack_header<'a>(
+    app: &'a App,
+    device: &'a DeviceInstance,
+    accent: Color,
+) -> Element<'a, Message> {
+    let content = row![
+        power_button(device, theme::CANVAS),
+        fold_button(app, device, accent),
+        name(app, device, accent, None),
+        container_meter(app, device),
+        menu_button(device, theme::TEXT),
+    ];
+    generator_bar(content, theme::CANVAS)
 }
 
 /// The header of a generator's card around `content`.
@@ -478,8 +512,14 @@ fn name<'a>(
     area.into()
 }
 
-/// The device's name, and for an open effect container the chain shown beside it.
+/// The device's name, and for an open effect container the chain shown beside it, or for a
+/// rack how many instruments it holds.
 fn breadcrumb(app: &App, device: &DeviceInstance) -> String {
+    if let DeviceKind::Container(found) = &device.kind
+        && found.category == DeviceCategory::Generator
+    {
+        return format!("{} \u{b7} {}", device.name, found.chains.len());
+    }
     let chain = (matches!(device.kind, DeviceKind::Container(_))
         && device.category() == DeviceCategory::Effect
         && !app.view.folded_containers.contains(&device.id)

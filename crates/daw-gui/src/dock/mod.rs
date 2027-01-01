@@ -16,6 +16,7 @@ pub(crate) mod external_card;
 pub(crate) mod gain_card;
 pub mod generator_picker;
 mod insert_handle;
+mod instrument_rack;
 mod mixer;
 mod pan_layer;
 mod param_dial;
@@ -244,6 +245,10 @@ pub enum DockMessage {
     UnwrapSelected,
     /// Opens the picker that adds an instrument to a track.
     AddInstrument(TrackId),
+    /// Opens the picker that layers a second instrument over a track's only one.
+    AddFirstLayer(TrackId),
+    /// Shows an instrument rack as mixer strips, or as a rack of rows.
+    SetMixerView(DeviceId, bool),
     /// The pointer's x in the window while a card is dragged.
     ReorderMove(f32),
     ReorderEnd,
@@ -306,6 +311,9 @@ impl App {
         match &device.kind {
             DeviceKind::Container(found) if self.is_split(device) => {
                 split_view::split_card_width(state, found)
+            }
+            DeviceKind::Container(found) if self.is_mixer(device) => {
+                instrument_rack::mixer_width(found)
             }
             DeviceKind::Container(found) if self.view.folded_containers.contains(&device.id) => {
                 card_width(device) + stack_card::depth(found)
@@ -642,6 +650,7 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
                 let accent = accent_of(state, owner);
                 device_card::view(app, state, found, accent, lift, dimmed)
             }
+            Item::LayerTab(track) => layer_tab(state, track, placed.width, card_height),
             Item::Slot(chain) => {
                 let target = DeviceTarget::Chain(chain);
                 let handle = InsertHandle {
@@ -733,6 +742,50 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
         cursor = cursor.interaction(iced::mouse::Interaction::Grabbing);
     }
     Some(cursor.into())
+}
+
+/// "+ Layer", and the edges that make a lone instrument look like the first of a stack.
+fn layer_tab<'a>(
+    state: &ProjectState,
+    track: TrackId,
+    width: f32,
+    height: f32,
+) -> Element<'a, Message> {
+    let color = track_color(state, track);
+    let label = column![
+        theme::body("+").color(color),
+        theme::small("Layer").color(theme::TEXT),
+    ]
+    .align_x(Alignment::Center);
+    let tab = iced::widget::button(container(label).center(Length::Fill))
+        .width(40)
+        .height(38)
+        .padding(0)
+        .style(theme::outlined_button(theme::CANVAS))
+        .on_press(Message::Dock(DockMessage::AddFirstLayer(track)));
+    let edge = move |share: f32, inset: f32| {
+        container(Space::new())
+            .width(6)
+            .height(height - 2.0 * inset)
+            .style(theme::rounded(
+                device_card::mix(color, theme::CANVAS, share),
+                iced::border::Radius {
+                    top_left: layout::CARD_RADIUS,
+                    bottom_left: layout::CARD_RADIUS,
+                    ..Default::default()
+                },
+            ))
+    };
+    row![
+        tab,
+        Space::new().width(Length::Fill),
+        edge(0.35, 12.0),
+        edge(0.6, 6.0),
+    ]
+    .width(width)
+    .height(height)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// The frames around the open chains.

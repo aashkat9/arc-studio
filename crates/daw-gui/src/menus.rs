@@ -908,7 +908,17 @@ fn card_entries(app: &App, device: DeviceId) -> Vec<Entry> {
         };
         let mut entries = vec![Entry::Item(item(label, add.map(Message::Dock)))];
         if is_container {
+            let mixer = app.view.mixer_containers.contains(&device);
+            let view = |label: &str, as_mixer: bool| {
+                let message = dock(DockMessage::SetMixerView(device, as_mixer));
+                Entry::Item(Item {
+                    checked: mixer == as_mixer,
+                    ..item(label, message)
+                })
+            };
+            let views = [view("Rack", false), view("Mixer", true)];
             entries.extend([bypass, fold, unwrap, rename]);
+            entries.extend(views);
         } else {
             let change = Entry::Item(item(
                 "Change Instrument\u{2026}",

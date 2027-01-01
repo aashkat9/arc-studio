@@ -21,7 +21,6 @@ use crate::widgets::knob::knob;
 use crate::widgets::meter::level_meter;
 
 use super::DockMessage;
-use super::add_beside;
 use super::external_card::{clipped, problem};
 use super::piano_roll::instruments::{InstrumentMessage, RenameTarget, rename_field_id};
 
@@ -29,6 +28,7 @@ pub(super) const CHAIN_ROW_HEIGHT: f32 = 43.0;
 const ROW_GAP: f32 = 4.0;
 const BAR_WIDTH: f32 = 3.0;
 const NUMBER_WIDTH: f32 = 14.0;
+const NUMBER_TILE: f32 = 20.0;
 const METER_WIDTH: f32 = 44.0;
 
 /// One chain as the card lists it.
@@ -125,27 +125,11 @@ pub(super) fn body<'a>(
     .into()
 }
 
-/// The button that adds to the container, kept at the bottom of the card.
-pub(super) fn footer<'a>(
-    state: &ProjectState,
-    id: DeviceId,
-    found: &Container,
-) -> Element<'a, Message> {
-    let (label, message) = match found.category {
-        DeviceCategory::Generator => {
-            let message = add_beside(state, id).unwrap_or(DockMessage::AddLayer(id));
-            let label = if matches!(message, DockMessage::AddLayer(_)) {
-                "Layer"
-            } else {
-                "Instrument"
-            };
-            (label, message)
-        }
-        DeviceCategory::Effect => ("Chain", DockMessage::AddChain(id)),
-    };
+/// The button that adds a chain, kept at the bottom of an effect container's card.
+pub(super) fn footer<'a>(id: DeviceId) -> Element<'a, Message> {
     let content = row![
         theme::icon(Icon::Plus).size(theme::SMALL_GLYPH_SIZE),
-        theme::body(label)
+        theme::body("Chain")
     ]
     .spacing(4)
     .align_y(Alignment::Center);
@@ -154,12 +138,12 @@ pub(super) fn footer<'a>(
         .height(layout::CARD_BUTTON_HEIGHT)
         .padding(0)
         .style(theme::flat_button(true))
-        .on_press(Message::Dock(message))
+        .on_press(Message::Dock(DockMessage::AddChain(id)))
         .into()
 }
 
 /// With `tab`, the open row takes the well's fill and runs into it.
-fn chain_view<'a>(
+pub(super) fn chain_view<'a>(
     app: &'a App,
     state: &'a ProjectState,
     found: ChainRow,
@@ -176,12 +160,26 @@ fn chain_view<'a>(
         mute,
         solo,
     };
-    let bar = container(Space::new())
-        .width(BAR_WIDTH)
-        .height(Length::Fill)
-        .style(theme::rounded(found.color, BAR_WIDTH / 2.0));
+    // A rack's row starts with its number in a tile; an effect chain's with a bar.
+    let tile = found.number.filter(|_| !tab).map(|number| {
+        let (fill, ink) = if found.open {
+            (found.color, theme::TEXT_ON_COLOR)
+        } else {
+            (theme::RAISED, found.color)
+        };
+        container(theme::small(number.to_string()).color(ink))
+            .center(NUMBER_TILE)
+            .style(theme::rounded(fill, 4.0))
+    });
+    let bar = tile.is_none().then(|| {
+        container(Space::new())
+            .width(BAR_WIDTH)
+            .height(Length::Fill)
+            .style(theme::rounded(found.color, BAR_WIDTH / 2.0))
+    });
     let number = found
         .number
+        .filter(|_| tab)
         .map(|number| theme::small(number.to_string()).width(NUMBER_WIDTH));
     let nested = found
         .has_container
@@ -259,6 +257,12 @@ fn chain_view<'a>(
         Message::EndGesture,
         Message::Edit(mixer(None, Some(0.0), None, None)),
     );
+    let gain_db = theme::small(format!("{:.0} dB", chain.gain_db));
+    let gain = row![gain]
+        .push((!tab).then_some(gain_db))
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
     let controls = row![gain, level_meter(levels, METER_WIDTH), pan]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -279,7 +283,13 @@ fn chain_view<'a>(
         radius.top_right = 0.0;
         radius.bottom_right = 0.0;
     }
-    let entry = container(row![bar, lines].spacing(6))
+    let head = row![]
+        .push(bar)
+        .push(tile)
+        .push(lines)
+        .spacing(6)
+        .align_y(Alignment::Center);
+    let entry = container(head)
         .height(CHAIN_ROW_HEIGHT)
         .style(theme::rounded(fill, radius));
     mouse_area(entry)

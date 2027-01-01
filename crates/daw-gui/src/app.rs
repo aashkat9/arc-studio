@@ -384,6 +384,8 @@ pub struct ViewState {
     pub(crate) folded_containers: HashSet<DeviceId>,
     /// Effect containers shown as a signal split.
     pub(crate) split_containers: HashSet<DeviceId>,
+    /// Instrument racks shown as mixer strips.
+    pub(crate) mixer_containers: HashSet<DeviceId>,
     /// The gap in the row of cards under the pointer.
     pub(crate) hovered_gap: Option<(DeviceTarget, usize)>,
     /// Mixer strips showing their chains.

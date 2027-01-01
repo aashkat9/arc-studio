@@ -4,7 +4,7 @@
 use super::InsertAt;
 use daw_model::{
     ChainId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, ParamId,
-    ProjectState, RuntimeAction, StockDevice, TrackId,
+    PartNumber, ProjectState, RuntimeAction, StockDevice, TrackId,
 };
 
 use iced::widget::operation::{self, AbsoluteOffset};
@@ -214,6 +214,13 @@ impl App {
 
     /// Scrolls the row of cards as little as it takes to show the card at `left..right`.
     fn scroll_to_card(&mut self, left: f32, right: f32) -> Task<Message> {
+        // The "+ Layer" tab is part of the instrument it stands beside.
+        let tab = self.device_row().and_then(|row| {
+            row.items
+                .into_iter()
+                .find(|placed| matches!(placed.item, Item::LayerTab(_)) && placed.right() == left)
+        });
+        let left = tab.map_or(left, |tab| tab.left);
         let offset = scroll_into_view(
             device_row_scroll(self),
             self.dock_width(),
@@ -411,6 +418,17 @@ impl App {
             DockMessage::InsertContainer => self.insert_container(),
             DockMessage::AddContainer(at) => self.add_container(at),
             DockMessage::UnwrapSelected => self.unwrap_selected_container(),
+            DockMessage::AddFirstLayer(track) => {
+                return self.open_picker(track, PickerPurpose::Layer(PartNumber::FIRST));
+            }
+            DockMessage::SetMixerView(container, mixer) => {
+                if mixer {
+                    self.view.folded_containers.remove(&container);
+                    self.view.mixer_containers.insert(container);
+                } else {
+                    self.view.mixer_containers.remove(&container);
+                }
+            }
             DockMessage::AddInstrument(track) => {
                 return self.open_picker(track, PickerPurpose::Add);
             }
@@ -792,7 +810,7 @@ impl App {
             row.items.iter().copied().find(|placed| match placed.item {
                 Item::Gap { owner, index, .. } => owner == at.target && Some(index) == at.index,
                 Item::Slot(chain) => at.index.is_none() && at.target == DeviceTarget::Chain(chain),
-                Item::Card { .. } => false,
+                Item::Card { .. } | Item::LayerTab(_) => false,
             })
         });
         // A split view has no row items for its chains: the menu opens under the container.
