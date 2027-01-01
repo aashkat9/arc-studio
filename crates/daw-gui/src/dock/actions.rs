@@ -305,6 +305,8 @@ impl App {
                 }
             }
             DockMessage::ToggleFold(container) => self.toggle_fold(container),
+            DockMessage::SetSplitView(container, split) => self.set_split_view(container, split),
+            DockMessage::OpenChip(chain, device) => self.open_chip(chain, device),
             DockMessage::ChainRowEnter(chain) => self.view.hovered_chain_row = Some(chain),
             DockMessage::GapEnter(owner, index) => self.view.hovered_gap = Some((owner, index)),
             DockMessage::GapExit(owner, index) => {
@@ -761,6 +763,21 @@ impl App {
             return;
         }
         self.view.folded_containers.insert(container);
+        self.select_container_if_hidden(container);
+    }
+
+    fn set_split_view(&mut self, container: DeviceId, split: bool) {
+        if split {
+            self.view.folded_containers.remove(&container);
+            self.view.split_containers.insert(container);
+            self.select_container_if_hidden(container);
+        } else {
+            self.view.split_containers.remove(&container);
+        }
+    }
+
+    /// Selects `container` when the selected device has no card inside it any more.
+    fn select_container_if_hidden(&mut self, container: DeviceId) {
         let hidden = self.view.selected_device.is_some_and(|device| {
             let row = self.device_row();
             device != container && row.is_some_and(|row| row.card(device).is_none())
@@ -778,8 +795,16 @@ impl App {
                 Item::Card { .. } => false,
             })
         });
-        if let Some(placed) = placed {
-            let point = self.under_header_at(placed.left);
+        // A split view has no row items for its chains: the menu opens under the container.
+        let left = placed.map(|placed| placed.left).or_else(|| {
+            let DeviceTarget::Chain(chain) = at.target else {
+                return None;
+            };
+            let container = self.session.as_ref()?.state().container_of(chain)?;
+            Some(self.device_row()?.card(container)?.left)
+        });
+        if let Some(left) = left {
+            let point = self.under_header_at(left);
             self.open_context_menu(MenuSubject::AddTo(at), point);
         }
     }

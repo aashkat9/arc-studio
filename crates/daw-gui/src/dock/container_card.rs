@@ -33,20 +33,25 @@ const METER_WIDTH: f32 = 44.0;
 
 /// One chain as the card lists it.
 #[derive(Debug, PartialEq)]
-struct ChainRow {
-    chain: ChainId,
+pub(super) struct ChainRow {
+    pub chain: ChainId,
     /// Which of the track's instruments it is, counted from 1. Layered chains share a number,
     /// and only the chains of a track's own instrument container have one.
     number: Option<usize>,
     color: Color,
-    open: bool,
+    pub open: bool,
     /// Whether a container is among its devices.
     has_container: bool,
     /// Why a plugin in it makes no sound.
-    trouble: Option<String>,
+    pub trouble: Option<String>,
 }
 
-fn chain_rows(app: &App, state: &ProjectState, id: DeviceId, found: &Container) -> Vec<ChainRow> {
+pub(super) fn chain_rows(
+    app: &App,
+    state: &ProjectState,
+    id: DeviceId,
+    found: &Container,
+) -> Vec<ChainRow> {
     let open = app.open_chain(id);
     let plugins = app.telemetry.as_ref().map(|telemetry| &telemetry.plugins);
     found

@@ -935,7 +935,20 @@ fn card_entries(app: &App, device: DeviceId) -> Vec<Entry> {
         Entry::Item(item("Insert Effect Container", insert_message(app))),
     ];
     if is_container {
-        entries.extend([fold, unwrap]);
+        let split = app.view.split_containers.contains(&device);
+        let view = |label: &str, as_split: bool| {
+            let message = dock(DockMessage::SetSplitView(device, as_split));
+            Entry::Item(Item {
+                checked: split == as_split,
+                ..item(label, message)
+            })
+        };
+        entries.extend([
+            fold,
+            unwrap,
+            view("Nested rack", false),
+            view("Signal split", true),
+        ]);
     }
     let after = selected_device_slot(app).map(|slot| {
         let at = InsertAt {

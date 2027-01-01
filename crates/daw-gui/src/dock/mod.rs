@@ -23,6 +23,7 @@ pub mod piano_roll;
 mod plugin_actions;
 pub mod plugin_popup;
 mod row_layout;
+mod split_view;
 pub(crate) mod synth_card;
 
 use std::fmt;
@@ -204,6 +205,10 @@ pub enum DockMessage {
     /// The pointer is on the gap at this place of a chain, which opens it.
     GapEnter(DeviceTarget, usize),
     GapExit(DeviceTarget, usize),
+    /// Shows an effect container as a signal split, or as a nested rack.
+    SetSplitView(DeviceId, bool),
+    /// A device's chip in a split view: shows it in the rack view.
+    OpenChip(ChainId, DeviceId),
     /// Adds an empty chain to an effect container.
     AddChain(DeviceId),
     /// Opens the picker that adds a layer to a nested instrument container.
@@ -291,6 +296,18 @@ pub(crate) fn card_width(device: &DeviceInstance) -> f32 {
     match device.category() {
         DeviceCategory::Generator => controls + layout::GENERATOR_EDGE_WIDTH,
         DeviceCategory::Effect => controls,
+    }
+}
+
+impl App {
+    /// The width of the card that shows `device` as it is shown now.
+    pub(crate) fn card_width(&self, state: &ProjectState, device: &DeviceInstance) -> f32 {
+        match &device.kind {
+            DeviceKind::Container(found) if self.is_split(device) => {
+                split_view::split_card_width(state, found)
+            }
+            _ => card_width(device),
+        }
     }
 }
 

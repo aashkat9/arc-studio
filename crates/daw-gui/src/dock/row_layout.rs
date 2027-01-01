@@ -2,12 +2,14 @@
 //! land in, the frames of the open chains and their + slots. Drawing, dragging, scrolling,
 //! menus and the picker all read it, so they cannot disagree. It holds no widgets.
 
-use daw_model::{ChainId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, ProjectState};
+use daw_model::{
+    ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, ProjectState,
+};
 
 use crate::app::App;
 use crate::layout;
 
-use super::{card_width, chain_of, generator_of};
+use super::{chain_of, generator_of};
 
 /// The narrow + at the end of an open chain.
 pub(crate) const SLOT_WIDTH: f32 = 28.0;
@@ -147,11 +149,13 @@ pub(crate) fn layout(
     state: &ProjectState,
     target: DeviceTarget,
     open: &dyn Fn(DeviceId) -> Option<ChainId>,
+    width: &dyn Fn(&DeviceInstance) -> f32,
     hovered: Option<(DeviceTarget, usize)>,
 ) -> DeviceRow {
     let mut builder = Builder {
         state,
         open,
+        width,
         hovered,
         row: DeviceRow::default(),
         x: 0.0,
@@ -165,6 +169,7 @@ pub(crate) fn layout(
 struct Builder<'a> {
     state: &'a ProjectState,
     open: &'a dyn Fn(DeviceId) -> Option<ChainId>,
+    width: &'a dyn Fn(&DeviceInstance) -> f32,
     hovered: Option<(DeviceTarget, usize)>,
     row: DeviceRow,
     x: f32,
@@ -220,7 +225,7 @@ impl Builder<'_> {
                 owner,
                 index,
             };
-            self.push(card, card_width(device));
+            self.push(card, (self.width)(device));
             if matches!(device.kind, DeviceKind::Container(_))
                 && let Some(chain) = (self.open)(device.id)
             {
@@ -311,7 +316,11 @@ impl App {
         let target = self.view.dock_target?;
         chain_of(state, target)?;
         let open = |container: DeviceId| {
-            if self.view.folded_containers.contains(&container) {
+            let split = state
+                .devices
+                .get(&container)
+                .is_some_and(|device| self.is_split(device));
+            if split || self.view.folded_containers.contains(&container) {
                 return None;
             }
             self.open_chain(container)
@@ -321,7 +330,8 @@ impl App {
             .view
             .hovered_gap
             .filter(|_| self.view.device_drag.is_none());
-        Some(layout(state, target, &open, hovered))
+        let width = |device: &DeviceInstance| self.card_width(state, device);
+        Some(layout(state, target, &open, &width, hovered))
     }
 }
 

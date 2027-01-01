@@ -19,8 +19,8 @@ use crate::widgets::meter::level_meter;
 
 use super::external_card::clipped;
 use super::{
-    DockMessage, card_width, container_card, drum_card, eq_card, external_card, gain_card,
-    rename_device_id, selected_devices, synth_card,
+    DockMessage, container_card, drum_card, eq_card, external_card, gain_card, rename_device_id,
+    selected_devices, split_view, synth_card,
 };
 
 /// Around a button in the header, the same on all four sides.
@@ -73,13 +73,17 @@ pub fn view<'a>(
             };
             external_card::body(app, device, external, color)
         }
+        DeviceKind::Container(found) if app.is_split(device) => {
+            split_view::body(app, state, device.id, found)
+        }
         DeviceKind::Container(found) => container_card::body(app, state, device.id, found),
     };
     let (scrolled_height, footer) = match &device.kind {
         DeviceKind::Stock(_) => (Length::Fixed(body_height), None),
         DeviceKind::Container(found) => (
             Length::Shrink,
-            Some(container_card::footer(state, device.id, found)),
+            // A split has its "+ Chain" under the boxes.
+            (!app.is_split(device)).then(|| container_card::footer(state, device.id, found)),
         ),
         DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
     };
@@ -87,6 +91,7 @@ pub fn view<'a>(
     let mut inset = iced::Padding::new(layout::CARD_PADDING);
     if matches!(device.kind, DeviceKind::Container(_))
         && device.category() == DeviceCategory::Effect
+        && !app.is_split(device)
     {
         inset.right = 0.0;
     }
@@ -104,7 +109,7 @@ pub fn view<'a>(
         let inset = iced::Padding::new(layout::CARD_PADDING).top(0.0);
         controls = controls.push(container(footer).padding(inset));
     }
-    let width = card_width(device);
+    let width = app.card_width(state, device);
     let mut radius = iced::border::Radius::from(layout::CARD_RADIUS);
     let (content, fill) = match device.category() {
         // The card is the header's color, and the dark body sits on it, in from the left.
@@ -357,8 +362,9 @@ fn effect_content<'a>(
     let meter = is_container.then(|| container_meter(app, device));
     let fold = is_container.then(|| fold_button(app, device, theme::TEXT));
     // While a chain is open, the menu is at the top right of its frame.
-    let menu = (is_container && app.view.folded_containers.contains(&device.id))
-        .then(|| menu_button(device, theme::TEXT));
+    let menu = (is_container
+        && (app.is_split(device) || app.view.folded_containers.contains(&device.id)))
+    .then(|| menu_button(device, theme::TEXT));
     let content = row![
         power_button(device, background),
         theme::icon(icon).color(theme::EFFECT),
@@ -430,7 +436,8 @@ fn name<'a>(
 fn breadcrumb(app: &App, device: &DeviceInstance) -> String {
     let chain = (matches!(device.kind, DeviceKind::Container(_))
         && device.category() == DeviceCategory::Effect
-        && !app.view.folded_containers.contains(&device.id))
+        && !app.view.folded_containers.contains(&device.id)
+        && !app.is_split(device))
     .then(|| app.open_chain(device.id))
     .flatten()
     .and_then(|chain| {
