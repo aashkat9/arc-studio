@@ -353,7 +353,8 @@ fn mixed_track<'a>(
 fn mixed_group<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element<'a, Message> {
     let strip = group_strip(app, state, id);
     if !app.view.unfolded_strips.contains(&DeviceTarget::Group(id)) {
-        return stacked(&group_cards(state, id), STRIP_WIDTH, strip);
+        let cards = group_cards(state, id);
+        return stacked(&cards, STRIP_WIDTH, DeviceTarget::Group(id), strip);
     }
     let tracks = shown_tracks(state, &app.view.unfolded_strips, id)
         .iter()
@@ -563,7 +564,8 @@ fn with_chains<'a>(
         return strip;
     }
     if !app.view.unfolded_strips.contains(&target) {
-        return stacked(&chain_cards(state, &children), STRIP_WIDTH, strip);
+        let cards = chain_cards(state, &children);
+        return stacked(&cards, STRIP_WIDTH, target, strip);
     }
     let chains = shown_chains(state, &app.view.unfolded_strips, target)
         .into_iter()
@@ -576,7 +578,7 @@ fn with_chains<'a>(
                 Some(found)
             } else {
                 let cards = chain_cards(state, &own);
-                Some(stacked(&cards, CHAIN_STRIP_WIDTH, found))
+                Some(stacked(&cards, CHAIN_STRIP_WIDTH, inside, found))
             }
         });
     let strips = row![strip].extend(chains).spacing(STRIP_SPACING);
@@ -598,8 +600,14 @@ fn chain_cards(state: &ProjectState, chains: &[ChainId]) -> Vec<Color> {
     chains.iter().map(|&id| chain_color(state, id)).collect()
 }
 
-/// A folded strip over a card for each of the first three `colors`.
-fn stacked<'a>(colors: &[Color], width: f32, strip: Element<'a, Message>) -> Element<'a, Message> {
+/// A folded strip over a card for each of the first three `colors`. A press on the cards
+/// unfolds `target`.
+fn stacked<'a>(
+    colors: &[Color],
+    width: f32,
+    target: DeviceTarget,
+    strip: Element<'a, Message>,
+) -> Element<'a, Message> {
     let count = colors.len().min(STACK_CARDS);
     if count == 0 {
         return strip;
@@ -640,10 +648,17 @@ fn stacked<'a>(colors: &[Color], width: f32, strip: Element<'a, Message>) -> Ele
             };
             Element::from(container(card).padding(placed).height(Length::Fill))
         });
+    let beside = Space::new()
+        .width(STACK_STEP * count as f32)
+        .height(Length::Fill);
+    let unfold = mouse_area(beside)
+        .on_press(Message::Dock(DockMessage::ToggleStrip(target)))
+        .interaction(iced::mouse::Interaction::Pointer);
     // The first layer gives the stack its size, so it is an empty one as wide as the whole.
     stack![Space::new().width(total).height(Length::Fill)]
         .extend(cards)
         .push(strip)
+        .push(container(unfold).padding(iced::padding::left(width)))
         .into()
 }
 
@@ -699,7 +714,7 @@ fn strip<'a>(app: &'a App, state: &'a ProjectState, spec: Strip<'a>) -> Element<
         .push(fader_and_meter)
         .push(
             text(fader_db_text(spec.gain_db))
-                .size(theme::LABEL_SIZE)
+                .size(text_size(channel, theme::LABEL_SIZE))
                 .font(theme::BODY_FONT),
         )
         .push(buttons(channel, spec.mute, spec.solo, rest));
@@ -772,13 +787,24 @@ fn title<'a>(
         .extend(arrow.map(Element::from))
         .extend(icon.map(|icon| Element::from(theme::icon(icon))))
         .extend(number.map(|number| Element::from(theme::small(number.to_string()))))
-        .push(clipped(theme::body(name)))
+        .push(clipped(
+            theme::body(name).size(text_size(channel, theme::BODY_SIZE)),
+        ))
         .extend(folded_count.map(Element::from))
         .spacing(TITLE_GAP)
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .height(TITLE_HEIGHT)
         .into()
+}
+
+/// `size`, or the small size on a chain's strip, which is narrow.
+fn text_size(channel: Channel, size: f32) -> f32 {
+    if matches!(channel, Channel::Chain(_)) {
+        theme::SMALL_SIZE
+    } else {
+        size
+    }
 }
 
 /// The device slots, the "Out" row and the sends.
@@ -811,6 +837,7 @@ fn effects<'a>(
                 width - 2.0 * STRIP_PADDING,
                 slot_edge(state, device, channel.target()),
                 rest,
+                text_size(channel, theme::LABEL_SIZE),
                 Message::Dock(DockMessage::ShowDevice {
                     target: channel.target(),
                     device: id,

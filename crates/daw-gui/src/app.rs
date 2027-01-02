@@ -17,7 +17,7 @@ use iced::keyboard::{
 };
 use iced::widget::canvas::Cache;
 use iced::widget::{Space, button, column, container, row};
-use iced::{Alignment, Element, Length, Subscription, Task, event, mouse, time, window};
+use iced::{Alignment, Animation, Element, Length, Subscription, Task, event, mouse, time, window};
 
 use crate::arrange_rows::{Lane, RowKind};
 use crate::arrivals;
@@ -305,6 +305,8 @@ impl Message {
                 | Message::CloseRequested
                 | Message::PluginsScanned(_)
                 | Message::InstrumentStep(_)
+                // Ctrl+Enter in a card's text field is told from Enter by this.
+                | Message::ModifiersChanged(_)
         )
     }
 }
@@ -313,7 +315,9 @@ impl Message {
 fn opens_context_menu(message: &Message) -> bool {
     match message {
         Message::Instrument(InstrumentMessage::OpenMenu(_))
-        | Message::Dock(DockMessage::CardMenu { .. } | DockMessage::SlotMenu(_)) => true,
+        | Message::Dock(
+            DockMessage::CardMenu { .. } | DockMessage::SlotMenu(_) | DockMessage::AddChainMenu(_),
+        ) => true,
         Message::PianoRoll(PianoRollMessage::OpenNoteMenu { .. }) => true,
         Message::SubTracks(SubTrackMessage::OpenTrackMenu(_) | SubTrackMessage::OpenMenu(_)) => {
             true
@@ -380,6 +384,16 @@ pub struct ViewState {
     pub(crate) open_chains: HashMap<DeviceId, ChainId>,
     /// Containers showing only their list of chains.
     pub(crate) folded_containers: HashSet<DeviceId>,
+    /// Effect containers shown as a signal split.
+    pub(crate) split_containers: HashSet<DeviceId>,
+    /// Instrument racks shown as mixer strips.
+    pub(crate) mixer_containers: HashSet<DeviceId>,
+    /// The chains whose "Add effects" strip is open, opening or closing.
+    pub(crate) effect_strips: Vec<(ChainId, Animation<bool>)>,
+    /// Where the pointer last was in the row of cards, kept while a menu covers the row.
+    pub(crate) row_pointer: Option<iced::Point>,
+    /// The rack whose "Collapse" or "Expand" is turning green, or back.
+    pub(crate) fold_hover: Option<(DeviceId, Animation<bool>)>,
     /// Mixer strips showing their chains.
     pub(crate) unfolded_strips: HashSet<DeviceTarget>,
     /// The chain row of a container card under the pointer, where a dragged device can drop.
@@ -778,6 +792,9 @@ impl App {
                     | DockMessage::ExtendRange(_)
                     | DockMessage::CardMenu { .. }
                     | DockMessage::SlotMenu(_)
+                    | DockMessage::AddChainMenu(_)
+                    | DockMessage::FoldHover(..)
+                    | DockMessage::RowHover(_)
                     | DockMessage::ReorderMove(_)
             )
         );
@@ -912,19 +929,25 @@ impl App {
         // action, so it must not close an open menu.
         if matches!(
             message,
-            Message::Dock(DockMessage::ChainRowEnter(_) | DockMessage::ChainRowExit(_))
+            Message::Dock(
+                DockMessage::ChainRowEnter(_)
+                    | DockMessage::ChainRowExit(_)
+                    | DockMessage::FoldHover(..)
+                    | DockMessage::RowHover(_)
+            )
         ) {
             return self.dispatch(message);
         }
         let is_background = matches!(message, Message::Tick | Message::Autosave);
-        // Neither is the user doing something else: a resize edge reports the pointer passing
-        // over it, and the library reports every release and Alt press, the click that opens a
-        // menu included.
+        // None of these is the user doing something else: a resize edge reports the pointer
+        // passing over it, the library reports every release and Alt press, the click that opens
+        // a menu included, and the row of cards reports its scroll whenever its width changes,
+        // as when a strip closes under that menu.
         let is_passive = matches!(
             message,
             Message::Drag(_)
                 | Message::Browser(BrowserMessage::ResizeHover(_))
-                | Message::Dock(DockMessage::ResizeHover(_))
+                | Message::Dock(DockMessage::ResizeHover(_) | DockMessage::RowScrolled(_))
                 | Message::Instrument(InstrumentMessage::ResizeHover(_))
         );
         if !is_background && !is_passive {
@@ -1261,6 +1284,16 @@ impl App {
             || self.is_recording()
             || !self.clip_fades.is_empty()
             || self.view.piano_roll.audition.is_some()
+            || self
+                .view
+                .effect_strips
+                .iter()
+                .any(|(_, open)| open.is_animating(Instant::now()))
+            || self
+                .view
+                .fold_hover
+                .as_ref()
+                .is_some_and(|(_, lit)| lit.is_animating(Instant::now()))
             || self.meters.values().any(|meter| !meter.is_resting())
     }
 
@@ -1402,6 +1435,11 @@ impl App {
                 keyboard::Event::KeyPressed { key, modifiers, .. } => picker_key(&key, modifiers),
                 _ => None,
             })
+        } else if matches!(self.view.plugin_popup, Some(PluginPopup::Browser { .. })) {
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed { key, modifiers, .. } => effect_key(&key, modifiers),
+                _ => None,
+            })
         } else if self.typing.on && self.enter_uses_sound() {
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed {
@@ -1462,10 +1500,22 @@ impl App {
         } else {
             Subscription::none()
         };
+        let effect_browser = matches!(self.view.plugin_popup, Some(PluginPopup::Browser { .. }));
+        let effect_arrows = if effect_browser {
+            event::listen_with(|event, _status, _window| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    effect_step(&key, modifiers)
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
         let browsing = self.browser.open
             && self.browser.focused
             && self.dialog.is_none()
             && !has_instrument_list
+            && !effect_browser
             && self.browser.new_folder.is_none();
         let browser_arrows = if browsing {
             event::listen_with(|event, _status, _window| match event {
@@ -1526,6 +1576,7 @@ impl App {
             keys,
             arrows,
             browser_arrows,
+            effect_arrows,
             escape,
             typed_releases,
             numbers,
@@ -1794,6 +1845,26 @@ fn instrument_step(key: &Key, modifiers: Modifiers) -> Option<Message> {
     }
 }
 
+/// Up and Down move the effect browser's highlight, from its search field too.
+fn effect_step(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    let by = match instrument_step(key, modifiers)? {
+        Message::InstrumentStep(by) => by,
+        _ => return None,
+    };
+    Some(Message::Dock(DockMessage::PluginStep(by)))
+}
+
+/// Enter with the effect browser open and no field focused.
+fn effect_key(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    if instrument_step(key, modifiers).is_some() {
+        return None;
+    }
+    if matches!(key, Key::Named(Named::Enter)) && modifiers.is_empty() {
+        return Some(Message::Dock(DockMessage::ConfirmPlugin));
+    }
+    shortcut(key, modifiers)
+}
+
 /// The open picker takes Enter, which a focused search field answers itself, and leaves the
 /// arrows to [`instrument_step`].
 fn picker_key(key: &Key, modifiers: Modifiers) -> Option<Message> {
@@ -1883,6 +1954,10 @@ pub(crate) fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
 /// With a card up, Enter presses its primary button. A held key is ignored, so it cannot walk
 /// from one card into the next.
 pub(crate) fn dialog_shortcut(key: &Key, modifiers: Modifiers, repeat: bool) -> Option<Message> {
+    // Ctrl+Enter makes the track while Enter picks its instruments.
+    if matches!(key, Key::Named(Named::Enter)) && modifiers == Modifiers::COMMAND {
+        return (!repeat).then_some(Message::Dialog(DialogMessage::CreateTrack));
+    }
     if matches!(key, Key::Named(Named::Enter)) && modifiers.is_empty() {
         return (!repeat).then_some(Message::Dialog(DialogMessage::Confirm));
     }
@@ -3857,7 +3932,7 @@ pub(crate) mod tests {
         send(
             app,
             Message::Dock(DockMessage::AddDevice {
-                target: DeviceTarget::Track(track),
+                at: DeviceTarget::Track(track).into(),
                 device: StockDevice::Gain(Default::default()),
             }),
         );
@@ -4012,6 +4087,183 @@ pub(crate) mod tests {
 
         assert_eq!(state(&app).layout, before.layout);
         assert_eq!(state(&app).devices, before.devices);
+    }
+
+    fn open_rack_card(app: &mut App) {
+        open_instrument_card(app);
+        dialog(app, DialogMessage::RackPicked(true));
+    }
+
+    /// The instruments of the last track's rack, one per chain, with their parts.
+    fn rack_of_last_track(app: &App) -> Vec<(String, Option<daw_model::PartNumber>)> {
+        let track = *state(app).tracks_in_order().last().unwrap();
+        let [rack] = chain(app, track)[..] else {
+            panic!("the track holds one rack");
+        };
+        let DeviceKind::Container(container) = &state(app).devices[&rack].kind else {
+            panic!("not a rack");
+        };
+        container
+            .chains
+            .iter()
+            .map(|id| {
+                let chain = &state(app).chains[id];
+                let device = &state(app).devices[&chain.devices[0]];
+                (device.kind.default_name().to_owned(), chain.part)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rack_track_needs_an_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        open_rack_card(&mut app);
+        assert!(card(&app).can_create(&app.plugin_catalog));
+
+        dialog(
+            &mut app,
+            DialogMessage::PickToggled(InstrumentChoice::default()),
+        );
+
+        assert!(card(&app).picks.is_empty());
+        assert!(!card(&app).can_create(&app.plugin_catalog));
+    }
+
+    #[test]
+    fn clicking_a_picked_instrument_removes_it() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        open_rack_card(&mut app);
+        dialog(&mut app, DialogMessage::PickToggled(wobble()));
+        assert_eq!(card(&app).picks, [InstrumentChoice::default(), wobble()]);
+        assert_eq!(card(&app).name(), "Rack");
+
+        dialog(
+            &mut app,
+            DialogMessage::PickToggled(InstrumentChoice::default()),
+        );
+
+        assert_eq!(card(&app).picks, [wobble()]);
+    }
+
+    #[test]
+    fn switching_to_a_rack_keeps_the_picked_instrument() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        open_instrument_card(&mut app);
+        dialog(&mut app, DialogMessage::InstrumentPicked(wobble()));
+
+        dialog(&mut app, DialogMessage::RackPicked(true));
+
+        assert_eq!(card(&app).picks, [wobble()]);
+    }
+
+    #[test]
+    fn a_pick_gone_after_a_rescan_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        open_rack_card(&mut app);
+        dialog(&mut app, DialogMessage::PickToggled(wobble()));
+
+        app.plugin_catalog = Default::default();
+        app.drop_missing_picks();
+
+        assert_eq!(card(&app).picks, [InstrumentChoice::default()]);
+    }
+
+    #[test]
+    fn enter_picks_instruments_and_ctrl_enter_creates_the_track() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        open_rack_card(&mut app);
+        let tracks = state(&app).tracks.len();
+
+        dialog(&mut app, DialogMessage::Confirm);
+        assert!(card(&app).picks.is_empty());
+        send(&mut app, Message::ModifiersChanged(Modifiers::COMMAND));
+        dialog(&mut app, DialogMessage::Confirm);
+        assert!(app.dialog.is_some(), "no pick, no track");
+
+        send(&mut app, Message::ModifiersChanged(Modifiers::empty()));
+        dialog(&mut app, DialogMessage::Confirm);
+        send(&mut app, Message::ModifiersChanged(Modifiers::COMMAND));
+        dialog(&mut app, DialogMessage::SubmitPick);
+
+        assert!(app.dialog.is_none());
+        assert_eq!(state(&app).tracks.len(), tracks + 1);
+    }
+
+    #[test]
+    fn a_rack_track_gives_each_instrument_its_own_part() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let part = |number: &str| number.parse::<daw_model::PartNumber>().ok();
+        let synth = ("Basic Synth".to_owned(), part("1"));
+
+        open_rack_card(&mut app);
+        dialog(&mut app, DialogMessage::CreateTrack);
+        assert_eq!(rack_of_last_track(&app), std::slice::from_ref(&synth));
+
+        install_plugins(&mut app);
+        open_rack_card(&mut app);
+        for choice in [InstrumentChoice::Stock(1), wobble()] {
+            dialog(&mut app, DialogMessage::PickToggled(choice));
+        }
+        drop(app.view());
+        dialog(&mut app, DialogMessage::CreateTrack);
+
+        let drums = ("Drum Kit".to_owned(), part("2"));
+        let wobble = ("Wobble".to_owned(), part("3"));
+        assert_eq!(rack_of_last_track(&app), [synth, drums, wobble]);
+        let track = *state(&app).tracks_in_order().last().unwrap();
+        assert_eq!(
+            app.instrument_pick(track).part,
+            daw_model::PartNumber::FIRST
+        );
+    }
+
+    #[test]
+    fn undo_removes_the_whole_rack_track() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let before = state(&app).clone();
+        open_rack_card(&mut app);
+        dialog(
+            &mut app,
+            DialogMessage::PickToggled(InstrumentChoice::Stock(1)),
+        );
+        dialog(&mut app, DialogMessage::CreateTrack);
+
+        send(&mut app, Message::Undo);
+
+        assert_eq!(state(&app).layout, before.layout);
+        assert_eq!(state(&app).devices, before.devices);
+        assert_eq!(state(&app).chains, before.chains);
+    }
+
+    #[test]
+    fn up_and_down_stop_at_both_ends_and_enter_adds_the_highlighted_effect() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        install_plugins(&mut app);
+        add_track(&mut app, "Drums");
+        let track = *state(&app).tracks_in_order().last().unwrap();
+        let at = daw_model::DeviceTarget::Track(track).into();
+        send(&mut app, Message::Dock(DockMessage::OpenPluginBrowser(at)));
+        drop(app.view());
+
+        for by in [-1, 9] {
+            send(&mut app, Message::Dock(DockMessage::PluginStep(by)));
+        }
+        send(&mut app, Message::Dock(DockMessage::ConfirmPlugin));
+
+        assert!(app.view.plugin_popup.is_none());
+        let added = *chain(&app, track).last().unwrap();
+        assert_eq!(state(&app).devices[&added].kind.default_name(), "organ");
     }
 
     #[test]
@@ -5303,7 +5555,11 @@ pub(crate) mod tests {
         resize_window(&mut app, 900.0);
 
         drag_dock_edge(&mut app, 500.0, 450.0);
-        assert_eq!(app.dock_height(), 338.0, "the first move sets the anchor");
+        assert_eq!(
+            app.dock_height(),
+            layout::DEFAULT_DOCK_HEIGHT + 50.0,
+            "the first move sets the anchor"
+        );
         drag_dock_edge(&mut app, 500.0, -1_000.0);
         assert_eq!(app.dock_height(), layout::max_dock_height(900.0));
         drag_dock_edge(&mut app, 500.0, 5_000.0);
@@ -5320,11 +5576,11 @@ pub(crate) mod tests {
         resize_window(&mut app, 800.0);
         assert_eq!(app.dock_height(), layout::max_dock_height(800.0));
         resize_window(&mut app, 900.0);
-        assert_eq!(app.dock_height(), 628.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 340.0);
 
         send(&mut app, Message::Dock(DockMessage::ToggleCollapsed));
         send(&mut app, Message::Dock(DockMessage::ToggleCollapsed));
-        assert_eq!(app.dock_height(), 628.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 340.0);
         send(&mut app, Message::Dock(DockMessage::ResizeReset));
         assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT);
     }
@@ -5340,7 +5596,7 @@ pub(crate) mod tests {
 
         drag_dock_edge(&mut app, 700.0, 690.0);
 
-        assert_eq!(app.dock_height(), 398.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 110.0);
     }
 
     #[test]
@@ -5395,7 +5651,7 @@ pub(crate) mod tests {
         app.open(&file);
 
         assert_eq!(app.view.window_size.height, 900.0);
-        assert_eq!(app.dock_height(), 388.0);
+        assert_eq!(app.dock_height(), layout::DEFAULT_DOCK_HEIGHT + 100.0);
     }
 
     #[test]
@@ -5409,7 +5665,8 @@ pub(crate) mod tests {
         drag_dock_edge(&mut app, 500.0, 400.0);
 
         let saved = std::fs::read_to_string(file).unwrap();
-        assert!(saved.contains("388"), "{saved}");
+        let height = (layout::DEFAULT_DOCK_HEIGHT + 100.0).to_string();
+        assert!(saved.contains(&height), "{saved}");
     }
 
     #[test]

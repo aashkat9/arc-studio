@@ -203,6 +203,12 @@ pub(super) fn add_chain(
     let device = device.or_else(|| {
         is_instrument.then(|| DeviceKind::Stock(StockDevice::generators().swap_remove(0)))
     });
+    // A name given to an instrument's chain is the instrument's.
+    let instrument_name = name.clone().filter(|_| {
+        device
+            .as_ref()
+            .is_some_and(|device| device.category() == DeviceCategory::Generator)
+    });
     let name = name.unwrap_or_else(|| match &device {
         Some(device) => device.default_name().to_owned(),
         None => format!("Chain {}", chain_count + 1),
@@ -214,7 +220,13 @@ pub(super) fn add_chain(
     state.chains.insert(id, chain);
     container_mut(state, container)?.chains.push(id);
     if let Some(device) = device {
-        insert_device(state, DeviceTarget::Chain(id), None, None, device)?;
+        insert_device(
+            state,
+            DeviceTarget::Chain(id),
+            None,
+            instrument_name,
+            device,
+        )?;
     }
     Ok(Applied::created(id.get()))
 }

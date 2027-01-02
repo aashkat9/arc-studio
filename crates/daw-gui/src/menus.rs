@@ -1,6 +1,7 @@
 //! The menu bar as data: what each menu holds, which items are enabled, and what they send.
 //! Drawing lives in `menu_bar.rs`; nothing here knows about iced widgets.
 
+use crate::dock::InsertAt;
 use crate::groups::GroupMessage;
 use crate::track_style::parent_choice;
 use daw_core::{routing_targets, sends_from};
@@ -20,8 +21,8 @@ use crate::dock::piano_roll::InstrumentMessage;
 use crate::dock::piano_roll::instruments::{self, RenameTarget};
 use crate::dock::piano_roll::shown_clip;
 use crate::dock::{
-    DockMessage, DockTab, add_beside, chain_of, generator_of, replaceable_generator,
-    selected_device_slot, selected_devices, selected_effects,
+    DockMessage, DockTab, add_beside, can_group, chain_of, generator_of, replaceable_generator,
+    selected_device_slot, selected_devices, selected_effects, takes_container,
 };
 use crate::sub_tracks::{SubTrackMessage, sub_tracks_not_muted};
 
@@ -790,7 +791,10 @@ fn device_entries(app: Option<&App>) -> Vec<Entry> {
     let gain = StockDevice::Gain(GainParams::default());
     let eq = StockDevice::ParametricEq(ParametricEqParams::default());
     let add = |label: &str, target: Option<DeviceTarget>, device: StockDevice| {
-        let message = target.map(|target| Message::Dock(DockMessage::AddDevice { target, device }));
+        let message = target.map(|target| {
+            let at = target.into();
+            Message::Dock(DockMessage::AddDevice { at, device })
+        });
         item(label, message)
     };
     // The chain of the selected device, or else the track's or the master's.
@@ -852,13 +856,15 @@ fn device_entries(app: Option<&App>) -> Vec<Entry> {
 }
 
 fn group_message(app: &App) -> Option<Message> {
-    let any = !selected_effects(app).is_empty();
-    any.then_some(Message::Dock(DockMessage::GroupSelected))
+    can_group(app).then_some(Message::Dock(DockMessage::GroupSelected))
 }
 
 fn insert_message(app: &App) -> Option<Message> {
+    let slot = selected_device_slot(app)?;
+    let state = app.session.as_ref()?.state();
     let any = !selected_effects(app).is_empty();
-    any.then_some(Message::Dock(DockMessage::InsertContainer))
+    let allowed = any && takes_container(state, slot.owner);
+    allowed.then_some(Message::Dock(DockMessage::InsertContainer))
 }
 
 /// Only a container with one chain left can be unwrapped.
@@ -897,14 +903,22 @@ fn card_entries(app: &App, device: DeviceId) -> Vec<Entry> {
     let fold = Entry::Item(item(fold, dock(DockMessage::ToggleFold(device))));
     if found.category() == DeviceCategory::Generator {
         let add = add_beside(session.state(), device);
-        let label = if matches!(add, Some(DockMessage::AddLayer(_))) {
-            "Add Layer\u{2026}"
-        } else {
-            "Add Instrument\u{2026}"
-        };
-        let mut entries = vec![Entry::Item(item(label, add.map(Message::Dock)))];
+        let mut entries: Vec<Entry> = add
+            .map(|add| Entry::Item(item("Add Instrument\u{2026}", Some(Message::Dock(add)))))
+            .into_iter()
+            .collect();
         if is_container {
+            let mixer = app.view.mixer_containers.contains(&device);
+            let view = |label: &str, as_mixer: bool| {
+                let message = dock(DockMessage::SetMixerView(device, as_mixer));
+                Entry::Item(Item {
+                    checked: mixer == as_mixer,
+                    ..item(label, message)
+                })
+            };
+            let views = [view("Rack", false), view("Mixer", true)];
             entries.extend([bypass, fold, unwrap, rename]);
+            entries.extend(views);
         } else {
             let change = Entry::Item(item(
                 "Change Instrument\u{2026}",
@@ -925,13 +939,33 @@ fn card_entries(app: &App, device: DeviceId) -> Vec<Entry> {
         (allowed && selected_effects(app).len() == 1)
             .then_some(Message::Dock(DockMessage::MoveSelected(by)))
     };
-    let mut entries = vec![
-        bypass,
-        Entry::Item(item("Group into Container", group_message(app))),
-        Entry::Item(item("Insert Effect Container", insert_message(app))),
+    let mut entries = vec![bypass];
+    // Neither is offered where it would put a container inside another one.
+    let contain = [
+        ("Group into Container", group_message(app)),
+        ("Insert Effect Container", insert_message(app)),
     ];
+    entries.extend(
+        contain
+            .into_iter()
+            .filter(|(_, message)| message.is_some())
+            .map(|(label, message)| Entry::Item(item(label, message))),
+    );
     if is_container {
-        entries.extend([fold, unwrap]);
+        let split = app.view.split_containers.contains(&device);
+        let view = |label: &str, as_split: bool| {
+            let message = dock(DockMessage::SetSplitView(device, as_split));
+            Entry::Item(Item {
+                checked: split == as_split,
+                ..item(label, message)
+            })
+        };
+        entries.extend([
+            fold,
+            unwrap,
+            view("Nested rack", false),
+            view("Signal split", true),
+        ]);
     }
     entries.extend([
         rename,
@@ -986,12 +1020,11 @@ fn chain_entries(app: &App, chain: ChainId) -> Vec<Entry> {
             .filter(|other| other.part == details.part)
             .count()
             > 1;
-        entries.push(entry(
-            "Layer with This Instrument",
-            dock(DockMessage::LayerChain(chain)),
-        ));
-        let stop = shared.then_some(Message::Dock(DockMessage::StopLayering(chain)));
-        entries.push(entry("Stop Layering", stop));
+        // Only an old project, or `arc`, makes chains that share a part.
+        if shared {
+            let stop = dock(DockMessage::StopLayering(chain));
+            entries.push(entry("Stop Layering", stop));
+        }
     }
     let step = |by| Message::Dock(DockMessage::MoveChain { chain, by });
     let last = found.chains.len() - 1;
@@ -1006,27 +1039,53 @@ fn chain_entries(app: &App, chain: ChainId) -> Vec<Entry> {
     entries
 }
 
-/// What the + at the end of an open chain adds.
-fn add_to_entries(chain: ChainId) -> Vec<Entry> {
-    let target = DeviceTarget::Chain(chain);
+/// What "+ Add chain" can start a chain with.
+fn new_chain_entries(container: DeviceId) -> Vec<Entry> {
     let dock = |label: &str, message| Entry::Item(item(label, Some(Message::Dock(message))));
-    let add = |label, device| dock(label, DockMessage::AddDevice { target, device });
+    let with = |label, device| dock(label, DockMessage::AddChain(container, device));
     vec![
+        with("Empty Chain", None),
+        Entry::Separator,
+        with(
+            "Chain with Gain",
+            Some(StockDevice::Gain(GainParams::default())),
+        ),
+        with(
+            "Chain with Parametric EQ",
+            Some(StockDevice::ParametricEq(ParametricEqParams::default())),
+        ),
+        dock(
+            "Chain with Plugin\u{2026}",
+            DockMessage::NewPluginChain(container),
+        ),
+    ]
+}
+
+/// What a + in the row of cards adds.
+fn add_to_entries(app: &App, at: InsertAt) -> Vec<Entry> {
+    let dock = |label: &str, message| Entry::Item(item(label, Some(Message::Dock(message))));
+    let add = |label, device| dock(label, DockMessage::AddDevice { at, device });
+    let mut entries = vec![
         add("Add Gain", StockDevice::Gain(GainParams::default())),
         add(
             "Add Parametric EQ",
             StockDevice::ParametricEq(ParametricEqParams::default()),
         ),
-        dock("Add Plugin\u{2026}", DockMessage::OpenPluginBrowser(target)),
-        dock("Add Effect Container", DockMessage::AddContainer(target)),
-    ]
+        dock("Add Plugin\u{2026}", DockMessage::OpenPluginBrowser(at)),
+    ];
+    let state = app.session.as_ref().map(|session| session.state());
+    if state.is_some_and(|state| takes_container(state, at.target)) {
+        entries.push(dock("Add Effect Container", DockMessage::AddContainer(at)));
+    }
+    entries
 }
 
 pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
     match subject {
         MenuSubject::Device(device) => return card_entries(app, device),
         MenuSubject::Chain(chain) => return chain_entries(app, chain),
-        MenuSubject::AddTo(chain) => return add_to_entries(chain),
+        MenuSubject::AddTo(at) => return add_to_entries(app, at),
+        MenuSubject::NewChain(container) => return new_chain_entries(container),
         MenuSubject::Track(track) => {
             return app.session.as_ref().map_or_else(Vec::new, |session| {
                 track_header_entries(session.state(), track, app.view.selected_tracks.len())
@@ -1060,6 +1119,7 @@ pub(crate) fn context_entries(app: &App, subject: MenuSubject) -> Vec<Entry> {
         MenuSubject::Device(_)
         | MenuSubject::Chain(_)
         | MenuSubject::AddTo(_)
+        | MenuSubject::NewChain(_)
         | MenuSubject::Track(_)
         | MenuSubject::SubTrack(_)
         | MenuSubject::Group(_) => Vec::new(),
@@ -1133,7 +1193,7 @@ fn unplayed_entries(state: &ProjectState, track: TrackId, part: PartNumber) -> V
     ]
 }
 
-/// The menu of one row of the piano roll's instrument list. A row of layered chains names
+/// The menu of one row of the piano roll's instrument list. A row of chains that share a part names
 /// each chain where an item is about one of them.
 pub(crate) fn instrument_entries(
     state: &ProjectState,
@@ -1183,7 +1243,7 @@ pub(crate) fn instrument_entries(
                 "Change Instrument\u{2026}",
                 changeable(DeviceTarget::Track(track)),
             )),
-            Entry::Item(item("Stop Layering", None)),
+            None,
             Entry::Item(item("Remove Instrument", None)),
         )
     } else {
@@ -1195,8 +1255,10 @@ pub(crate) fn instrument_entries(
             per_chain("Change Instrument\u{2026}", "Change Instrument", &|chain| {
                 changeable(DeviceTarget::Chain(chain))
             }),
-            per_chain("Stop Layering", "Stop Layering", &|chain| {
-                shared.then(|| send(InstrumentMessage::StopLayering(chain)))
+            shared.then(|| {
+                per_chain("Stop Layering", "Stop Layering", &|chain| {
+                    Some(send(InstrumentMessage::StopLayering(chain)))
+                })
             }),
             per_chain("Remove Instrument", "Remove Instrument", &|chain| {
                 can_remove.then(|| send(InstrumentMessage::Remove(chain)))
@@ -1216,19 +1278,18 @@ pub(crate) fn instrument_entries(
         let message = InstrumentMessage::SendSelected { part, copy };
         Entry::Item(item(label, can_send(part).then(|| send(message))))
     };
-    vec![
+    let mut entries = vec![
         rename,
         change,
         Entry::Separator,
         send_here("Move Selected Notes Here", false),
         send_here("Copy Selected Notes Here", true),
         Entry::Separator,
-        Entry::Item(item(
-            "Layer with This Instrument",
-            Some(send(InstrumentMessage::Layer(part))),
-        )),
-        stop_layering,
-        Entry::Separator,
+    ];
+    if let Some(stop_layering) = stop_layering {
+        entries.extend([stop_layering, Entry::Separator]);
+    }
+    entries.extend([
         toggle("Mute", row.mute, InstrumentMessage::ToggleMute(part)),
         toggle("Solo", row.solo, InstrumentMessage::ToggleSolo(part)),
         Entry::Separator,
@@ -1240,7 +1301,8 @@ pub(crate) fn instrument_entries(
         ),
         Entry::Separator,
         remove,
-    ]
+    ]);
+    entries
 }
 
 fn help_menu() -> Menu {

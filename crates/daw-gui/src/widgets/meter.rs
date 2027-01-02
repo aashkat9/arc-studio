@@ -102,11 +102,16 @@ impl<Message> canvas::Program<Message> for Meter {
 pub const MASTER_METER_WIDTH: f32 = 120.0;
 const BAR_METER_BAR_HEIGHT: f32 = 5.0;
 const PEAK_BAR_ALPHA: f32 = 0.4;
+const RAIL_BAR_HEIGHT: f32 = 2.0;
 const BAR_METER_BAR_GAP: f32 = 2.0;
 pub const BAR_METER_HEIGHT: f32 = 2.0 * BAR_METER_BAR_HEIGHT + BAR_METER_BAR_GAP;
 
 pub struct StereoBarMeter {
     levels: StereoMeter,
+    /// Whether the dark track behind the bars is drawn.
+    well: bool,
+    bar_height: f32,
+    bar_gap: f32,
 }
 
 /// Two thin bars, one for each channel: the master readout in the control bar and the level
@@ -115,7 +120,52 @@ pub fn stereo_bar_meter<'a, Message: 'a>(
     levels: StereoMeter,
     width: impl Into<Length>,
 ) -> Element<'a, Message> {
-    Canvas::new(StereoBarMeter { levels })
+    let meter = StereoBarMeter {
+        levels,
+        well: true,
+        bar_height: BAR_METER_BAR_HEIGHT,
+        bar_gap: BAR_METER_BAR_GAP,
+    };
+    bar_meter(meter, width)
+}
+
+/// The same bars with nothing behind them, for a device card: silent, it draws nothing and
+/// still keeps its room.
+pub fn level_meter<'a, Message: 'a>(
+    levels: StereoMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    let meter = StereoBarMeter {
+        levels,
+        well: false,
+        bar_height: BAR_METER_BAR_HEIGHT,
+        bar_gap: BAR_METER_BAR_GAP,
+    };
+    bar_meter(meter, width)
+}
+
+/// A [`level_meter`] as thin as a slider's rail, to draw inside one.
+pub fn rail_meter<'a, Message: 'a>(
+    levels: StereoMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    let meter = StereoBarMeter {
+        levels,
+        well: false,
+        bar_height: RAIL_BAR_HEIGHT,
+        bar_gap: 0.0,
+    };
+    Canvas::new(meter)
+        .width(width)
+        .height(2.0 * RAIL_BAR_HEIGHT)
+        .into()
+}
+
+fn bar_meter<'a, Message: 'a>(
+    meter: StereoBarMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    Canvas::new(meter)
         .width(width)
         .height(BAR_METER_HEIGHT)
         .into()
@@ -135,21 +185,23 @@ impl<Message> canvas::Program<Message> for StereoBarMeter {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let rows = [
             (&self.levels.left, 0.0),
-            (&self.levels.right, BAR_METER_BAR_HEIGHT + BAR_METER_BAR_GAP),
+            (&self.levels.right, self.bar_height + self.bar_gap),
         ];
         for (channel, top) in rows {
             let well = Path::rounded_rectangle(
                 Point::new(0.0, top),
-                Size::new(bounds.width, BAR_METER_BAR_HEIGHT),
+                Size::new(bounds.width, self.bar_height),
                 BAR_RADIUS.into(),
             );
-            frame.fill(&well, theme::CANVAS);
+            if self.well {
+                frame.fill(&well, theme::CANVAS);
+            }
             // The peak is the pale bar behind; the solid bar in front is the RMS level.
             let peak_length = bar_length(channel.level_db, bounds.width);
             if peak_length > 0.0 {
                 let bar = Path::rounded_rectangle(
                     Point::new(0.0, top),
-                    Size::new(peak_length, BAR_METER_BAR_HEIGHT),
+                    Size::new(peak_length, self.bar_height),
                     BAR_RADIUS.into(),
                 );
                 frame.fill(
@@ -164,7 +216,7 @@ impl<Message> canvas::Program<Message> for StereoBarMeter {
             if rms_length > 0.0 {
                 let bar = Path::rounded_rectangle(
                     Point::new(0.0, top),
-                    Size::new(rms_length, BAR_METER_BAR_HEIGHT),
+                    Size::new(rms_length, self.bar_height),
                     BAR_RADIUS.into(),
                 );
                 frame.fill(&bar, theme::PLAY);
@@ -173,7 +225,7 @@ impl<Message> canvas::Program<Message> for StereoBarMeter {
             if hold > 0.0 {
                 let line = Path::rectangle(
                     Point::new((hold - HOLD_LINE_HEIGHT).max(0.0), top),
-                    Size::new(HOLD_LINE_HEIGHT, BAR_METER_BAR_HEIGHT),
+                    Size::new(HOLD_LINE_HEIGHT, self.bar_height),
                 );
                 frame.fill(&line, hold_color());
             }

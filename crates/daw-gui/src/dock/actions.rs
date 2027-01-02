@@ -1,19 +1,22 @@
 //! What the dock does to the project and to the view: choosing what it shows, adding,
 //! selecting, moving and reordering devices, and dragging EQ nodes.
 
+use super::InsertAt;
 use daw_model::{
     ChainId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, EqParam, ParamId,
     ProjectState, RuntimeAction, StockDevice, TrackId,
 };
 
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::{Point, Task};
+use iced::{Animation, Point, Task};
+use std::time::Instant;
 
 use crate::app::{App, Message, window_height};
 use crate::context_menu::MenuSubject;
 use crate::inspector::{
     chain_list_height, chain_list_id, chain_row_start, chain_rows_height, listed_instruments,
 };
+use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
 use crate::layout;
 use crate::prefs::{self, ViewPrefs};
@@ -22,8 +25,8 @@ use crate::widgets::effect_slot::SLOT_HEIGHT;
 use super::piano_roll::InstrumentPick;
 use super::row_layout::Item;
 use super::{
-    DockMessage, DockTab, GeneratorPicker, PickerPurpose, PluginPopup, device_row_id,
-    device_row_scroll, generator_of, rename_device_id, replaceable_generator,
+    Destination, DockMessage, DockTab, GeneratorPicker, PickerPurpose, PluginPopup, device_row_id,
+    device_row_scroll, generator_of, rename_device_id, replaceable_generator, takes_container,
 };
 
 /// The device chain of `target`, or `None` when that track no longer exists.
@@ -115,6 +118,21 @@ pub(crate) fn selected_effects(app: &App) -> Vec<DeviceId> {
     devices
 }
 
+/// Whether the selected effects can go into a new container: none of them is one itself, and
+/// none would end up inside one.
+pub(crate) fn can_group(app: &App) -> bool {
+    let (Some(slot), Some(session)) = (selected_device_slot(app), app.session.as_ref()) else {
+        return false;
+    };
+    let state = session.state();
+    let devices = selected_effects(app);
+    let holds_one = devices.iter().any(|id| {
+        let device = state.devices.get(id);
+        device.is_some_and(|device| matches!(device.kind, DeviceKind::Container(_)))
+    });
+    !devices.is_empty() && !holds_one && takes_container(state, slot.owner)
+}
+
 /// A drag of the dock's top edge.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DockResize {
@@ -160,6 +178,82 @@ pub(crate) fn clamped_scroll(offset: f32, content: f32, view: f32) -> f32 {
 }
 
 impl App {
+    /// Opens the "Add effects" strip of the frame at `x` in the row, and closes the others.
+    fn hover_row(&mut self, pointer: Option<Point>) {
+        if let Some(pointer) = pointer {
+            self.view.row_pointer = Some(pointer);
+        }
+        let chain = pointer.and_then(|pointer| self.device_row()?.strip_at(pointer.x));
+        let now = Instant::now();
+        let strips = &mut self.view.effect_strips;
+        strips.retain(|(found, animation)| {
+            Some(*found) == chain || animation.value() || animation.is_animating(now)
+        });
+        for (found, animation) in strips.iter_mut() {
+            let open = Some(*found) == chain;
+            if animation.value() != open {
+                animation.go_mut(open, now);
+            }
+        }
+        if let Some(chain) = chain
+            && strips.iter().all(|(found, _)| *found != chain)
+        {
+            let animation = Animation::new(false).very_quick().go(true, now);
+            strips.push((chain, animation));
+        }
+    }
+
+    /// Starts the green of `rack`'s "Collapse" or "Expand" fading in or out.
+    fn hover_fold(&mut self, rack: DeviceId, over: bool) {
+        let now = Instant::now();
+        match &mut self.view.fold_hover {
+            Some((found, animation)) if *found == rack => animation.go_mut(over, now),
+            _ if over => {
+                let animation = Animation::new(false).very_quick().go(true, now);
+                self.view.fold_hover = Some((rack, animation));
+            }
+            _ => {}
+        }
+    }
+
+    /// How far the green of `rack`'s "Collapse" or "Expand" has faded in, from 0 to 1.
+    pub(crate) fn fold_hover_share(&self, rack: DeviceId) -> f32 {
+        let hover = self.view.fold_hover.as_ref();
+        hover
+            .filter(|(found, _)| *found == rack)
+            .map_or(0.0, |(_, animation)| {
+                animation.interpolate(0.0, 1.0, Instant::now())
+            })
+    }
+
+    /// Folds the instrument rack that keeps `device`, or the container around it, out of the
+    /// row: what follows a rack shows only while it is folded.
+    fn fold_rack_hiding(&mut self, mut device: DeviceId) {
+        let Some(target) = self.view.dock_target else {
+            return;
+        };
+        let Some(state) = self.session.as_ref().map(|session| session.state()) else {
+            return;
+        };
+        loop {
+            match state.chain_owner(device) {
+                Some(owner) if owner == target => break,
+                Some(DeviceTarget::Chain(chain)) => match state.container_of(chain) {
+                    Some(container) => device = container,
+                    None => return,
+                },
+                _ => return,
+            }
+        }
+        let rack = generator_of(state, target).filter(|rack| *rack != device);
+        let hidden = self
+            .device_row()
+            .is_some_and(|row| row.card(device).is_none());
+        if let Some(rack) = rack.filter(|_| hidden) {
+            self.view.folded_containers.insert(rack);
+        }
+    }
+
     /// Scrolls the card row and the inspector's list so the selected device shows in both.
     pub(crate) fn reveal_selected_device(&mut self) -> Task<Message> {
         let Some(slot) = selected_device_slot(self) else {
@@ -212,6 +306,13 @@ impl App {
 
     /// Scrolls the row of cards as little as it takes to show the card at `left..right`.
     fn scroll_to_card(&mut self, left: f32, right: f32) -> Task<Message> {
+        // The "+ Layer" tab is part of the instrument it stands beside.
+        let tab = self.device_row().and_then(|row| {
+            row.items.into_iter().find(|placed| {
+                matches!(placed.item, Item::InstrumentTab(_)) && placed.right() == left
+            })
+        });
+        let left = tab.map_or(left, |tab| tab.left);
         let offset = scroll_into_view(
             device_row_scroll(self),
             self.dock_width(),
@@ -245,14 +346,12 @@ impl App {
                     self.select_group(group);
                 }
                 self.select_device(device);
+                self.fold_rack_hiding(device);
             }
-            DockMessage::AddDevice { target, device } => self.add_device(target, device),
+            DockMessage::AddDevice { at, device } => self.add_device(at, device),
             DockMessage::ToggleBypassSelected => self.toggle_selected_bypass(),
-            DockMessage::OpenPluginBrowser(target) => {
-                return self.open_plugin_popup(PluginPopup::Browser {
-                    target,
-                    search: String::new(),
-                });
+            DockMessage::OpenPluginBrowser(at) => {
+                return self.open_plugin_popup(PluginPopup::browser(Destination::At(at)));
             }
             DockMessage::OpenPinList(device) => {
                 return self.open_plugin_popup(PluginPopup::Pins {
@@ -265,6 +364,18 @@ impl App {
                     popup.set_search(text);
                 }
             }
+            DockMessage::PluginCategoryPicked(category) => {
+                if let Some(popup) = self.view.plugin_popup.as_mut() {
+                    popup.set_category(category);
+                }
+            }
+            DockMessage::PluginVendorPicked(vendor) => {
+                if let Some(popup) = self.view.plugin_popup.as_mut() {
+                    popup.set_vendor(vendor);
+                }
+            }
+            DockMessage::PluginStep(by) => return self.step_plugin(by),
+            DockMessage::ConfirmPlugin => self.confirm_plugin(),
             DockMessage::ChoosePlugin(format, id) => self.choose_plugin(format, &id),
             DockMessage::ClosePluginPopup => self.view.plugin_popup = None,
             DockMessage::RescanPlugins => return self.rescan_plugins(),
@@ -294,39 +405,30 @@ impl App {
                 }
             }
             DockMessage::ToggleFold(container) => self.toggle_fold(container),
+            DockMessage::SetSplitView(container, split) => self.set_split_view(container, split),
+            DockMessage::OpenChip(chain, device) => self.open_chip(chain, device),
             DockMessage::ChainRowEnter(chain) => self.view.hovered_chain_row = Some(chain),
+            DockMessage::FoldHover(rack, over) => self.hover_fold(rack, over),
+            DockMessage::RowHover(pointer) => self.hover_row(pointer),
             // Only forgets the row itself: the next one may have been entered first.
             DockMessage::ChainRowExit(chain) => {
                 if self.view.hovered_chain_row == Some(chain) {
                     self.view.hovered_chain_row = None;
                 }
             }
-            DockMessage::AddChain(container) => self.add_chain_to(container, None),
-            DockMessage::AddLayer(container) => {
-                let track = self
-                    .session
-                    .as_ref()
-                    .and_then(|session| session.state().track_of_device(container));
-                if let Some(track) = track {
-                    return self.open_picker(track, PickerPurpose::LayerIn(container));
-                }
+            DockMessage::AddChain(container, device) => {
+                self.add_chain_to(container, device.map(DeviceKind::Stock));
             }
-            DockMessage::SlotMenu(chain) => self.open_slot_menu(chain),
+            DockMessage::AddChainMenu(container) => self.open_chain_menu(container),
+            DockMessage::NewPluginChain(container) => {
+                let destination = Destination::NewChain(container);
+                return self.open_plugin_popup(PluginPopup::browser(destination));
+            }
+            DockMessage::SlotMenu(at) => self.open_slot_menu(at),
             DockMessage::MoveChain { chain, by } => self.move_chain(chain, by),
             DockMessage::RemoveChain(chain) => {
                 self.release_piano_roll();
                 self.apply_edit(EditCommand::ChainRemove { chain });
-            }
-            DockMessage::LayerChain(chain) => {
-                let found = self.session.as_ref().and_then(|session| {
-                    let state = session.state();
-                    let part = state.chains.get(&chain)?.part?;
-                    let track = state.track_of_device(state.container_of(chain)?)?;
-                    Some((track, part))
-                });
-                if let Some((track, part)) = found {
-                    return self.open_picker(track, PickerPurpose::Layer(part));
-                }
             }
             DockMessage::StopLayering(chain) => {
                 self.release_piano_roll();
@@ -389,14 +491,27 @@ impl App {
             DockMessage::DeleteSelected => self.delete_selected_devices(),
             DockMessage::GroupSelected => self.group_selected_devices(),
             DockMessage::InsertContainer => self.insert_container(),
-            DockMessage::AddContainer(target) => self.add_container(target, None),
+            DockMessage::AddContainer(at) => self.add_container(at),
             DockMessage::UnwrapSelected => self.unwrap_selected_container(),
+            DockMessage::SetMixerView(container, mixer) => {
+                if mixer {
+                    self.view.folded_containers.remove(&container);
+                    self.view.mixer_containers.insert(container);
+                } else {
+                    self.view.mixer_containers.remove(&container);
+                }
+            }
             DockMessage::AddInstrument(track) => {
                 return self.open_picker(track, PickerPurpose::Add);
             }
             DockMessage::ReorderStart(device) => {
-                self.select_device(device);
-                self.view.hovered_chain_row = None;
+                // A device listed on a collapsed container has no card: it is taken from its
+                // chain's row, which the pointer is already on.
+                let listed = self.listed_in(device);
+                if listed.is_none() {
+                    self.select_device(device);
+                }
+                self.view.hovered_chain_row = listed;
                 self.view.device_drag = Some(DeviceDrag {
                     device,
                     grab_x: None,
@@ -498,13 +613,10 @@ impl App {
     pub(crate) fn open_picker(&mut self, track: TrackId, purpose: PickerPurpose) -> Task<Message> {
         let choice = match purpose {
             PickerPurpose::Change(target) => self.generator_in_use(target),
-            PickerPurpose::Add
-            | PickerPurpose::Layer(_)
-            | PickerPurpose::LayerIn(_)
-            | PickerPurpose::ForPart(_) => None,
+            PickerPurpose::Add | PickerPurpose::ForPart(_) => None,
         }
         .unwrap_or_default();
-        let (rows, _) = instruments::rows(&self.plugin_catalog, "");
+        let (rows, _) = instruments::rows(&self.plugin_catalog, "", InstrumentFilter::All);
         let follow = instruments::follow(&rows, &choice);
         self.view.generator_picker = Some(GeneratorPicker {
             track,
@@ -526,7 +638,8 @@ impl App {
             return Task::none();
         };
         picker.search = search;
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &picker.search);
+        let (rows, _) =
+            instruments::rows(&self.plugin_catalog, &picker.search, InstrumentFilter::All);
         picker.choice = instruments::keep(&rows, picker.choice.clone());
         instruments::follow(&rows, &picker.choice)
     }
@@ -536,7 +649,8 @@ impl App {
         let Some(picker) = self.view.generator_picker.as_mut() else {
             return Task::none();
         };
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &picker.search);
+        let (rows, _) =
+            instruments::rows(&self.plugin_catalog, &picker.search, InstrumentFilter::All);
         picker.choice = instruments::step(&rows, picker.choice.clone(), by);
         instruments::follow(&rows, &picker.choice)
     }
@@ -545,7 +659,8 @@ impl App {
         let Some(picker) = &self.view.generator_picker else {
             return;
         };
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &picker.search);
+        let (rows, _) =
+            instruments::rows(&self.plugin_catalog, &picker.search, InstrumentFilter::All);
         if instruments::is_listed(&rows, &picker.choice) {
             self.choose_generator(&picker.choice.clone());
         }
@@ -571,41 +686,17 @@ impl App {
             }
             PickerPurpose::Change(_) => self.replace_generator(picker.track, device),
             PickerPurpose::Add => self.add_instrument(picker.track, None, device),
-            PickerPurpose::Layer(part) | PickerPurpose::ForPart(part) => {
+            PickerPurpose::ForPart(part) => {
                 self.add_instrument(picker.track, Some(part), device);
             }
-            PickerPurpose::LayerIn(container) => self.add_chain_to(container, Some(device)),
         }
     }
 
-    /// Swaps a chain's instrument. A chain still named after the old one takes the new name,
-    /// in the same undo step.
     fn replace_chain_generator(&mut self, chain: ChainId, device: DeviceKind) {
-        let Some(state) = self.session.as_ref().map(|session| session.state()) else {
-            return;
-        };
-        let target = DeviceTarget::Chain(chain);
-        let Some(old) = generator_of(state, target) else {
-            return;
-        };
-        let named_after_it = state
-            .chains
-            .get(&chain)
-            .zip(state.devices.get(&old))
-            .is_some_and(|(chain, device)| chain.name == device.name);
-        self.begin_gesture("Change instrument".to_owned());
-        if self.gesture.is_none() {
-            return;
-        }
-        self.apply_edit(EditCommand::GeneratorReplace { target, device });
-        let new_name = self.session.as_ref().and_then(|session| {
-            let id = generator_of(session.state(), target)?;
-            Some(session.state().devices.get(&id)?.name.clone())
+        self.apply_edit(EditCommand::GeneratorReplace {
+            target: DeviceTarget::Chain(chain),
+            device,
         });
-        if named_after_it && let Some(name) = new_name {
-            self.apply_edit(EditCommand::ChainRename { chain, name });
-        }
-        self.end_gesture();
     }
 
     pub(crate) fn replace_generator(&mut self, track: TrackId, device: DeviceKind) {
@@ -621,11 +712,11 @@ impl App {
         }
     }
 
-    /// Adds `device` at the end of `target`'s chain and shows and selects it.
-    fn add_device(&mut self, target: DeviceTarget, device: StockDevice) {
+    /// Adds `device` to a chain and shows and selects it.
+    fn add_device(&mut self, InsertAt { target, index }: InsertAt, device: StockDevice) {
         let applied = self.apply_edit(EditCommand::DeviceInsert {
             target,
-            index: None,
+            index,
             name: None,
             device: DeviceKind::Stock(device),
         });
@@ -635,6 +726,7 @@ impl App {
         self.view.dock_tab = DockTab::Devices;
         self.show_target(target);
         self.view.selected_device = Some(DeviceId::new(created));
+        self.fold_rack_hiding(DeviceId::new(created));
     }
 
     /// Selects `device` alone.
@@ -704,8 +796,17 @@ impl App {
         self.show_chain(chain);
     }
 
+    /// The menu of "+ Add chain".
+    fn open_chain_menu(&mut self, container: DeviceId) {
+        let Some(card) = self.device_row().and_then(|row| row.card(container)) else {
+            return;
+        };
+        let point = self.menu_point(card.left);
+        self.open_context_menu(MenuSubject::NewChain(container), point);
+    }
+
     /// Adds a chain to `container`, with `device` in it, and opens it.
-    fn add_chain_to(&mut self, container: DeviceId, device: Option<DeviceKind>) {
+    pub(super) fn add_chain_to(&mut self, container: DeviceId, device: Option<DeviceKind>) {
         let applied = self.apply_edit(EditCommand::ChainAdd {
             container,
             name: None,
@@ -736,10 +837,29 @@ impl App {
 
     /// Folding never leaves a device selected inside, where Delete would reach it unseen.
     fn toggle_fold(&mut self, container: DeviceId) {
+        // The link under the pointer moves away, and no exit is reported for it.
+        self.view.fold_hover = None;
         if self.view.folded_containers.remove(&container) {
+            // Unfolding an instrument rack hides what came after it.
+            self.select_container_if_hidden(container);
             return;
         }
         self.view.folded_containers.insert(container);
+        self.select_container_if_hidden(container);
+    }
+
+    fn set_split_view(&mut self, container: DeviceId, split: bool) {
+        if split {
+            self.view.folded_containers.remove(&container);
+            self.view.split_containers.insert(container);
+            self.select_container_if_hidden(container);
+        } else {
+            self.view.split_containers.remove(&container);
+        }
+    }
+
+    /// Selects `container` when the selected device has no card inside it any more.
+    fn select_container_if_hidden(&mut self, container: DeviceId) {
         let hidden = self.view.selected_device.is_some_and(|device| {
             let row = self.device_row();
             device != container && row.is_some_and(|row| row.card(device).is_none())
@@ -749,16 +869,25 @@ impl App {
         }
     }
 
-    fn open_slot_menu(&mut self, chain: ChainId) {
-        let slot = self.device_row().and_then(|row| {
-            row.items
-                .iter()
-                .copied()
-                .find(|placed| placed.item == Item::Slot(chain))
+    fn open_slot_menu(&mut self, at: InsertAt) {
+        let placed = self.device_row().and_then(|row| {
+            row.items.iter().copied().find(|placed| match placed.item {
+                Item::Gap { owner, index, .. } => owner == at.target && Some(index) == at.index,
+                Item::Slot(chain) => at.index.is_none() && at.target == DeviceTarget::Chain(chain),
+                Item::Card { .. } | Item::Space | Item::InstrumentTab(_) => false,
+            })
         });
-        if let Some(slot) = slot {
-            let at = self.under_header_at(slot.left);
-            self.open_context_menu(MenuSubject::AddTo(chain), at);
+        // A split view has no row items for its chains: the menu opens under the container.
+        let left = placed.map(|placed| placed.left).or_else(|| {
+            let DeviceTarget::Chain(chain) = at.target else {
+                return None;
+            };
+            let container = self.session.as_ref()?.state().container_of(chain)?;
+            Some(self.device_row()?.card(container)?.left)
+        });
+        if let Some(left) = left {
+            let point = self.menu_point(left);
+            self.open_context_menu(MenuSubject::AddTo(at), point);
         }
     }
 
@@ -808,8 +937,23 @@ impl App {
 
     /// The point under the right end of `device`'s header, for a menu its button opens.
     fn under_card_header(&self, device: DeviceId) -> Option<Point> {
-        let card = self.device_row()?.card(device)?;
-        Some(self.under_header_at(card.right() - layout::MENU_WIDTH))
+        let row = self.device_row()?;
+        // An open effect container's menu button is on the strip at the end of its frame.
+        let strip = row.frames.iter().find_map(|frame| {
+            (frame.container == device && frame.head.is_some()).then_some(frame.panel_right)
+        });
+        let right = strip.or_else(|| row.card(device).map(|card| card.right()))?;
+        Some(self.under_header_at(right - layout::MENU_WIDTH))
+    }
+
+    /// Where a button in the row opens its menu: at the pointer, so that the menu is under it.
+    /// `x` in the row is used when the pointer has not been over the row.
+    fn menu_point(&self, x: f32) -> Point {
+        let Some(pointer) = self.view.row_pointer else {
+            return self.under_header_at(x);
+        };
+        let dock_top = window_height(self) - self.dock_height();
+        Point::new(self.under_header_at(pointer.x).x, dock_top + pointer.y)
     }
 
     /// The point in the window just under the cards' headers, at `x` in the row.
@@ -848,10 +992,10 @@ impl App {
     }
 
     fn group_selected_devices(&mut self) {
-        let devices = selected_effects(self);
-        if devices.is_empty() {
+        if !can_group(self) {
             return;
         }
+        let devices = selected_effects(self);
         let applied = self.apply_edit(EditCommand::DeviceWrap {
             devices,
             name: None,
@@ -874,11 +1018,16 @@ impl App {
             .zip(last)
             .and_then(|(chain, last)| chain.iter().position(|id| *id == last));
         if let Some(index) = index {
-            self.add_container(target, Some(index + 1));
+            let index = Some(index + 1);
+            self.add_container(InsertAt { target, index });
         }
     }
 
-    fn add_container(&mut self, target: DeviceTarget, index: Option<usize>) {
+    fn add_container(&mut self, InsertAt { target, index }: InsertAt) {
+        let state = self.session.as_ref().map(|session| session.state());
+        if state.is_some_and(|state| !takes_container(state, target)) {
+            return;
+        }
         let applied = self.apply_edit(EditCommand::ContainerAdd {
             target,
             index,
@@ -887,6 +1036,7 @@ impl App {
         if let Some(created) = applied.and_then(|applied| applied.created) {
             self.show_target(target);
             self.select_device(DeviceId::new(created));
+            self.fold_rack_hiding(DeviceId::new(created));
         }
     }
 
@@ -980,6 +1130,17 @@ impl App {
         operation::scroll_by(device_row_id(), AbsoluteOffset { x: by, y: 0.0 })
     }
 
+    /// The chain that lists `device` when it has no card of its own.
+    fn listed_in(&self, device: DeviceId) -> Option<ChainId> {
+        if self.device_row()?.card(device).is_some() {
+            return None;
+        }
+        match self.session.as_ref()?.state().chain_owner(device)? {
+            DeviceTarget::Chain(chain) => Some(chain),
+            DeviceTarget::Track(_) | DeviceTarget::Master | DeviceTarget::Group(_) => None,
+        }
+    }
+
     /// Follows the pointer with the dragged card; nothing moves in the chain until release.
     fn reorder_device_to(&mut self, window_x: f32) {
         let pointer_x = window_x - self.browser_width() + device_row_scroll(self);
@@ -989,11 +1150,12 @@ impl App {
         let Some(drag) = self.view.device_drag.as_mut() else {
             return;
         };
-        let Some(card) = row.card(drag.device) else {
-            return;
-        };
+        // A listed device has no card, so nothing floats.
+        let grab_x = row
+            .card(drag.device)
+            .map_or(0.0, |card| pointer_x - card.left);
         drag.pointer_x = pointer_x;
-        drag.grab_x.get_or_insert(pointer_x - card.left);
+        drag.grab_x.get_or_insert(grab_x);
     }
 
     /// Where the dragged card would go: the end of the chain whose row is under the pointer,
@@ -1003,19 +1165,27 @@ impl App {
         let state = self.session.as_ref()?.state();
         let target = self.view.dock_target?;
         let row = self.device_row()?;
+        let moves_container = state.devices.get(&drag.device).is_some_and(|device| {
+            matches!(device.kind, DeviceKind::Container(_))
+                && device.category() == DeviceCategory::Effect
+        });
         if let Some(chain) = self.view.hovered_chain_row
             && let Some(devices) = chain_of(state, DeviceTarget::Chain(chain))
             && !is_within(state, chain, drag.device)
+            && (!moves_container || takes_container(state, DeviceTarget::Chain(chain)))
         {
             let others = devices.iter().filter(|id| **id != drag.device).count();
             return Some((DeviceTarget::Chain(chain), others));
         }
+        // A listed device goes only onto a chain's row.
+        row.card(drag.device)?;
         Some(row.landing(state, target, drag.device, drag.pointer_x))
     }
 
     pub(crate) fn end_device_reorder(&mut self) {
         let landing = self.drag_landing();
-        let from = self.view.device_drag.and_then(|drag| {
+        let drag = self.view.device_drag.take();
+        let from = drag.and_then(|drag| {
             let state = self.session.as_ref()?.state();
             let owner = state.chain_owner(drag.device)?;
             let index = chain_of(state, owner)?
@@ -1023,8 +1193,18 @@ impl App {
                 .position(|id| *id == drag.device)?;
             Some((drag.device, owner, index))
         });
-        self.view.device_drag = None;
-        let (Some((owner, index)), Some((device, from_owner, from_index))) = (landing, from) else {
+        let Some((device, from_owner, from_index)) = from else {
+            return;
+        };
+        // A press and release on a listed device, or one that stayed on its own row, opens it.
+        if let Some(chain) = self.listed_in(device) {
+            let own = self.view.hovered_chain_row == Some(chain);
+            if drag.is_some_and(|drag| drag.grab_x.is_none()) || own {
+                self.open_chip(chain, device);
+                return;
+            }
+        }
+        let Some((owner, index)) = landing else {
             return;
         };
         if owner != from_owner || index != from_index {
@@ -1085,6 +1265,26 @@ mod card_tests {
     use crate::dock::piano_roll::instruments::{InstrumentMessage, RenameTarget};
     use crate::menus::{self, Entry};
 
+    /// An effect container on the master with a gain in its one chain.
+    fn master_container(app: &mut App) -> (DeviceId, ChainId, DeviceId) {
+        app.view.dock_target = Some(DeviceTarget::Master);
+        let add = EditCommand::ContainerAdd {
+            target: DeviceTarget::Master,
+            index: None,
+            name: None,
+        };
+        let container = DeviceId::new(edit(app, add).unwrap());
+        let chain = app.open_chain(container).unwrap();
+        let gain = EditCommand::DeviceInsert {
+            target: DeviceTarget::Chain(chain),
+            index: None,
+            name: None,
+            device: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
+        };
+        let gain = DeviceId::new(edit(app, gain).unwrap());
+        (container, chain, gain)
+    }
+
     fn send(app: &mut App, message: DockMessage) {
         drop(app.update(Message::Dock(message)));
     }
@@ -1102,7 +1302,7 @@ mod card_tests {
             send(
                 &mut app,
                 DockMessage::AddDevice {
-                    target,
+                    at: target.into(),
                     device: StockDevice::Gain(GainParams::default()),
                 },
             );
@@ -1265,8 +1465,47 @@ mod card_tests {
         container: DeviceId,
         chain: ChainId,
         instrument: DeviceId,
-        first: DeviceId,
-        second: DeviceId,
+    }
+
+    #[test]
+    fn an_effect_goes_in_at_the_gap_it_was_added_from() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let master = DeviceTarget::Master;
+        app.view.dock_target = Some(master);
+        let gain = StockDevice::Gain(GainParams::default());
+        let add = |app: &mut App, index| {
+            let at = InsertAt {
+                target: master,
+                index,
+            };
+            send(
+                app,
+                DockMessage::AddDevice {
+                    at,
+                    device: gain.clone(),
+                },
+            );
+        };
+        add(&mut app, None);
+        add(&mut app, None);
+        let [first, last] = devices(&app, master)[..] else {
+            panic!("two effects");
+        };
+        let middle = InsertAt {
+            target: master,
+            index: Some(1),
+        };
+
+        add(&mut app, middle.index);
+        let stock = devices(&app, master);
+        assert_eq!((stock[0], stock[2]), (first, last));
+
+        send(&mut app, DockMessage::AddContainer(middle));
+        let with_container = devices(&app, master);
+        let container = &state(&app).devices[&with_container[1]];
+        assert!(matches!(container.kind, DeviceKind::Container(_)));
+        assert_eq!(with_container.len(), 4);
     }
 
     fn rig() -> Rig {
@@ -1283,7 +1522,8 @@ mod card_tests {
             };
             DeviceId::new(edit(&mut app, command).unwrap())
         };
-        let (first, second) = (gain(), gain());
+        gain();
+        gain();
         let instrument = state(&app).chains[&chain].devices[0];
         Rig {
             app,
@@ -1292,8 +1532,6 @@ mod card_tests {
             container,
             chain,
             instrument,
-            first,
-            second,
         }
     }
 
@@ -1312,16 +1550,28 @@ mod card_tests {
 
     #[test]
     fn a_card_is_dragged_along_into_and_out_of_a_chain_as_one_step_each() {
-        let Rig {
-            mut app,
-            _dir,
-            track,
-            container,
-            chain,
-            instrument,
-            first,
-            second,
-        } = rig();
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let track = DeviceTarget::Master;
+        app.view.dock_target = Some(track);
+        let command = EditCommand::ContainerAdd {
+            target: track,
+            index: None,
+            name: None,
+        };
+        let container = DeviceId::new(edit(&mut app, command).unwrap());
+        let chain = app.open_chain(container).unwrap();
+        let mut gain = |target| {
+            let command = EditCommand::DeviceInsert {
+                target,
+                index: None,
+                name: None,
+                device: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
+            };
+            DeviceId::new(edit(&mut app, command).unwrap())
+        };
+        let inner = gain(DeviceTarget::Chain(chain));
+        let (first, second) = (gain(track), gain(track));
         let inside = DeviceTarget::Chain(chain);
         let start = [container, first, second];
         let undo = |app: &mut App| drop(app.update(Message::Undo));
@@ -1336,13 +1586,13 @@ mod card_tests {
         let frame = app.device_row().unwrap().frames[0];
         drag_to(&mut app, first, frame.right - 1.0);
         send(&mut app, DockMessage::ReorderEnd);
-        assert_eq!(devices(&app, inside), [instrument, first]);
+        assert_eq!(devices(&app, inside), [inner, first]);
 
-        // Nothing lands ahead of the chain's instrument.
+        // The far left of the frame is the head of its chain.
         let left = app.device_row().unwrap().frames[0].left + 1.0;
         drag_to(&mut app, second, left);
         send(&mut app, DockMessage::ReorderEnd);
-        assert_eq!(devices(&app, inside), [instrument, second, first]);
+        assert_eq!(devices(&app, inside), [second, inner, first]);
         undo(&mut app);
 
         // And back out, past the frame.
@@ -1350,7 +1600,7 @@ mod card_tests {
         drag_to(&mut app, first, out);
         send(&mut app, DockMessage::ReorderEnd);
         assert_eq!(devices(&app, track), [container, first, second]);
-        assert_eq!(devices(&app, inside), [instrument]);
+        assert_eq!(devices(&app, inside), [inner]);
         undo(&mut app);
         undo(&mut app);
         assert_eq!(devices(&app, track), start);
@@ -1358,7 +1608,7 @@ mod card_tests {
         drag_to(&mut app, second, 0.0);
         send(&mut app, DockMessage::ChainRowEnter(chain));
         send(&mut app, DockMessage::ReorderEnd);
-        assert_eq!(devices(&app, inside), [instrument, second]);
+        assert_eq!(devices(&app, inside), [inner, second]);
         undo(&mut app);
         assert_eq!(devices(&app, track), start);
 
@@ -1367,7 +1617,7 @@ mod card_tests {
         send(&mut app, DockMessage::ChainRowEnter(chain));
         send(&mut app, DockMessage::ReorderEnd);
         assert_eq!(devices(&app, track), start);
-        assert_eq!(devices(&app, inside), [instrument]);
+        assert_eq!(devices(&app, inside), [inner]);
     }
 
     #[test]
@@ -1378,21 +1628,20 @@ mod card_tests {
             track,
             container,
             chain,
-            first,
             ..
         } = rig();
         let inside = DeviceTarget::Chain(chain);
         send(
             &mut app,
             DockMessage::AddDevice {
-                target: inside,
+                at: inside.into(),
                 device: StockDevice::Gain(GainParams::default()),
             },
         );
         send(
             &mut app,
             DockMessage::AddDevice {
-                target: inside,
+                at: inside.into(),
                 device: StockDevice::Gain(GainParams::default()),
             },
         );
@@ -1413,8 +1662,8 @@ mod card_tests {
         assert_eq!(app.view.dock_target, Some(track));
         assert_eq!(selected_devices(&app), [early]);
         // A range stays within its chain.
-        send(&mut app, DockMessage::ExtendRange(first));
-        assert_eq!(selected_devices(&app), [first]);
+        send(&mut app, DockMessage::ExtendRange(container));
+        assert_eq!(selected_devices(&app), [container]);
 
         send(&mut app, DockMessage::SelectDevice(late));
         send(&mut app, DockMessage::MoveSelected(-1));
@@ -1490,7 +1739,7 @@ mod card_tests {
     }
 
     #[test]
-    fn a_nested_instrument_adds_a_layer_and_the_tracks_own_adds_an_instrument() {
+    fn only_the_tracks_own_rack_offers_another_instrument() {
         let Rig {
             mut app,
             _dir,
@@ -1528,11 +1777,10 @@ mod card_tests {
             |label: &str, message: DockMessage| Some((label.to_owned(), format!("{message:?}")));
         let instrument_to_track =
             || expected("Add Instrument\u{2026}", DockMessage::AddInstrument(track));
-        let layer = || expected("Add Layer\u{2026}", DockMessage::AddLayer(nested));
         assert_eq!(added(&app, container), instrument_to_track());
         assert_eq!(added(&app, beside), instrument_to_track());
-        assert_eq!(added(&app, nested), layer());
-        assert_eq!(added(&app, instrument), layer());
+        assert_eq!(added(&app, nested), None);
+        assert_eq!(added(&app, instrument), None);
     }
 
     #[test]
@@ -1570,5 +1818,219 @@ mod card_tests {
             assert_eq!(app.status.as_deref(), Some(error));
             assert_eq!(state(&app).chains[&chain].name, name);
         }
+    }
+
+    #[test]
+    fn no_menu_offers_a_container_inside_a_container() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain, gain) = master_container(&mut app);
+        let target = DeviceTarget::Chain(chain);
+        let labels = |app: &App, subject| -> Vec<String> {
+            let entries = menus::context_entries(app, subject).into_iter();
+            entries
+                .filter_map(|entry| match entry {
+                    Entry::Item(item) => Some(item.label),
+                    _ => None,
+                })
+                .filter(|label| label.contains("Container"))
+                .collect()
+        };
+        send(&mut app, DockMessage::SelectDevice(gain));
+        let before = app.session.as_ref().unwrap().state().clone();
+
+        assert!(labels(&app, MenuSubject::AddTo(target.into())).is_empty());
+        assert!(labels(&app, MenuSubject::Device(gain)).is_empty());
+        send(&mut app, DockMessage::GroupSelected);
+        send(&mut app, DockMessage::InsertContainer);
+        send(&mut app, DockMessage::AddContainer(target.into()));
+
+        assert_eq!(app.session.as_ref().unwrap().state(), &before);
+    }
+
+    #[test]
+    fn an_instrument_chain_still_takes_a_container() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain) = wrap(&mut app);
+        let state = app.session.as_ref().unwrap().state();
+
+        assert!(takes_container(state, DeviceTarget::Chain(chain)));
+        let at = DeviceTarget::Chain(chain).into();
+        send(&mut app, DockMessage::AddContainer(at));
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(state.chains[&chain].devices.len(), 2);
+    }
+
+    #[test]
+    fn the_add_menu_opens_at_the_pointer() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain, _) = master_container(&mut app);
+        let pointer = Point::new(300.0, 150.0);
+
+        send(&mut app, DockMessage::RowHover(Some(pointer)));
+        // Opening the menu covers the row, which reports the pointer gone.
+        send(&mut app, DockMessage::RowHover(None));
+        let at = DeviceTarget::Chain(chain).into();
+        send(&mut app, DockMessage::SlotMenu(at));
+
+        let menu = app.view.context_menu.expect("a menu opens");
+        let dock_top = window_height(&app) - app.dock_height();
+        let x = app.browser_width() + pointer.x;
+        assert_eq!(menu.at, Point::new(x, dock_top + pointer.y));
+    }
+
+    #[test]
+    fn a_row_that_reports_its_scroll_leaves_the_menu_open() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (_, chain, _) = master_container(&mut app);
+        let at = DeviceTarget::Chain(chain).into();
+        send(&mut app, DockMessage::SlotMenu(at));
+
+        // The strip closes under the menu, and the narrower row reports itself.
+        send(&mut app, DockMessage::RowScrolled(12.0));
+
+        assert!(app.view.context_menu.is_some());
+    }
+
+    #[test]
+    fn a_chain_with_gain_is_one_undo_step() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, ..) = master_container(&mut app);
+        let before = app.session.as_ref().unwrap().state().clone();
+        let gain = StockDevice::Gain(Default::default());
+
+        send(&mut app, DockMessage::AddChain(container, Some(gain)));
+
+        let chain = app.open_chain(container).unwrap();
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(state.chains[&chain].devices.len(), 1);
+        let _ = app.update(Message::Undo);
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(state.chains, before.chains);
+        assert_eq!(state.devices, before.devices);
+    }
+
+    #[test]
+    fn the_new_chain_menu_offers_empty_gain_eq_and_plugin() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, ..) = master_container(&mut app);
+
+        send(&mut app, DockMessage::AddChainMenu(container));
+
+        let menu = app.view.context_menu.expect("a menu opens");
+        assert_eq!(menu.subject, MenuSubject::NewChain(container));
+        let labels: Vec<String> = menus::context_entries(&app, menu.subject)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Entry::Item(item) => Some(item.label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Empty Chain",
+                "Chain with Gain",
+                "Chain with Parametric EQ",
+                "Chain with Plugin\u{2026}",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plugin_picked_for_a_new_chain_makes_the_chain() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, ..) = master_container(&mut app);
+        app.plugin_catalog = crate::instruments::tests::catalog();
+        let plugin = app.plugin_catalog.plugins[1].clone();
+
+        send(&mut app, DockMessage::NewPluginChain(container));
+        let chosen = DockMessage::ChoosePlugin(plugin.format, plugin.id.clone());
+        send(&mut app, chosen);
+
+        assert_eq!(app.view.plugin_popup, None);
+        let chain = app.open_chain(container).unwrap();
+        let state = app.session.as_ref().unwrap().state();
+        let [device] = state.chains[&chain].devices[..] else {
+            panic!("the plugin alone");
+        };
+        assert_eq!(state.devices[&device].category(), DeviceCategory::Effect);
+    }
+
+    /// A press on an effect listed by the folded container, with the gain in its first chain.
+    fn pressed_in_the_list(app: &mut App) -> (DeviceId, ChainId, ChainId, DeviceId) {
+        let (container, first, gain) = master_container(app);
+        let second = add_chain(app, container, "B", None, None);
+        app.view.folded_containers.insert(container);
+        app.view.selected_device = None;
+        send(app, DockMessage::ReorderStart(gain));
+        (container, first, second, gain)
+    }
+
+    #[test]
+    fn a_press_and_release_selects_a_listed_effect() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, first, _, gain) = pressed_in_the_list(&mut app);
+
+        send(&mut app, DockMessage::ReorderEnd);
+
+        assert!(!app.view.folded_containers.contains(&container));
+        assert_eq!(app.open_chain(container), Some(first));
+        assert_eq!(app.view.selected_device, Some(gain));
+    }
+
+    #[test]
+    fn a_click_that_trembles_still_selects_it() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, _, _, gain) = pressed_in_the_list(&mut app);
+
+        send(&mut app, DockMessage::ReorderMove(40.0));
+        send(&mut app, DockMessage::ReorderEnd);
+
+        assert!(!app.view.folded_containers.contains(&container));
+        assert_eq!(app.view.selected_device, Some(gain));
+    }
+
+    #[test]
+    fn a_listed_effect_dragged_onto_a_chain_moves_there_in_one_step() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, first, second, gain) = pressed_in_the_list(&mut app);
+        let before = app.session.as_ref().unwrap().state().clone();
+
+        send(&mut app, DockMessage::ReorderMove(40.0));
+        send(&mut app, DockMessage::ChainRowExit(first));
+        send(&mut app, DockMessage::ChainRowEnter(second));
+        send(&mut app, DockMessage::ReorderEnd);
+
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(state.chains[&second].devices, [gain]);
+        assert!(app.view.folded_containers.contains(&container));
+        let _ = app.update(Message::Undo);
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(state.chains, before.chains);
+    }
+
+    #[test]
+    fn a_listed_effect_dropped_elsewhere_stays() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, first, _, gain) = pressed_in_the_list(&mut app);
+
+        send(&mut app, DockMessage::ReorderMove(900.0));
+        send(&mut app, DockMessage::ChainRowExit(first));
+        send(&mut app, DockMessage::ReorderEnd);
+
+        let state = app.session.as_ref().unwrap().state();
+        assert_eq!(state.chains[&first].devices, [gain]);
+        assert!(app.view.folded_containers.contains(&container));
     }
 }

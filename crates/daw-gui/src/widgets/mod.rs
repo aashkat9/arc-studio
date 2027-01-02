@@ -5,4 +5,5 @@ pub mod gesture;
 pub mod knob;
 pub mod meter;
 pub mod param_knob;
+pub mod rack_icon;
 pub mod waveform;

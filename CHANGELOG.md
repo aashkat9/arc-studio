@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.1
+
+- Add a track in a wider card: filter instruments by Built in or Plugins, and start with an **Instrument rack** of several, each with its own notes, as one undo step.
+- The effect plugin list has kinds, vendors and Up, Down and Enter.
+- An instrument in a rack has one name everywhere: rename it on its card, in the rack, in the piano roll or in the Mixer and all of them follow. It takes the new name when you change the instrument. An older project whose two names differ opens with the one you typed.
+- An effect container looks and works like the instrument rack, in pink: a list of its chains beside the open one, **+ Add chain** (empty, or starting with an effect or plugin), and **Collapse** for a list of every chain and its effects, which you can click or drag to another chain. It also shows as a **Signal split**.
+- The app no longer puts an effect container inside another. Projects that have one open and sound as before.
+- Several instruments show as an **Instrument rack**, as rows or as mixer strips, and **+ Instrument** beside a single instrument starts one. **Collapse** shrinks it to a list of its instruments and their effects; click one to open it again.
+- Layering two instruments on the same notes is gone from the app. Projects that do it open and sound as before, and **Stop Layering** separates them.
+- While an instrument of a rack is open, the Devices tab shows only that instrument's chain; collapse the rack to see the track's effects. With the pointer over a chain, its frame opens at the right to add effects.
+- Effects are no longer added between two cards: use the add card, or the right edge of a chain's frame.
+- In the Mixer, a click on the cards stacked behind a folded strip unfolds it.
+- The Devices dock starts 30 px taller, so that devices inside an effect container do not scroll. A height you have set yourself is kept.
+
 ## 0.4.0
 
 - Projects from 0.3.0 and earlier open in a new project format, which older versions cannot open. Before the first change to such a file, Arc keeps the original beside it under its format number, such as `<name> (format 15).arc`.

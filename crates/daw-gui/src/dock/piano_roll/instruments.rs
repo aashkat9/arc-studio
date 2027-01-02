@@ -34,7 +34,7 @@ const ROW_GAP: f32 = 2.0;
 const HANDLE_WIDTH: f32 = 6.0;
 const HANDLE_LINE: f32 = 2.0;
 /// The name of the container that + Instrument makes.
-const CONTAINER_NAME: &str = "Instruments";
+const CONTAINER_NAME: &str = "Instrument rack";
 
 /// Which instrument of a track the piano roll writes for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub struct InstrumentPick {
     pub all: bool,
 }
 
-/// One instrument, or several layered on one part.
+/// One instrument, or several of an old project that share a part.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InstrumentRow {
     pub part: PartNumber,
@@ -218,7 +218,6 @@ pub enum InstrumentMessage {
     ResizeTo(f32),
     ResizeEnd,
     Add,
-    Layer(PartNumber),
     ChangeInstrument(DeviceTarget),
     Pointer(Point),
     /// The pointer came onto the row of a part, or left it.
@@ -395,9 +394,6 @@ impl App {
             InstrumentMessage::Add => {
                 return self.open_picker(track, PickerPurpose::Add);
             }
-            InstrumentMessage::Layer(part) => {
-                return self.open_picker(track, PickerPurpose::Layer(part));
-            }
             InstrumentMessage::ChangeInstrument(target) => {
                 return self.open_picker(track, PickerPurpose::Change(target));
             }
@@ -460,7 +456,7 @@ impl App {
         Task::none()
     }
 
-    fn show_instrument(&mut self, track: TrackId, part: PartNumber) {
+    pub(crate) fn show_instrument(&mut self, track: TrackId, part: PartNumber) {
         self.choose_instrument(track, InstrumentPick { part, all: false });
     }
 
@@ -604,7 +600,10 @@ impl App {
         };
         let existing = instrument_container(state, track).map(|(id, _)| id);
         let devices = found.device_chain.to_vec();
-        self.begin_gesture("Add instrument".to_owned());
+        let owns_gesture = self.gesture.is_none();
+        if owns_gesture {
+            self.begin_gesture("Add instrument".to_owned());
+        }
         if self.gesture.is_none() {
             return;
         }
@@ -624,7 +623,9 @@ impl App {
             };
             self.apply_edit(add)?.created.map(ChainId::new)
         });
-        self.end_gesture();
+        if owns_gesture {
+            self.end_gesture();
+        }
         if let (Some(container), Some(added)) = (container, added) {
             // A layer plays a part that another chain already does: open the new one.
             self.view.open_chains.insert(container, added);
@@ -632,7 +633,7 @@ impl App {
         let Some(added) = added else {
             // No half-made container stays. Without the wrap the step is empty, and there is
             // nothing to take back.
-            if existing.is_none() && container.is_some() {
+            if owns_gesture && existing.is_none() && container.is_some() {
                 self.undo();
             }
             return;
@@ -644,6 +645,22 @@ impl App {
         if let Some(new_part) = new_part {
             self.show_instrument(track, new_part);
         }
+    }
+
+    /// Puts a new track's only instrument in a rack, ready for more layers.
+    pub(crate) fn wrap_in_rack(&mut self, track: TrackId) {
+        let Some(devices) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.state().tracks.get(&track))
+            .map(|track| track.device_chain.to_vec())
+        else {
+            return;
+        };
+        self.apply_edit(EditCommand::DeviceWrap {
+            devices,
+            name: Some(CONTAINER_NAME.to_owned()),
+        });
     }
 
     fn start_instrument_rename(&mut self, target: RenameTarget) -> Task<Message> {
@@ -1113,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_the_parts_and_layered_chains_share_one() {
+    fn rows_follow_the_parts_and_chains_on_one_share_a_row() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
         let (container, first) = wrap(&mut app);
@@ -1275,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn a_layered_instrument_shares_its_rows_part() {
+    fn an_instrument_added_to_a_part_shares_its_row() {
         let dir = TempDir::new().unwrap();
         let (mut app, track, _) = two(&dir);
 
@@ -1339,7 +1356,6 @@ mod tests {
             [
                 "Move Selected Notes Here",
                 "Copy Selected Notes Here",
-                "Stop Layering",
                 "Move Up",
                 "Move Down",
                 "Remove Instrument"
@@ -1353,11 +1369,19 @@ mod tests {
             [
                 "Move Selected Notes Here",
                 "Copy Selected Notes Here",
-                "Stop Layering",
                 "Move Up"
             ]
         );
+        // Layering is offered nowhere, and undoing it only on a shared part.
+        let layering = |app: &App| -> Vec<String> {
+            let labels = menu(app, track, part("2"))
+                .into_iter()
+                .map(|(label, _)| label);
+            labels.filter(|label| label.contains("Layer")).collect()
+        };
+        assert!(layering(&app).is_empty());
         app.add_instrument(track, Some(part("2")), synth());
+        assert_eq!(layering(&app), ["Stop Layering >"]);
         assert!(off(&app, track, part("2")).contains(&"Move Down".to_owned()));
         let shared = menu(&app, track, part("2"));
         for label in ["Rename >", "Change Instrument >", "Stop Layering >"] {

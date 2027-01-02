@@ -1,59 +1,49 @@
-//! The card of a container: a row for each chain, with its mixer, and a button that adds one.
-//! The open chain's devices are shown beside the card (see `row_layout`).
+//! What every view of a container reads about its chains, and a chain's name and trouble mark.
 
 use std::collections::BTreeMap;
 
 use daw_model::{
-    ChainId, Container, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, EditCommand,
-    ExternalDeviceStatus, ProjectState,
+    Chain, ChainId, Container, DeviceId, DeviceInstance, DeviceKind, ExternalDeviceStatus,
+    ProjectState,
 };
-use iced::widget::{
-    Space, button, column, container, mouse_area, row, slider, text_input, tooltip,
-};
-use iced::{Alignment, Color, Element, Length};
+use iced::widget::{container, text_input, tooltip};
+use iced::{Color, Element, Length};
 
-use crate::app::{App, Message, MeterKey};
-use crate::layout;
+use crate::app::{App, Message};
 use crate::theme::{self, Icon};
-use crate::track_style::{chain_color, chain_number};
-use crate::tracks::mute_solo_button;
-use crate::widgets::knob::knob;
-use crate::widgets::meter::stereo_bar_meter;
+use crate::track_style::chain_color;
 
-use super::DockMessage;
-use super::add_beside;
 use super::external_card::{clipped, problem};
 use super::piano_roll::instruments::{InstrumentMessage, RenameTarget, rename_field_id};
 
-pub(super) const CHAIN_ROW_HEIGHT: f32 = 43.0;
-const ROW_GAP: f32 = 4.0;
-const BAR_WIDTH: f32 = 3.0;
-const NUMBER_WIDTH: f32 = 14.0;
-const METER_WIDTH: f32 = 44.0;
-
 /// One chain as the card lists it.
 #[derive(Debug, PartialEq)]
-struct ChainRow {
-    chain: ChainId,
-    /// Which of the track's instruments it is, counted from 1. Layered chains share a number,
-    /// and only the chains of a track's own instrument container have one.
-    number: Option<usize>,
-    color: Color,
-    open: bool,
+pub(super) struct ChainRow {
+    pub chain: ChainId,
+    /// Its place in the list, counted from 1.
+    pub number: usize,
+    pub color: Color,
+    pub open: bool,
     /// Whether a container is among its devices.
-    has_container: bool,
+    pub has_container: bool,
     /// Why a plugin in it makes no sound.
-    trouble: Option<String>,
+    pub trouble: Option<String>,
 }
 
-fn chain_rows(app: &App, state: &ProjectState, id: DeviceId, found: &Container) -> Vec<ChainRow> {
+pub(super) fn chain_rows(
+    app: &App,
+    state: &ProjectState,
+    id: DeviceId,
+    found: &Container,
+) -> Vec<ChainRow> {
     let open = app.open_chain(id);
     let plugins = app.telemetry.as_ref().map(|telemetry| &telemetry.plugins);
     found
         .chains
         .iter()
         .filter_map(|id| Some((*id, state.chains.get(id)?)))
-        .map(|(chain_id, chain)| {
+        .enumerate()
+        .map(|(place, (chain_id, chain))| {
             let has_container = chain.devices.iter().any(|device| {
                 matches!(
                     state.devices.get(device).map(|device| &device.kind),
@@ -62,7 +52,7 @@ fn chain_rows(app: &App, state: &ProjectState, id: DeviceId, found: &Container) 
             });
             ChainRow {
                 chain: chain_id,
-                number: chain_number(state, chain_id),
+                number: place + 1,
                 color: chain_color(state, chain_id),
                 open: open == Some(chain_id),
                 has_container,
@@ -85,7 +75,7 @@ fn trouble_in(
         .find_map(|device| trouble_of(state, plugins, device))
 }
 
-fn trouble_of(
+pub(super) fn trouble_of(
     state: &ProjectState,
     plugins: Option<&BTreeMap<DeviceId, ExternalDeviceStatus>>,
     device: &DeviceInstance,
@@ -104,80 +94,15 @@ fn trouble_of(
     }
 }
 
-pub(super) fn body<'a>(
-    app: &'a App,
-    state: &'a ProjectState,
-    id: DeviceId,
-    found: &'a Container,
-) -> Element<'a, Message> {
-    let rows = chain_rows(app, state, id, found);
-    column(rows.into_iter().map(|found| chain_view(app, state, found)))
-        .spacing(ROW_GAP)
-        .into()
-}
-
-/// The button that adds to the container, kept at the bottom of the card.
-pub(super) fn footer<'a>(
-    state: &ProjectState,
-    id: DeviceId,
-    found: &Container,
-) -> Element<'a, Message> {
-    let (label, message) = match found.category {
-        DeviceCategory::Generator => {
-            let message = add_beside(state, id).unwrap_or(DockMessage::AddLayer(id));
-            let label = if matches!(message, DockMessage::AddLayer(_)) {
-                "Layer"
-            } else {
-                "Instrument"
-            };
-            (label, message)
-        }
-        DeviceCategory::Effect => ("Chain", DockMessage::AddChain(id)),
-    };
-    let content = row![
-        theme::icon(Icon::Plus).size(theme::SMALL_GLYPH_SIZE),
-        theme::body(label)
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    button(container(content).center(Length::Fill))
-        .width(Length::Fill)
-        .height(layout::CARD_BUTTON_HEIGHT)
-        .padding(0)
-        .style(theme::flat_button(true))
-        .on_press(Message::Dock(message))
-        .into()
-}
-
-fn chain_view<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Element<'a, Message> {
-    let id = found.chain;
-    let Some(chain) = state.chains.get(&id) else {
-        return Space::new().into();
-    };
-    let mixer = move |gain_db, pan, mute, solo| EditCommand::ChainSetMixer {
-        chain: id,
-        gain_db,
-        pan,
-        mute,
-        solo,
-    };
-    let bar = container(Space::new())
-        .width(BAR_WIDTH)
-        .height(Length::Fill)
-        .style(theme::rounded(found.color, BAR_WIDTH / 2.0));
-    let number = found
-        .number
-        .map(|number| theme::small(number.to_string()).width(NUMBER_WIDTH));
-    let nested = found
-        .has_container
-        .then(|| theme::icon(Icon::Boxes).size(theme::SMALL_GLYPH_SIZE));
+/// A chain's name, or the field that renames it.
+pub(super) fn chain_name<'a>(app: &'a App, id: ChainId, chain: &'a Chain) -> Element<'a, Message> {
     let renaming = app
         .view
         .instrument_list
         .renaming
         .as_ref()
         .filter(|(target, _)| *target == RenameTarget::Chain(id));
-    let name: Element<'a, Message> = match renaming {
+    match renaming {
         Some((_, text)) => text_input("Chain name", text)
             .id(rename_field_id())
             .on_input(|text| Message::Instrument(InstrumentMessage::RenameChanged(text)))
@@ -187,90 +112,27 @@ fn chain_view<'a>(app: &'a App, state: &'a ProjectState, found: ChainRow) -> Ele
             .width(Length::Fill)
             .into(),
         None => clipped(theme::label(chain.name.as_str()).color(theme::TEXT)),
-    };
-    let trouble = found.trouble.map(|reason| {
-        tooltip(
-            theme::icon(Icon::TriangleAlert).color(theme::MUTE),
-            container(theme::small(reason))
-                .padding(6)
-                .style(theme::card(theme::RAISED, 6.0)),
-            tooltip::Position::Top,
-        )
-    });
-    let mute = mute_solo_button(
-        "M",
-        chain.mute,
-        theme::MUTE,
-        theme::RAISED,
-        Message::Edit(mixer(None, None, Some(!chain.mute), None)),
-    );
-    let solo = mute_solo_button(
-        "S",
-        chain.solo,
-        theme::CYCLE,
-        theme::RAISED,
-        Message::Edit(mixer(None, None, None, Some(!chain.solo))),
-    );
-    let title = row![]
-        .extend(number.map(Element::from))
-        .extend(nested.map(Element::from))
-        .push(name)
-        .extend(trouble.map(Element::from))
-        .push(mute)
-        .push(solo)
-        .spacing(layout::TOGGLE_GAP)
-        .align_y(Alignment::Center);
+    }
+}
 
-    let (low, high) = layout::VOLUME_RANGE_DB;
-    let gain = slider(low..=high, chain.gain_db.clamp(low, high), move |gain| {
-        Message::DragEdit(
-            "Chain volume".to_owned(),
-            mixer(Some(gain), None, None, None),
-        )
-    })
-    .step(0.1_f32)
-    .on_release(Message::EndGesture)
-    .style(theme::thin_slider(theme::RAISED))
-    .width(Length::Fill);
-    let levels = app
-        .meters
-        .get(&MeterKey::Chain(id))
-        .copied()
-        .unwrap_or_default();
-    let pan = knob(
-        chain.pan,
-        theme::RAISED,
-        move |pan| Message::DragEdit("Chain pan".to_owned(), mixer(None, Some(pan), None, None)),
-        Message::EndGesture,
-        Message::Edit(mixer(None, Some(0.0), None, None)),
-    );
-    let controls = row![gain, stereo_bar_meter(levels, METER_WIDTH), pan]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-    let lines = column![title, controls].width(Length::Fill);
-    // Lit while open, and while a dragged card would drop on it.
-    let dropping =
-        app.view.device_drag.is_some() && app.view.hovered_chain_row == Some(found.chain);
-    let fill = if found.open || dropping {
-        theme::RAISED
-    } else {
-        Color::TRANSPARENT
-    };
-    let entry = container(row![bar, lines].spacing(6))
-        .height(CHAIN_ROW_HEIGHT)
-        .style(theme::rounded(fill, 4.0));
-    mouse_area(entry)
-        .on_press(Message::Dock(DockMessage::OpenChain(id)))
-        .on_enter(Message::Dock(DockMessage::ChainRowEnter(id)))
-        .on_exit(Message::Dock(DockMessage::ChainRowExit(id)))
-        .into()
+/// The mark of a plugin that makes no sound, which says why under the pointer.
+pub(super) fn trouble_mark<'a>(reason: String) -> Element<'a, Message> {
+    tooltip(
+        theme::icon(Icon::TriangleAlert).color(theme::MUTE),
+        container(theme::small(reason))
+            .padding(6)
+            .style(theme::card(theme::RAISED, 6.0)),
+        tooltip::Position::Top,
+    )
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use daw_model::DeviceTarget;
-    use daw_model::{ExternalDevice, PartNumber, PluginFormat, StockDevice};
+    use daw_model::{
+        DeviceCategory, EditCommand, ExternalDevice, PartNumber, PluginFormat, StockDevice,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -328,9 +190,9 @@ mod tests {
         assert_eq!(
             listed,
             [
-                (first, Some(1), false, true),
-                (drums, Some(2), true, false),
-                (sub, Some(1), false, false),
+                (first, 1, false, true),
+                (drums, 2, true, false),
+                (sub, 3, false, false),
             ]
         );
         assert_eq!(rows[0].color, rows[2].color);

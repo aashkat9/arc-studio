@@ -32,9 +32,10 @@ use container::set_chain_part;
 use container::unwrap_container;
 use container::wrap_devices;
 use daw_model::{
-    DeviceKind, DeviceTarget, EditCommand, GAIN_DB_RANGE, LayoutItem, MidiClip, MidiController,
-    MidiNote, OutputTarget, ParamError, ParamId, PluginParamInfo, ProjectState, StockDevice,
-    TimeSignature, Track, TrackId, TrackKind, set_param,
+    ChainId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, GAIN_DB_RANGE,
+    LayoutItem, MidiClip, MidiController, MidiNote, OutputTarget, ParamError, ParamId,
+    PluginParamInfo, ProjectState, StockDevice, TimeSignature, Track, TrackId, TrackKind,
+    set_param,
 };
 use device::device_mut;
 use device::external_mut;
@@ -98,11 +99,69 @@ impl Applied {
     }
 }
 
+pub(crate) fn execute(
+    state: &mut ProjectState,
+    command: EditCommand,
+    imported: Option<ImportedAsset>,
+    new_param: Option<PluginParamInfo>,
+) -> Result<Applied, CoreError> {
+    let applied = run(state, command, imported, new_param)?;
+    name_chains_after_instruments(state);
+    Ok(applied)
+}
+
+/// The instrument a chain holds, when it holds one.
+fn instrument_of(state: &ProjectState, chain: ChainId) -> Option<DeviceId> {
+    let devices = &state.chains.get(&chain)?.devices;
+    devices.iter().copied().find(|id| {
+        state
+            .devices
+            .get(id)
+            .is_some_and(|device| device.category() == DeviceCategory::Generator)
+    })
+}
+
+/// An instrument has one name: the chain that holds it is called what it is called.
+pub(crate) fn name_chains_after_instruments(state: &mut ProjectState) {
+    let stale: Vec<(ChainId, String)> = state
+        .chains
+        .iter()
+        .filter_map(|(id, chain)| {
+            let name = &state.devices.get(&instrument_of(state, *id)?)?.name;
+            (chain.name != *name).then(|| (*id, name.clone()))
+        })
+        .collect();
+    for (id, name) in stale {
+        if let Some(chain) = state.chains.get_mut(&id) {
+            chain.name = name;
+        }
+    }
+}
+
+/// Settles a project saved while an instrument and its chain could be named apart: a name
+/// given to the chain moves to an instrument still called by its default, and otherwise the
+/// instrument's name wins.
+pub(crate) fn settle_instrument_names(state: &mut ProjectState) {
+    let chains: Vec<ChainId> = state.chains.keys().copied().collect();
+    for id in chains {
+        let Some(instrument) = instrument_of(state, id) else {
+            continue;
+        };
+        let chain_name = state.chains[&id].name.clone();
+        if let Some(device) = state.devices.get_mut(&instrument)
+            && device.name == device.kind.default_name()
+        {
+            device.name = chain_name;
+        }
+    }
+    name_chains_after_instruments(state);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one short arm per command; an exhaustive match the compiler checks"
 )]
-pub(crate) fn execute(
+fn run(
     state: &mut ProjectState,
     command: EditCommand,
     imported: Option<ImportedAsset>,
@@ -478,7 +537,10 @@ pub(crate) fn execute(
         EditCommand::ChainMove { chain, index } => move_chain(state, chain, index)?,
         EditCommand::ChainRename { chain, name } => {
             let name = non_empty(name)?;
-            chain_entry(state, chain)?.name = name;
+            chain_entry(state, chain)?.name.clone_from(&name);
+            if let Some(instrument) = instrument_of(state, chain) {
+                device_mut(state, instrument)?.name = name;
+            }
         }
         EditCommand::ChainSetMixer {
             chain,

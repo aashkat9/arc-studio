@@ -27,12 +27,15 @@ pub struct PanState {
     shift: bool,
 }
 
-/// Where one card is in the row, before scrolling.
+/// Where one card, or the header of a frame, is in the row, before scrolling.
 #[derive(Debug, Clone, Copy)]
 pub struct CardSpan {
     pub device: DeviceId,
     pub left: f32,
     pub right: f32,
+    /// Where it starts and ends, from the top of the dock's row.
+    pub top: f32,
+    pub bottom: f32,
     /// Whether the card's controls use the right button themselves.
     pub body_takes_right_click: bool,
 }
@@ -49,14 +52,11 @@ impl PanLayer {
     fn card_at(&self, bounds: Rectangle, position: Point) -> Option<(CardSpan, bool)> {
         let x = position.x - bounds.x + self.scroll;
         let y = position.y - bounds.y;
-        if y < layout::DOCK_PADDING || y > bounds.height - layout::DOCK_PADDING {
-            return None;
-        }
         let card = self
             .card_spans
             .iter()
-            .find(|card| x >= card.left && x < card.right)?;
-        Some((*card, y < layout::DOCK_PADDING + layout::CARD_HEADER_HEIGHT))
+            .find(|card| x >= card.left && x < card.right && y >= card.top && y <= card.bottom)?;
+        Some((*card, y < card.top + layout::CARD_HEADER_HEIGHT))
     }
 
     fn press_card(
@@ -193,6 +193,8 @@ mod tests {
             device: DeviceId::new(1),
             left: 12.0,
             right,
+            top: layout::DOCK_PADDING,
+            bottom: 278.0,
             body_takes_right_click: false,
         }
     }

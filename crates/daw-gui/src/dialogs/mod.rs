@@ -15,11 +15,12 @@ mod unsaved;
 pub(crate) use plugin_crash::{crashed, suspect_notice};
 use std::path::PathBuf;
 
-use daw_model::{DeviceId, TrackKind};
+use daw_model::{DeviceId, DeviceKind, PartNumber, TrackKind};
 use iced::widget::{center, container, opaque, operation, stack};
 use iced::{Color, Element, Task};
 
 use crate::app::{App, Message};
+use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
 use crate::theme;
 
@@ -124,6 +125,14 @@ pub enum DialogMessage {
     TrackNameChanged(String),
     InstrumentSearch(String),
     InstrumentPicked(InstrumentChoice),
+    InstrumentFilterPicked(InstrumentFilter),
+    /// "One instrument" or "Instrument rack".
+    RackPicked(bool),
+    /// Adds an instrument to the rack of a new track, or takes it out.
+    PickToggled(InstrumentChoice),
+    /// Enter in the instrument list: a rack track toggles the highlighted row, and any
+    /// other track, or Ctrl+Enter, is created.
+    SubmitPick,
     RescanPlugins,
     CreateTrack,
     ImportIntoNewAudioTrack,
@@ -148,7 +157,7 @@ impl Dialog {
             Dialog::AudioOutput(_) => DialogMessage::UseDevice,
             Dialog::Unsaved(_) => DialogMessage::SaveAndContinue,
             Dialog::SaveFailed { .. } => DialogMessage::ChooseSaveAs,
-            Dialog::AddTrack(_) => DialogMessage::CreateTrack,
+            Dialog::AddTrack(_) => DialogMessage::SubmitPick,
             Dialog::AudioTrackNeeded { .. } => DialogMessage::ImportIntoNewAudioTrack,
             Dialog::About | Dialog::PluginCrash(_) | Dialog::PluginSuspect { .. } => {
                 DialogMessage::CloseCard
@@ -176,6 +185,7 @@ pub fn card<'a>(dialog: &'a Dialog, app: &'a App, project_name: &str) -> Element
     };
     let width = match dialog {
         Dialog::AudioOutput(_) => 560,
+        Dialog::AddTrack(_) => 760,
         Dialog::About | Dialog::AudioTrackNeeded { .. } => 420,
         _ => 520,
     };
@@ -298,7 +308,15 @@ impl App {
                     }
                 }
             }
-            DialogMessage::InstrumentSearch(search) => return self.search_instruments(search),
+            DialogMessage::InstrumentSearch(search) => {
+                return self.relist_instruments(|form| form.search = search);
+            }
+            DialogMessage::InstrumentFilterPicked(filter) => {
+                return self.relist_instruments(|form| form.filter = filter);
+            }
+            DialogMessage::RackPicked(rack) => self.pick_rack(rack),
+            DialogMessage::PickToggled(choice) => self.toggle_pick(choice),
+            DialogMessage::SubmitPick => self.submit_pick(),
             DialogMessage::InstrumentPicked(choice) => self.pick_instrument(choice),
             DialogMessage::RescanPlugins => return self.rescan_plugins(),
             DialogMessage::TrackNameChanged(name) => {
@@ -330,6 +348,16 @@ impl App {
             return;
         }
         let (kind, name) = (form.kind, form.name().to_owned());
+        if kind == TrackKind::Instrument && form.rack {
+            let picks: Vec<DeviceKind> = form
+                .picks
+                .iter()
+                .filter_map(|choice| instruments::device(choice, &self.plugin_catalog))
+                .collect();
+            self.dialog = None;
+            self.add_rack_track(name, picks);
+            return;
+        }
         // The new track comes with the first instrument, so only another one replaces it.
         let replacement = (kind == TrackKind::Instrument
             && form.instrument != InstrumentChoice::default())
@@ -348,16 +376,90 @@ impl App {
         self.end_gesture();
     }
 
-    fn search_instruments(&mut self, search: String) -> Task<Message> {
+    /// Makes an instrument track with a rack of `picks`, each with notes of its own, as one
+    /// undo step.
+    fn add_rack_track(&mut self, name: String, picks: Vec<DeviceKind>) {
+        let mut picks = picks.into_iter();
+        let Some(first) = picks.next() else {
+            return;
+        };
+        self.begin_gesture("Add track".to_owned());
+        if let Some(track) = self.add_track_of(TrackKind::Instrument, name) {
+            self.replace_generator(track, first);
+            if picks.len() == 0 {
+                self.wrap_in_rack(track);
+            }
+            for device in picks {
+                self.add_instrument(track, None, device);
+            }
+            self.show_instrument(track, PartNumber::FIRST);
+        }
+        self.end_gesture();
+    }
+
+    /// Lists the card's instruments again and keeps the highlight on a listed one.
+    fn relist_instruments(
+        &mut self,
+        change: impl FnOnce(&mut add_track::AddTrackForm),
+    ) -> Task<Message> {
         let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() else {
             return Task::none();
         };
-        form.search = search;
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &form.search);
+        change(form);
+        let (rows, _) = instruments::rows(&self.plugin_catalog, &form.search, form.filter);
         let choice = instruments::keep(&rows, form.instrument.clone());
         let task = instruments::follow(&rows, &choice);
         self.pick_instrument(choice);
         task
+    }
+
+    fn pick_rack(&mut self, rack: bool) {
+        if let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() {
+            form.rack = rack;
+            // The instrument picked so far is the first of the rack.
+            if rack
+                && form.picks.is_empty()
+                && instruments::device(&form.instrument, &self.plugin_catalog).is_some()
+            {
+                form.picks.push(form.instrument.clone());
+            }
+        }
+    }
+
+    fn toggle_pick(&mut self, choice: InstrumentChoice) {
+        self.pick_instrument(choice.clone());
+        if let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() {
+            match form.picks.iter().position(|pick| *pick == choice) {
+                Some(at) => {
+                    form.picks.remove(at);
+                }
+                None => form.picks.push(choice),
+            }
+        }
+    }
+
+    /// A rescan can take away a picked plugin.
+    pub(crate) fn drop_missing_picks(&mut self) {
+        if let Some(Dialog::AddTrack(form)) = self.dialog.as_mut() {
+            form.picks
+                .retain(|pick| instruments::device(pick, &self.plugin_catalog).is_some());
+        }
+    }
+
+    fn submit_pick(&mut self) {
+        if let Some(Dialog::AddTrack(form)) = &self.dialog
+            && form.kind == TrackKind::Instrument
+            && form.rack
+            && !self.view.modifiers.command()
+        {
+            let (rows, _) = instruments::rows(&self.plugin_catalog, &form.search, form.filter);
+            if instruments::is_listed(&rows, &form.instrument) {
+                let choice = form.instrument.clone();
+                self.toggle_pick(choice);
+            }
+            return;
+        }
+        self.create_track_from_form();
     }
 
     /// Moves the card's pick up or down its list.
@@ -368,7 +470,7 @@ impl App {
         if form.kind != TrackKind::Instrument {
             return Task::none();
         }
-        let (rows, _) = instruments::rows(&self.plugin_catalog, &form.search);
+        let (rows, _) = instruments::rows(&self.plugin_catalog, &form.search, form.filter);
         let choice = instruments::step(&rows, form.instrument.clone(), by);
         let task = instruments::follow(&rows, &choice);
         self.pick_instrument(choice);
