@@ -94,6 +94,7 @@ impl TestProject {
             name: "row".to_owned(),
             mute: false,
             solo: false,
+            gain_db: 0.0,
         };
         self.state.sub_tracks.insert(id, row);
         let track = self.state.tracks.get_mut(&track).unwrap();

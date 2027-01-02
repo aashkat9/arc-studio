@@ -15,6 +15,7 @@ use crate::tracks::mute_solo_button;
 use crate::widgets::fader::fader;
 use crate::widgets::knob::sized_knob;
 use crate::widgets::meter::rail_meter;
+use crate::widgets::pan_hint::pan_hint;
 
 use super::container_card::{ChainRow, chain_name, chain_rows, trouble_mark};
 use super::device_card::mix;
@@ -165,7 +166,7 @@ fn rack_row<'a>(
     ];
     let gain_db = theme::small(format!("{:.0} dB", chain.gain_db)).width(DB_WIDTH);
     let pan = pans.then(|| {
-        sized_knob(
+        let dial = sized_knob(
             layout::RACK_CONTROL_SIZE,
             chain.pan,
             rest,
@@ -174,7 +175,8 @@ fn rack_row<'a>(
             },
             Message::EndGesture,
             Message::Edit(mixer(None, Some(0.0), None, None)),
-        )
+        );
+        pan_hint(dial, chain.pan)
     });
     let controls = row![volume, gain_db]
         .extend(pan)

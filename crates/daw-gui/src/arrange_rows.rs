@@ -91,10 +91,24 @@ impl ArrangeRows {
         folded_tracks: &HashSet<TrackId>,
         folded_groups: &HashSet<GroupId>,
     ) -> Self {
+        Self::grown(state, folded_tracks, folded_groups, &HashMap::new())
+    }
+
+    /// [`ArrangeRows::new`] with sub-track rows grown towards a track's height: by how much of
+    /// the way, from 0 to 1, for each in `grown`.
+    #[must_use]
+    pub fn grown(
+        state: &ProjectState,
+        folded_tracks: &HashSet<TrackId>,
+        folded_groups: &HashSet<GroupId>,
+        grown: &HashMap<SubTrackId, f32>,
+    ) -> Self {
         let mut list = Self::default();
         for item in &state.layout {
             match *item {
-                LayoutItem::Track(track) => list.push_track(state, folded_tracks, track, None),
+                LayoutItem::Track(track) => {
+                    list.push_track(state, folded_tracks, grown, track, None);
+                }
                 LayoutItem::Group(id) => {
                     let Some(group) = state.groups.get(&id) else {
                         continue;
@@ -112,7 +126,7 @@ impl ArrangeRows {
                     }
                     list.push(kind, None, None, GROUP_ROW_HEIGHT);
                     for &track in &group.tracks {
-                        list.push_track(state, folded_tracks, track, Some(id));
+                        list.push_track(state, folded_tracks, grown, track, Some(id));
                     }
                 }
             }
@@ -125,6 +139,7 @@ impl ArrangeRows {
         &mut self,
         state: &ProjectState,
         folded: &HashSet<TrackId>,
+        grown: &HashMap<SubTrackId, f32>,
         track: TrackId,
         group: Option<GroupId>,
     ) {
@@ -143,7 +158,10 @@ impl ArrangeRows {
                 None => self.push(RowKind::Track(track), Some(lane), group, TRACK_ROW_HEIGHT),
                 Some(sub_track) => {
                     let kind = RowKind::SubTrack(sub_track);
-                    self.push(kind, Some(lane), group, SUB_TRACK_ROW_HEIGHT);
+                    let open = grown.get(&sub_track).copied().unwrap_or(0.0);
+                    let height =
+                        SUB_TRACK_ROW_HEIGHT + (TRACK_ROW_HEIGHT - SUB_TRACK_ROW_HEIGHT) * open;
+                    self.push(kind, Some(lane), group, height);
                 }
             }
         }
@@ -327,6 +345,7 @@ mod tests {
                 name: name.to_owned(),
                 mute: false,
                 solo: false,
+                gain_db: 0.0,
             };
             state.sub_tracks.insert(id, sub);
             state
@@ -377,6 +396,25 @@ mod tests {
         assert_eq!(rows.row_at(212.0), None);
         assert_eq!(rows.nearest_row(-10.0), Some(0));
         assert_eq!(rows.nearest_row(900.0), Some(4));
+    }
+
+    #[test]
+    fn a_grown_sub_track_pushes_the_rows_under_it_down() {
+        let (state, [_, b, _], [one, two]) = project();
+        let grown = HashMap::from([(one, 1.0), (two, 0.5)]);
+        let rows = ArrangeRows::grown(&state, &HashSet::new(), &HashSet::new(), &grown);
+
+        assert_eq!(
+            tops(&rows),
+            [
+                (0.0, 52.0),
+                (52.0, 52.0),
+                (104.0, 52.0),
+                (156.0, 40.0),
+                (196.0, 52.0)
+            ]
+        );
+        assert_eq!(rows.lane_at(150.0), Some(lane(b, one)));
     }
 
     #[test]

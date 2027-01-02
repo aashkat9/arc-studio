@@ -58,6 +58,17 @@ pub const EFFECT: Color = Color::from_rgb8(0xEC, 0x86, 0xBE);
 pub const EFFECT_HEADER: Color = Color::from_rgb8(0x4A, 0x36, 0x43);
 pub const EFFECT_LINE: Color = Color::from_rgb8(0x8A, 0x56, 0x73);
 pub const EFFECT_BUTTON: Color = Color::from_rgb8(0x33, 0x29, 0x2F);
+/// The add card's buttons, whose edges stand at least 3:1 against the card.
+const ADD_EFFECT_FILL: Color = Color::from_rgb8(0x45, 0x30, 0x3D);
+const ADD_EFFECT_EDGE: Color = Color::from_rgb8(0xB0, 0x6D, 0x92);
+const ADD_EFFECT_HOVER: Color = Color::from_rgb8(0x57, 0x3A, 0x4B);
+const ADD_NEUTRAL_EDGE: Color = Color::from_rgb8(0x7C, 0x7F, 0x86);
+const ADD_NEUTRAL_HOVER: Color = Color::from_rgb8(0x45, 0x47, 0x4C);
+const ADD_DISABLED_EDGE: Color = Color::from_rgb8(0x55, 0x58, 0x5E);
+/// Text and icons of a disabled button of the add card.
+pub const ADD_DISABLED: Color = ADD_NEUTRAL_EDGE;
+/// Muted text that still reads on a raised button, and a heading that names buttons.
+pub const TEXT_SOFT: Color = Color::from_rgb8(0xC4, 0xC6, 0xCA);
 pub const SPACING: f32 = 4.0;
 pub const TEXT_ON_COLOR: Color = Color::from_rgb8(0x14, 0x15, 0x16);
 /// A row of a collapsed rack.
@@ -157,6 +168,7 @@ pub enum Icon {
     FilePlus,
     FolderInput,
     Info,
+    Plug,
 }
 
 impl Icon {
@@ -184,6 +196,7 @@ impl Icon {
             Icon::PanelRight => '\u{e431}',
             Icon::Check => '\u{e06c}',
             Icon::Info => '\u{e0f9}',
+            Icon::Plug => '\u{e37f}',
             Icon::ChevronLeft => '\u{e06e}',
             Icon::ChevronRight => '\u{e06f}',
             Icon::ChevronDown => '\u{e06d}',
@@ -544,6 +557,28 @@ pub fn outlined_button(fill: Color) -> impl Fn(&Theme, button::Status) -> button
     }
 }
 
+/// A button of the add card: pink if it adds an effect, grey if it adds structure.
+pub fn add_button(effect: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (fill, edge, hover_fill, hover_edge) = if effect {
+            (ADD_EFFECT_FILL, ADD_EFFECT_EDGE, ADD_EFFECT_HOVER, EFFECT)
+        } else {
+            (RAISED, ADD_NEUTRAL_EDGE, ADD_NEUTRAL_HOVER, TEXT_MUTED)
+        };
+        let (background, border_color, text_color) = match status {
+            button::Status::Active => (Some(fill), edge, TEXT),
+            button::Status::Hovered | button::Status::Pressed => {
+                (Some(hover_fill), hover_edge, TEXT)
+            }
+            button::Status::Disabled => (None, ADD_DISABLED_EDGE, ADD_DISABLED),
+        };
+        let mut style = button_style(background, text_color, 6.0);
+        style.border.color = border_color;
+        style.border.width = 1.0;
+        style
+    }
+}
+
 /// A filter pill: light while it is the chosen one.
 pub fn chip(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
@@ -604,6 +639,18 @@ pub fn thin_slider(rest: Color) -> impl Fn(&Theme, slider::Status) -> slider::St
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         },
+    }
+}
+
+/// [`thin_slider`] with its rail and handle scaled, for a row lower than a track's.
+pub fn scaled_slider(rest: Color, scale: f32) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |theme, status| {
+        let mut style = thin_slider(rest)(theme, status);
+        style.rail.width *= scale;
+        if let slider::HandleShape::Circle { radius } = &mut style.handle.shape {
+            *radius *= scale;
+        }
+        style
     }
 }
 

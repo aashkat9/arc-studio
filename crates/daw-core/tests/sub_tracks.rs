@@ -117,6 +117,7 @@ fn every_command_undoes_and_the_rows_are_saved() {
         name: "Doubles".to_owned(),
     });
     rig.apply_and_undo(EditCommand::SubTrackSetMixer {
+        gain_db: None,
         sub_track: first,
         mute: Some(true),
         solo: None,
@@ -336,6 +337,7 @@ fn a_spread_gives_overlapping_clips_their_own_rows_in_one_undo_step() {
     let [row, _] = rig.rows;
     rig.session
         .apply(EditCommand::SubTrackSetMixer {
+            gain_db: None,
             sub_track: row,
             mute: None,
             solo: Some(true),
@@ -357,5 +359,42 @@ fn a_spread_gives_overlapping_clips_their_own_rows_in_one_undo_step() {
     let rows: HashSet<_> = state.placements.values().map(|p| p.sub_track).collect();
     assert_eq!(rows.len(), 3);
     rig.session.undo().unwrap();
+    assert_eq!(*rig.session.state(), before);
+}
+
+#[test]
+fn a_rows_volume_undoes_and_only_an_audio_track_has_one() {
+    let mut rig = rig();
+    let [first, _] = rig.rows;
+    let volume = |sub_track, gain_db| EditCommand::SubTrackSetMixer {
+        sub_track,
+        gain_db: Some(gain_db),
+        mute: None,
+        solo: None,
+    };
+    rig.apply_and_undo(volume(first, -6.0));
+    assert_eq!(rig.session.state().sub_tracks[&first].gain_db, -6.0);
+
+    let keys = TrackId::new(created(
+        &mut rig.session,
+        EditCommand::TrackAdd {
+            name: "Keys".to_owned(),
+            output: OutputTarget::Parent,
+            kind: TrackKind::Instrument,
+        },
+    ));
+    let row = SubTrackId::new(created(
+        &mut rig.session,
+        EditCommand::SubTrackAdd {
+            track: keys,
+            name: None,
+        },
+    ));
+    let before = rig.session.state().clone();
+    let refused = rig.session.apply(volume(row, -6.0));
+    assert!(
+        matches!(refused, Err(CoreError::WrongTrackKind { .. })),
+        "{refused:?}"
+    );
     assert_eq!(*rig.session.state(), before);
 }

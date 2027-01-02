@@ -3,7 +3,7 @@
 source "$APP_SRC/packaging/brand.sh"
 
 pkgname=$APP_ID
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Digital audio workstation for Linux and Windows"
 arch=('x86_64')

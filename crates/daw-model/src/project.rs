@@ -16,7 +16,7 @@ use crate::{
 
 /// Version written to `project.json`. `daw-core` opens only this version, so bump it whenever
 /// an older file would no longer be valid.
-pub const SCHEMA_VERSION: u32 = 16;
+pub const SCHEMA_VERSION: u32 = 17;
 
 /// The sample rate of a new project, in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -480,7 +480,7 @@ pub struct Track {
 }
 
 /// An extra row of clips under a track.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubTrack {
     /// The name shown to the user.
@@ -489,6 +489,9 @@ pub struct SubTrack {
     pub mute: bool,
     /// Whether only soloed rows of the track are heard, this one among them.
     pub solo: bool,
+    /// The row's volume, on top of the track's. Only the clips of an audio track's rows are
+    /// scaled by it: an instrument track's rows share one instrument.
+    pub gain_db: f32,
 }
 
 /// Which input channels of the sound card feed a track. Channels count from 0.
@@ -873,7 +876,16 @@ mod tests {
             let mut track = Track::new("Keys".to_owned(), OutputTarget::Parent);
             for (id, (mute, solo)) in [first, second].into_iter().zip(rows) {
                 let name = id.to_string();
-                state.sub_tracks.insert(id, SubTrack { name, mute, solo });
+                let gain_db = 0.0;
+                state.sub_tracks.insert(
+                    id,
+                    SubTrack {
+                        name,
+                        mute,
+                        solo,
+                        gain_db,
+                    },
+                );
                 track.sub_tracks.push(id);
             }
             state.tracks.insert(track_id, track);

@@ -4,6 +4,7 @@ pub mod fader;
 pub mod gesture;
 pub mod knob;
 pub mod meter;
+pub mod pan_hint;
 pub mod param_knob;
 pub mod rack_icon;
 pub mod waveform;

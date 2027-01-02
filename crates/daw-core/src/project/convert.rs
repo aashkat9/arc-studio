@@ -11,7 +11,7 @@ pub(crate) const OLDEST_SCHEMA: u32 = 12;
 
 /// `STEPS[n]` turns format `OLDEST_SCHEMA + n` into the next one.
 const STEPS: [fn(&mut Value); (SCHEMA_VERSION - OLDEST_SCHEMA) as usize] =
-    [to_13, to_14, to_15, to_16];
+    [to_13, to_14, to_15, to_16, to_17];
 
 /// Brings project JSON in format `found` up to this build's. The JSON is untrusted: a step
 /// leaves anything it does not recognise, for the typed parse to refuse.
@@ -102,6 +102,18 @@ fn to_16(project: &mut Value) {
             && let Some(track) = send.remove("from_track")
         {
             send.insert("from".to_owned(), json!({ "track": track }));
+        }
+    }
+}
+
+/// Sub-tracks get a volume, at unity.
+fn to_17(project: &mut Value) {
+    let Some(rows) = project.get_mut("sub_tracks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for row in rows.values_mut() {
+        if let Some(row) = row.as_object_mut() {
+            row.entry("gain_db").or_insert_with(|| json!(0.0));
         }
     }
 }

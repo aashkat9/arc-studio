@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.4.1). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.4.2). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -24,7 +24,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 - Two kinds of track: audio tracks for recordings and audio files, instrument tracks for MIDI clips played by an instrument.
 - Arrange clips on a timeline: import audio and `.mid` files, move, trim either edge, cut, loop, and draw clips with the pencil tool. Drag a box over clips on several tracks to move or delete them together. Drag a MIDI clip past its end and its notes repeat.
 - Track groups: select several tracks and group them, drag tracks in and out, fold a group, and mix it and put effects on it as one.
-- Sub-tracks: fold out extra rows under a track, each with its own mute and solo, that play through the track's devices. One menu entry moves overlapping clips onto rows of their own.
+- Sub-tracks: fold out extra rows under a track, each with its own mute and solo (and volume, on audio tracks), that play through the track's devices. One menu entry moves overlapping clips onto rows of their own.
 - Record from the sound card with input monitoring.
 - Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with an instrument rack or parallel effects unfolds into a strip for each chain.
 - Put several instruments on a track in a rack, and run effects in parallel with containers. Both open in the device row as a list of chains, collapse, and take effects dragged between their chains. Show a rack as rows or as mixer strips and parallel effects as a signal split, or start a track with a rack already filled.

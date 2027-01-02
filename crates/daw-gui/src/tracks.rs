@@ -1,11 +1,10 @@
 use daw_model::{EditCommand, GroupId, ProjectState, SubTrackId, Track, TrackId, TrackKind};
-use iced::widget::canvas::{self, Canvas, Geometry};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
     self, Space, button, center, column, container, mouse_area, row, scrollable, slider, text,
     text_input, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::app::{App, Message};
 use crate::arrange_rows::RowKind;
@@ -17,10 +16,11 @@ use crate::sub_tracks::SubTrackMessage;
 use crate::theme::{self, Icon};
 use crate::track_style::{is_bus, track_color, track_icon};
 use crate::widgets::knob::{knob, sized_knob};
+use crate::widgets::pan_hint::pan_hint;
 
-const KEY_BAR_WIDTH: f32 = 10.0;
-/// The row height the keys of [`KeyBar`] are drawn for.
-const KEY_BAR_DRAWN_HEIGHT: f32 = 72.0;
+const AUDIO_BAR_WIDTH: f32 = 4.0;
+/// Wider than an audio track's, so the two kinds are told apart at a glance.
+const INSTRUMENT_BAR_WIDTH: f32 = 10.0;
 /// The name line and the volume line of a header.
 const LINE_HEIGHT: f32 = 20.0;
 const LINE_GAP: f32 = 4.0;
@@ -37,41 +37,10 @@ const BRANCH_COLOR: Color = Color::from_rgb8(0x5A, 0x5D, 0x63);
 const SUB_NAME_X: f32 = 40.0;
 const SUB_NAME_SIZE: f32 = 11.5;
 const GROUP_LINE_ALPHA: f32 = 0.7;
-/// Smaller than a track's, for the lower row.
-const GROUP_KNOB_SIZE: f32 = 14.0;
-
-/// The bar beside an instrument track: its color, notched like a piano keyboard.
-struct KeyBar(Color);
-
-impl canvas::Program<Message> for KeyBar {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.0);
-        let scale = bounds.height / KEY_BAR_DRAWN_HEIGHT;
-        // The black keys, then the lines between neighbouring white keys.
-        for y in [4.0, 12.0, 28.0, 36.0, 44.0, 60.0] {
-            frame.fill_rectangle(
-                Point::new(0.0, y * scale),
-                Size::new(6.0, 5.0 * scale),
-                theme::CANVAS,
-            );
-        }
-        for y in [7.0, 23.0, 55.0] {
-            let size = Size::new(KEY_BAR_WIDTH, 1.0);
-            frame.fill_rectangle(Point::new(0.0, y * scale), size, theme::CANVAS);
-        }
-        vec![frame.into_geometry()]
-    }
-}
+/// The pan knob, the toggles and the icons of a group's lower row, all smaller than a
+/// track's.
+const GROUP_CONTROL_SIZE: f32 = 14.0;
+const GROUP_LETTER_SIZE: f32 = 9.0;
 
 pub fn headers_id() -> widget::Id {
     widget::Id::new("track-headers")
@@ -109,7 +78,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .filter_map(|row| {
                     let header = match row.kind {
                         RowKind::Track(id) => header_row(app, state, id),
-                        RowKind::SubTrack(id) => sub_header(app, state, row.lane?.track, id),
+                        RowKind::SubTrack(id) => {
+                            sub_header(app, state, row.lane?.track, id, row.height)
+                        }
                         RowKind::Group(id) => return Some(group_header(app, state, id)),
                     };
                     Some(match row.group {
@@ -162,24 +133,15 @@ fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
     };
 
     let color = track_color(state, id);
-    // The piano-key bar is wider, so the content beside it starts a little further in.
-    let (bar, left_padding): (Element<'_, Message>, f32) = match track.kind {
-        TrackKind::Audio => (
-            container(Space::new())
-                .width(4)
-                .height(Length::Fill)
-                .style(theme::zone(color))
-                .into(),
-            10.0,
-        ),
-        TrackKind::Instrument => (
-            Canvas::new(KeyBar(color))
-                .width(KEY_BAR_WIDTH)
-                .height(Length::Fill)
-                .into(),
-            6.0,
-        ),
+    let (bar_width, left_padding) = match track.kind {
+        TrackKind::Audio => (AUDIO_BAR_WIDTH, 10.0),
+        // The wider bar starts the content beside it a little further in.
+        TrackKind::Instrument => (INSTRUMENT_BAR_WIDTH, 6.0),
     };
+    let bar = container(Space::new())
+        .width(bar_width)
+        .height(Length::Fill)
+        .style(theme::zone(color));
 
     let top = name_row(app, state, id, rest);
     let bottom = mixer_row(track, id, rest);
@@ -204,12 +166,14 @@ fn header_row<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
         .into()
 }
 
-/// One line: the branch from the track, the name, mute and solo.
+/// The branch from the track, the name, mute and solo. A row grown by being selected also
+/// holds a volume slider, on an audio track.
 fn sub_header<'a>(
     app: &'a App,
     state: &'a ProjectState,
     track: TrackId,
     id: SubTrackId,
+    height: f32,
 ) -> Element<'a, Message> {
     let sub_track = &state.sub_tracks[&id];
     let (background, rest) = if app.view.selected_sub_track == Some(id) {
@@ -217,9 +181,16 @@ fn sub_header<'a>(
     } else {
         (theme::PANEL, theme::RAISED)
     };
-    let bar_width = match state.tracks[&track].kind {
-        TrackKind::Audio => 4.0,
-        TrackKind::Instrument => KEY_BAR_WIDTH,
+    let kind = state.tracks[&track].kind;
+    let bar_width = match kind {
+        TrackKind::Audio => AUDIO_BAR_WIDTH,
+        TrackKind::Instrument => INSTRUMENT_BAR_WIDTH,
+    };
+    // An audio row keeps its name where it was and shows the slider under it. An instrument
+    // row has nothing to add, so its one line stays centred.
+    let name_height = match kind {
+        TrackKind::Audio => layout::SUB_TRACK_ROW_HEIGHT,
+        TrackKind::Instrument => height,
     };
     let color = Color {
         a: SUB_BAR_ALPHA,
@@ -250,15 +221,13 @@ fn sub_header<'a>(
             .height(height)
             .style(theme::zone(BRANCH_COLOR))
     };
-    let branch = column![
-        line(1.0, layout::SUB_TRACK_ROW_HEIGHT / 2.0),
-        line(BRANCH_WIDTH, 1.0)
-    ]
-    .width(SUB_NAME_X - BRANCH_X)
-    .height(Length::Fill);
+    let branch = column![line(1.0, name_height / 2.0), line(BRANCH_WIDTH, 1.0)]
+        .width(SUB_NAME_X - BRANCH_X)
+        .height(Length::Fill);
     let mixer = |mute, solo| {
         Message::Edit(EditCommand::SubTrackSetMixer {
             sub_track: id,
+            gain_db: None,
             mute,
             solo,
         })
@@ -284,10 +253,7 @@ fn sub_header<'a>(
         .width(bar_width)
         .height(Length::Fill)
         .style(theme::zone(color));
-    let content = row![
-        bar,
-        Space::new().width(BRANCH_X - bar_width),
-        branch,
+    let name_line = row![
         container(name).width(Length::Fill).center_y(Length::Fill),
         container(buttons)
             .padding(iced::Padding {
@@ -295,10 +261,40 @@ fn sub_header<'a>(
                 ..iced::Padding::ZERO
             })
             .center_y(Length::Fill),
+    ]
+    .height(name_height);
+    // Clipped by the row, so the slider comes into view as the row grows.
+    let has_volume = kind == TrackKind::Audio && height > layout::SUB_TRACK_ROW_HEIGHT;
+    let volume = has_volume.then(|| {
+        let slider = volume_slider(sub_track.gain_db, rest, 1.0, move |value| {
+            Message::DragEdit(
+                "Sub-track volume".to_owned(),
+                EditCommand::SubTrackSetMixer {
+                    sub_track: id,
+                    gain_db: Some(value),
+                    mute: None,
+                    solo: None,
+                },
+            )
+        });
+        container(slider)
+            .padding(iced::Padding {
+                right: 8.0,
+                ..iced::Padding::ZERO
+            })
+            .height(LINE_HEIGHT)
+            .center_y(LINE_HEIGHT)
+    });
+    let content = row![
+        bar,
+        Space::new().width(BRANCH_X - bar_width),
+        branch,
+        column![name_line].extend(volume.map(Element::from)),
     ];
     let body = container(content)
-        .height(layout::SUB_TRACK_ROW_HEIGHT)
+        .height(height)
         .width(Length::Fill)
+        .clip(true)
         .style(theme::zone(background));
     mouse_area(body)
         .on_press(select)
@@ -364,18 +360,22 @@ fn group_header<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Eleme
         solo,
     };
     let top = row![
-        mouse_area(theme::icon(arrow).size(ARROW_SIZE).color(theme::TEXT_MUTED))
-            .on_press(Message::Groups(GroupMessage::ToggleFold(id))),
-        theme::icon(folder),
+        mouse_area(
+            theme::icon(arrow)
+                .size(GROUP_CONTROL_SIZE)
+                .color(theme::TEXT_MUTED)
+        )
+        .on_press(Message::Groups(GroupMessage::ToggleFold(id))),
+        theme::icon(folder).size(GROUP_CONTROL_SIZE),
         name,
-        mute_solo_button(
+        group_toggle(
             "M",
             group.mute,
             theme::MUTE,
             rest,
             Message::Edit(mixer(None, None, Some(!group.mute), None)),
         ),
-        mute_solo_button(
+        group_toggle(
             "S",
             group.solo,
             theme::CYCLE,
@@ -387,31 +387,16 @@ fn group_header<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Eleme
     .height(LINE_HEIGHT)
     .align_y(Alignment::Center);
 
-    let volume = slider(
-        layout::VOLUME_RANGE_DB.0..=layout::VOLUME_RANGE_DB.1,
-        group
-            .gain_db
-            .clamp(layout::VOLUME_RANGE_DB.0, layout::VOLUME_RANGE_DB.1),
-        move |value| {
-            Message::DragEdit(
-                "Group volume".to_owned(),
-                mixer(Some(value), None, None, None),
-            )
-        },
-    )
-    .step(0.1_f32)
-    .on_release(Message::EndGesture)
-    .style(theme::thin_slider(rest))
-    .width(Length::Fill);
-    let volume = tooltip(
-        volume,
-        container(theme::small(gain_text(group.gain_db)))
-            .padding(6)
-            .style(theme::card(theme::RAISED, 6.0)),
-        tooltip::Position::Top,
-    );
+    // The rail and handle shrink as much as the toggles beside them do.
+    let scale = GROUP_CONTROL_SIZE / layout::TOGGLE_SIZE;
+    let volume = volume_slider(group.gain_db, rest, scale, move |value| {
+        Message::DragEdit(
+            "Group volume".to_owned(),
+            mixer(Some(value), None, None, None),
+        )
+    });
     let pan = sized_knob(
-        GROUP_KNOB_SIZE,
+        GROUP_CONTROL_SIZE,
         group.pan,
         rest,
         move |value| {
@@ -420,9 +405,9 @@ fn group_header<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Eleme
         Message::EndGesture,
         Message::Edit(mixer(None, Some(0.0), None, None)),
     );
-    let bottom = row![volume, pan]
+    let bottom = row![volume, pan_hint(pan, group.pan)]
         .spacing(8)
-        .height(GROUP_KNOB_SIZE)
+        .height(GROUP_CONTROL_SIZE)
         .align_y(Alignment::Center);
 
     let bar = container(Space::new())
@@ -549,33 +534,39 @@ fn name_row<'a>(
         .into()
 }
 
-/// The volume slider and the pan knob.
-fn mixer_row<'a>(track: &Track, id: TrackId, rest: iced::Color) -> Element<'a, Message> {
-    let volume = slider(
-        layout::VOLUME_RANGE_DB.0..=layout::VOLUME_RANGE_DB.1,
-        track
-            .gain_db
-            .clamp(layout::VOLUME_RANGE_DB.0, layout::VOLUME_RANGE_DB.1),
-        move |value| {
-            Message::DragEdit(
-                "Track volume".to_owned(),
-                mixer_edit(id, Some(value), None, None, None),
-            )
-        },
-    )
-    .step(0.1_f32)
-    .on_release(Message::EndGesture)
-    .style(theme::thin_slider(rest))
-    .width(Length::Fill);
+/// A header's volume slider, with the gain in its tooltip.
+fn volume_slider<'a>(
+    gain_db: f32,
+    rest: Color,
+    scale: f32,
+    on_change: impl Fn(f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    let (low, high) = layout::VOLUME_RANGE_DB;
+    let volume = slider(low..=high, gain_db.clamp(low, high), on_change)
+        .step(0.1_f32)
+        .on_release(Message::EndGesture)
+        .style(theme::scaled_slider(rest, scale))
+        .width(Length::Fill);
     // The thumb stops at the slider's ends, so the tooltip is where a gain beyond them, which
     // the CLI can set, shows its true value.
-    let volume = tooltip(
+    tooltip(
         volume,
-        container(theme::small(gain_text(track.gain_db)))
+        container(theme::small(gain_text(gain_db)))
             .padding(6)
             .style(theme::card(theme::RAISED, 6.0)),
         tooltip::Position::Top,
-    );
+    )
+    .into()
+}
+
+/// The volume slider and the pan knob.
+fn mixer_row<'a>(track: &Track, id: TrackId, rest: iced::Color) -> Element<'a, Message> {
+    let volume = volume_slider(track.gain_db, rest, 1.0, move |value| {
+        Message::DragEdit(
+            "Track volume".to_owned(),
+            mixer_edit(id, Some(value), None, None, None),
+        )
+    });
     let pan = knob(
         track.pan,
         rest,
@@ -588,7 +579,7 @@ fn mixer_row<'a>(track: &Track, id: TrackId, rest: iced::Color) -> Element<'a, M
         Message::EndGesture,
         Message::Edit(mixer_edit(id, None, Some(0.0), None, None)),
     );
-    row![volume, pan]
+    row![volume, pan_hint(pan, track.pan)]
         .spacing(8)
         .height(LINE_HEIGHT)
         .align_y(Alignment::Center)
@@ -619,11 +610,35 @@ pub(crate) fn mute_solo_button(
     rest: iced::Color,
     message: Message,
 ) -> Element<'static, Message> {
+    let sizes = (layout::TOGGLE_SIZE, theme::SMALL_SIZE);
+    toggle(letter, sizes, active, color, rest, message)
+}
+
+/// A [`mute_solo_button`] the size of a group header's pan knob.
+fn group_toggle(
+    letter: &'static str,
+    active: bool,
+    color: iced::Color,
+    rest: iced::Color,
+    message: Message,
+) -> Element<'static, Message> {
+    let sizes = (GROUP_CONTROL_SIZE, GROUP_LETTER_SIZE);
+    toggle(letter, sizes, active, color, rest, message)
+}
+
+fn toggle(
+    letter: &'static str,
+    (size, letter_size): (f32, f32),
+    active: bool,
+    color: iced::Color,
+    rest: iced::Color,
+    message: Message,
+) -> Element<'static, Message> {
     button(center(
-        text(letter).size(theme::SMALL_SIZE).font(theme::BODY_FONT),
+        text(letter).size(letter_size).font(theme::BODY_FONT),
     ))
-    .width(layout::TOGGLE_SIZE)
-    .height(layout::TOGGLE_SIZE)
+    .width(size)
+    .height(size)
     .padding(0)
     .style(theme::toggle_button(active, color, rest))
     .on_press(message)

@@ -1,7 +1,10 @@
 //! What the Arrange view does with sub-tracks: folding, selecting, their menus and deleting.
 
+use std::time::Instant;
+
 use daw_core::{apply_overlap_spread, spread_overlaps};
 use daw_model::{EditCommand, ProjectState, SubTrackId, TrackId};
+use iced::Animation;
 
 use crate::app::App;
 use crate::arrange_rows::{ArrangeRows, Lane};
@@ -28,12 +31,54 @@ impl App {
         self.session
             .as_ref()
             .map_or_else(ArrangeRows::default, |session| {
-                ArrangeRows::new(
+                let now = Instant::now();
+                let grown = self
+                    .view
+                    .sub_track_rows
+                    .iter()
+                    .map(|(row, open)| (*row, open.interpolate(0.0, 1.0, now)))
+                    .collect();
+                ArrangeRows::grown(
                     session.state(),
                     &self.view.folded_tracks,
                     &self.view.folded_groups,
+                    &grown,
                 )
             })
+    }
+
+    /// Starts the selected sub-track's row growing and any other shrinking, and forgets the
+    /// rows that are back to rest. While a press on the timeline is held the rows stay put:
+    /// one shrinking above the pointer would slide another lane under a dragged clip.
+    pub(crate) fn sync_sub_track_rows(&mut self) {
+        if self.view.rows_held {
+            return;
+        }
+        let now = Instant::now();
+        let selected = self.view.selected_sub_track;
+        let rows = &mut self.view.sub_track_rows;
+        rows.retain(|(row, open)| Some(*row) == selected || open.value() || open.is_animating(now));
+        for (row, open) in rows.iter_mut() {
+            let wanted = Some(*row) == selected;
+            if open.value() != wanted {
+                open.go_mut(wanted, now);
+            }
+        }
+        if let Some(selected) = selected
+            && rows.iter().all(|(row, _)| *row != selected)
+        {
+            let open = Animation::new(false).quick().go(true, now);
+            rows.push((selected, open));
+        }
+    }
+
+    /// Whether a row is still growing or shrinking.
+    pub(crate) fn sub_track_rows_moving(&self) -> bool {
+        let now = Instant::now();
+        self.view
+            .sub_track_rows
+            .iter()
+            .any(|(_, open)| open.is_animating(now))
     }
 
     pub(crate) fn sub_track_message(&mut self, message: SubTrackMessage) {
@@ -140,6 +185,7 @@ impl App {
         for sub_track in rows {
             self.apply_edit(EditCommand::SubTrackSetMixer {
                 sub_track,
+                gain_db: None,
                 mute: Some(true),
                 solo: Some(false),
             });
@@ -285,6 +331,39 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_sub_track_grows_and_shrinks_again() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let track = add_track(&mut app);
+        let sub = add_sub_track(&mut app, track);
+        let growing = |app: &App| {
+            let rows = &app.view.sub_track_rows;
+            rows.iter()
+                .map(|(row, open)| (*row, open.value()))
+                .collect::<Vec<_>>()
+        };
+
+        act(&mut app, SubTrackMessage::Select(sub));
+        assert_eq!(growing(&app), [(sub, true)]);
+        send(&mut app, Message::SelectTrack(track));
+        assert!(growing(&app).iter().all(|(_, open)| !open));
+    }
+
+    #[test]
+    fn rows_stay_put_while_a_press_on_the_timeline_is_held() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let track = add_track(&mut app);
+        let sub = add_sub_track(&mut app, track);
+        let clip = add_clip(&mut app, track, Some(sub), 0..1);
+
+        send(&mut app, Message::SelectPlacement(Some(clip)));
+        assert!(app.view.sub_track_rows.is_empty());
+        send(&mut app, Message::PointerReleased);
+        assert_eq!(app.view.sub_track_rows.len(), 1);
+    }
+
+    #[test]
     fn a_clip_is_dragged_between_rows_and_the_drag_is_one_undo_step() {
         let dir = TempDir::new().unwrap();
         let mut app = app_with_project(&dir);
@@ -377,6 +456,7 @@ mod tests {
         send(
             &mut app,
             Message::Edit(EditCommand::SubTrackSetMixer {
+                gain_db: None,
                 sub_track: added[1],
                 mute: Some(true),
                 solo: Some(true),

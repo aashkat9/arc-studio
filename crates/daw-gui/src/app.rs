@@ -193,6 +193,8 @@ pub enum Message {
         tick: Tick,
     },
     Seek(Tick),
+    /// The left button was let go, wherever the pointer is.
+    PointerReleased,
     SetLoopRange(TickRange),
     /// A double-click on the ruler removes the loop range.
     ClearLoop,
@@ -337,6 +339,12 @@ pub struct ViewState {
     pub selected_track: Option<TrackId>,
     /// The sub-track of the selected track whose row is selected.
     pub selected_sub_track: Option<SubTrackId>,
+    /// The sub-track rows that are grown, growing or shrinking.
+    pub(crate) sub_track_rows: Vec<(SubTrackId, Animation<bool>)>,
+    /// A press on the timeline has not been let go yet, so the rows must not move.
+    pub(crate) rows_held: bool,
+    /// The last tick found a row moving, so the next one still redraws.
+    rows_were_moving: bool,
     /// Tracks showing their sub-tracks as thin strips.
     pub folded_tracks: HashSet<TrackId>,
     pub selected_placement: Option<PlacementId>,
@@ -862,11 +870,16 @@ impl App {
         let Some(row) = rows.slot(lane).map(|slot| rows.rows()[slot.row]) else {
             return Task::none();
         };
+        // A row still growing is revealed at the height it will have.
+        let bottom = match row.kind {
+            RowKind::SubTrack(_) => row.top + layout::TRACK_ROW_HEIGHT,
+            RowKind::Track(_) | RowKind::Group(_) => row.bottom(),
+        };
         let offset = scroll_into_view(
             self.view.viewport.scroll_y_px,
             self.arrangement_rows_height(),
             row.top,
-            row.bottom(),
+            bottom,
         );
         self.scroll(0.0, offset - self.view.viewport.scroll_y_px)
     }
@@ -887,6 +900,14 @@ impl App {
         // Held keys change nothing until a click, and one let go behind a dialog must be heard.
         if let Message::ModifiersChanged(modifiers) = message {
             self.view.modifiers = modifiers;
+            return Task::none();
+        }
+        // Every release is reported, and it is no action of its own.
+        if let Message::PointerReleased = message {
+            if std::mem::take(&mut self.view.rows_held) {
+                self.sync_sub_track_rows();
+                self.caches.clear();
+            }
             return Task::none();
         }
         // Following the pointer changes nothing on screen.
@@ -981,6 +1002,7 @@ impl App {
             return task;
         }
         self.prune_selection();
+        self.sync_sub_track_rows();
         self.sync_piano_roll();
         // Anything but a tick may have moved the view or changed the project.
         self.caches.clear();
@@ -1023,7 +1045,11 @@ impl App {
             }
             Message::WheelEdit(label, command) => self.wheel_edit(label, command),
             Message::SelectTrack(track) => self.select_track(track),
-            Message::SelectPlacement(placement) => self.select_placement(placement),
+            // Sent by the timeline's presses, which `PointerReleased` follows.
+            Message::SelectPlacement(placement) => {
+                self.view.rows_held = true;
+                self.select_placement(placement);
+            }
             Message::SelectPlacements(placements) => self.select_placements(placements),
             Message::MovePlacements(moves) => {
                 for (placement, start, lane) in moves {
@@ -1031,6 +1057,7 @@ impl App {
                 }
             }
             Message::SelectEmptyTrackSpace(lane) => {
+                self.view.rows_held = true;
                 self.select_placement(None);
                 self.select_track(lane.track);
                 self.view.selected_sub_track = lane.sub_track;
@@ -1094,7 +1121,10 @@ impl App {
             Message::ReorderEnd => self.drop_tracks(),
             Message::Groups(message) => self.group_message(message),
             // `update` takes these before this.
-            Message::ModifiersChanged(_) | Message::ReorderMove(_) | Message::ReorderLeave => {}
+            Message::ModifiersChanged(_)
+            | Message::PointerReleased
+            | Message::ReorderMove(_)
+            | Message::ReorderLeave => {}
             Message::SubTracks(message) => self.sub_track_message(message),
             Message::WindowResized(size) => self.view.window_size = size,
             Message::Save => return self.save_message(),
@@ -1180,6 +1210,14 @@ impl App {
         if self.clip_fades.len() < fades_before {
             self.caches.clear();
         }
+        let mut follow_up = follow_up;
+        let rows_moving = self.sub_track_rows_moving();
+        if rows_moving || self.view.rows_were_moving {
+            self.caches.clear();
+            // A list that got shorter must not leave the canvas scrolled past its end.
+            follow_up = Task::batch([follow_up, self.scroll(0.0, 0.0)]);
+        }
+        self.view.rows_were_moving = rows_moving;
         let seconds = self
             .last_tick
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
@@ -1284,6 +1322,8 @@ impl App {
             || self.is_recording()
             || !self.clip_fades.is_empty()
             || self.view.piano_roll.audition.is_some()
+            || self.sub_track_rows_moving()
+            || self.view.rows_were_moving
             || self
                 .view
                 .effect_strips
@@ -1587,6 +1627,9 @@ impl App {
             event::listen_with(|event, _status, _window| match event {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                     Some(Message::ModifiersChanged(modifiers))
+                }
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::PointerReleased)
                 }
                 // A key let go in another window is never heard of.
                 iced::Event::Window(window::Event::Unfocused) => {

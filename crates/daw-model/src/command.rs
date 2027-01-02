@@ -133,10 +133,13 @@ pub enum EditCommand {
         /// Its new name.
         name: String,
     },
-    /// Changes a sub-track's mute or solo. Values left out stay as they are.
+    /// Changes a sub-track's volume, mute or solo. Values left out stay as they are.
     SubTrackSetMixer {
         /// The sub-track.
         sub_track: SubTrackId,
+        #[serde(default)]
+        /// The row's volume in dB. Only a row of an audio track has one.
+        gain_db: Option<f32>,
         #[serde(default)]
         /// Whether the row is silenced.
         mute: Option<bool>,

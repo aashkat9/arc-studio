@@ -12,6 +12,7 @@ use crate::inspector::{gain_text, pan_text};
 use crate::layout;
 use crate::theme;
 use crate::widgets::knob::dial;
+use crate::widgets::pan_hint::pan_hint;
 use crate::widgets::param_knob::{from_knob, scale_for, to_knob};
 
 /// The text under a dial: "+4.0 dB", "2.5 kHz", "0.90", "Center".
@@ -124,6 +125,19 @@ pub fn param_dial<'a>(
         Message::EndGesture,
         Message::Edit(set(spec.default)),
     );
+    let pans = matches!(
+        param,
+        ParamId::Gain(GainParam::Pan)
+            | ParamId::Drum {
+                param: DrumParam::Pan,
+                ..
+            }
+    );
+    let knob = if pans {
+        pan_hint(knob, value as f32)
+    } else {
+        knob
+    };
     column![
         knob,
         text(name)

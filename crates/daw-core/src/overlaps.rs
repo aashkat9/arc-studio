@@ -18,10 +18,10 @@ pub enum SpreadRow {
 }
 
 /// What [`spread_overlaps`] would do.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlapSpread {
-    /// The mute and solo of each row to add.
-    pub new_rows: Vec<(bool, bool)>,
+    /// The mute, solo and volume in dB of each row to add.
+    pub new_rows: Vec<(bool, bool, f32)>,
     /// Each clip that moves, and where to.
     pub moves: Vec<(PlacementId, SpreadRow)>,
 }
@@ -92,13 +92,13 @@ pub fn spread_overlaps(state: &ProjectState, track: TrackId) -> OverlapSpread {
             .position(|target| target.plays == plays && target.has_room(placement.range));
         let index = free.unwrap_or_else(|| {
             let origin = placement.sub_track.and_then(|id| state.sub_tracks.get(&id));
-            let flags = origin.map_or((false, false), |sub| (sub.mute, sub.solo));
+            let mixer = origin.map_or((false, false, 0.0), |sub| (sub.mute, sub.solo, sub.gain_db));
             targets.push(Target {
                 row: SpreadRow::New(spread.new_rows.len()),
                 plays,
                 taken: Vec::new(),
             });
-            spread.new_rows.push(flags);
+            spread.new_rows.push(mixer);
             targets.len() - 1
         });
         targets[index].taken.push(placement.range);
@@ -119,14 +119,17 @@ pub fn apply_overlap_spread(
     spread: &OverlapSpread,
 ) -> Result<Vec<SubTrackId>, CoreError> {
     let mut added = Vec::new();
-    for &(mute, solo) in &spread.new_rows {
+    for &(mute, solo, gain_db) in &spread.new_rows {
         let applied = session.apply(EditCommand::SubTrackAdd { track, name: None })?;
         // `SubTrackAdd` always says what it made.
         let sub_track = SubTrackId::new(applied.created.expect("the new sub-track's ID"));
         added.push(sub_track);
-        if mute || solo {
+        // An instrument track's rows are always at unity, and take no volume edit.
+        let gain_db = (gain_db != 0.0).then_some(gain_db);
+        if mute || solo || gain_db.is_some() {
             session.apply(EditCommand::SubTrackSetMixer {
                 sub_track,
+                gain_db,
                 mute: Some(mute),
                 solo: Some(solo),
             })?;
@@ -180,6 +183,7 @@ mod tests {
                 name: "row".to_owned(),
                 mute,
                 solo,
+                gain_db: 0.0,
             };
             self.state.sub_tracks.insert(id, sub);
             let track = self.state.tracks.get_mut(&self.track).unwrap();
@@ -210,7 +214,7 @@ mod tests {
             let added: Vec<_> = spread
                 .new_rows
                 .iter()
-                .map(|&(mute, solo)| self.sub(mute, solo))
+                .map(|&(mute, solo, _)| self.sub(mute, solo))
                 .collect();
             for &(id, row) in &spread.moves {
                 let row = match row {
@@ -243,7 +247,7 @@ mod tests {
 
         let spread = project.apply();
 
-        assert_eq!(spread.new_rows, [(false, false); 2]);
+        assert_eq!(spread.new_rows, [(false, false, 0.0); 2]);
         assert_eq!(
             spread.moves,
             [(second, SpreadRow::New(0)), (third, SpreadRow::New(1))]
@@ -263,7 +267,7 @@ mod tests {
 
         let spread = project.apply();
 
-        assert_eq!(spread.new_rows, [(false, false)]);
+        assert_eq!(spread.new_rows, [(false, false, 0.0)]);
         assert_eq!(
             spread.moves,
             [
@@ -289,7 +293,7 @@ mod tests {
 
         assert_eq!(spread.moves[0], (quiet, SpreadRow::Existing(muted)));
         assert_eq!(spread.moves[1], (loud, SpreadRow::New(0)));
-        assert_eq!(spread.new_rows, [(false, true)]);
+        assert_eq!(spread.new_rows, [(false, true, 0.0)]);
     }
 
     #[test]
