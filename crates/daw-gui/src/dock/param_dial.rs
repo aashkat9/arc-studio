@@ -4,7 +4,7 @@ use daw_model::{
     DeviceId, DrumParam, EditCommand, EqParam, GainParam, ParamId, PluginParamInfo, SynthParam,
     SynthWave,
 };
-use iced::widget::{column, text};
+use iced::widget::{Space, column, text};
 use iced::{Alignment, Color, Element, Length};
 
 use crate::app::Message;
@@ -117,6 +117,7 @@ pub fn param_dial<'a>(
     };
     let label = format!("Change {}", name.to_lowercase());
     let knob = dial(
+        layout::DIAL_SIZE,
         to_knob(&spec, value, scale),
         enabled,
         theme::RAISED,
@@ -187,6 +188,7 @@ pub(super) fn plugin_dial<'a>(
     let label = format!("Change {}", info.name);
     let range = info.clone();
     let knob = dial(
+        layout::PLUGIN_DIAL_SIZE,
         plugin_knob(info, value),
         enabled,
         theme::RAISED,
@@ -202,22 +204,35 @@ pub(super) fn plugin_dial<'a>(
         None if info.step.is_some_and(|step| step >= 1.0) => format!("{value:.0}"),
         None => format!("{value:.2}"),
     };
-    let line = |content: String| {
+    let line = |content: String, color| {
         iced::widget::container(
             text(content)
                 .size(theme::SMALL_SIZE)
+                .line_height(iced::Pixels(PLUGIN_LINE_HEIGHT))
+                .color(color)
                 .wrapping(iced::widget::text::Wrapping::None),
         )
-        .height(layout::DIAL_LABEL_HEIGHT)
+        .height(PLUGIN_LINE_HEIGHT)
         .padding([0, 2])
         .center_x(Length::Fill)
         .clip(true)
     };
-    column![knob, line(info.name.clone()), line(shown)]
-        .align_x(Alignment::Center)
-        .width(Length::Fill)
-        .into()
+    column![
+        knob,
+        Space::new().height(1),
+        line(info.name.clone(), theme::TEXT_MUTED),
+        line(shown, theme::TEXT),
+    ]
+    .align_x(Alignment::Center)
+    .width(Length::Fill)
+    .into()
 }
+
+/// The name and the value under a plugin's dial.
+const PLUGIN_LINE_HEIGHT: f32 = 12.0;
+/// A plugin's dial with its two lines.
+pub(super) const PLUGIN_CELL_HEIGHT: f32 =
+    layout::PLUGIN_DIAL_SIZE + 1.0 + 2.0 * PLUGIN_LINE_HEIGHT;
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,9 @@
 //! Colour tokens, type styles and icons.
 
 use iced::theme::Palette;
-use iced::widget::{Space, Text, button, center, container, slider, text, text_input};
+use iced::widget::{
+    Space, Text, button, center, container, row, slider, text, text_input, tooltip,
+};
 use iced::{Background, Border, Color, Element, Font, Length, Padding, Theme, border, font};
 
 use crate::layout;
@@ -170,6 +172,7 @@ pub enum Icon {
     Info,
     Plug,
     ArrowRightFromLine,
+    Download,
 }
 
 impl Icon {
@@ -199,6 +202,7 @@ impl Icon {
             Icon::Info => '\u{e0f9}',
             Icon::Plug => '\u{e37f}',
             Icon::ArrowRightFromLine => '\u{e458}',
+            Icon::Download => '\u{e0b2}',
             Icon::ChevronLeft => '\u{e06e}',
             Icon::ChevronRight => '\u{e06f}',
             Icon::ChevronDown => '\u{e06d}',
@@ -230,6 +234,77 @@ pub fn zone(color: Color) -> impl Fn(&Theme) -> container::Style {
         text_color: Some(TEXT),
         ..container::Style::default()
     }
+}
+
+/// `content` with `words` in a small card while the pointer is on it.
+pub fn hint<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    words: impl text::IntoFragment<'a>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    let words = container(small(words)).padding(6).style(card(RAISED, 6.0));
+    tooltip(content, words, position).into()
+}
+
+/// The height of a [`segmented`] switch, and the room around its parts.
+pub const SEGMENTED_HEIGHT: f32 = 24.0;
+const SEGMENTED_INSET: f32 = 2.0;
+
+/// One part of a [`segmented`] switch.
+pub struct Segment<Message> {
+    pub label: &'static str,
+    pub on: bool,
+    /// `None` while the whole switch cannot be used.
+    pub on_press: Option<Message>,
+    pub hint: Option<&'static str>,
+}
+
+/// A switch of two or more parts on a dark well, the chosen one raised.
+pub fn segmented<'a, Message: Clone + 'a>(
+    width: f32,
+    segments: impl IntoIterator<Item = Segment<Message>>,
+) -> Element<'a, Message> {
+    let mut enabled = false;
+    let mut parts = row![];
+    for segment in segments {
+        enabled |= segment.on_press.is_some();
+        let on = segment.on;
+        let label = text(segment.label).size(SMALL_SIZE);
+        let part = button(center(label))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |_, status| {
+                let background = match (on, status) {
+                    (true, button::Status::Disabled) => Some(SELECTED_REST.scale_alpha(0.4)),
+                    (true, _) => Some(SELECTED_REST),
+                    (false, button::Status::Hovered | button::Status::Pressed) => Some(RAISED),
+                    (false, _) => None,
+                };
+                let ink = match status {
+                    button::Status::Disabled => TEXT_MUTED.scale_alpha(0.4),
+                    _ if on => TEXT,
+                    _ => TEXT_MUTED,
+                };
+                button_style(background, ink, 4.0)
+            })
+            .on_press_maybe(segment.on_press);
+        parts = parts.push(match segment.hint {
+            Some(words) => hint(part, words, tooltip::Position::Top),
+            None => part.into(),
+        });
+    }
+    let well = if enabled {
+        CANVAS
+    } else {
+        CANVAS.scale_alpha(0.4)
+    };
+    container(parts)
+        .width(width)
+        .height(SEGMENTED_HEIGHT)
+        .padding(SEGMENTED_INSET)
+        .style(rounded(well, 6.0))
+        .into()
 }
 
 /// A rounded panel with a 1 px outline: dropdown menus, dialogs and tooltips.
@@ -622,6 +697,41 @@ pub fn menu_item(_: &Theme, status: button::Status) -> button::Style {
         _ => TEXT,
     };
     button_style(background, text_color, 5.0)
+}
+
+/// Room at each end of a dropdown's value inside a [`picker_box`].
+pub const BOXED_PICKER_INSET: f32 = 8.0;
+/// A dropdown's padding inside a [`picker_box`].
+pub const BOXED_PICKER_PADDING: Padding = Padding {
+    left: BOXED_PICKER_INSET,
+    right: 0.0,
+    ..PICKER_PADDING
+};
+
+/// The raised box around a dropdown that reads as a field.
+pub fn picker_box<'a, Message: 'a>(
+    picker: impl Into<Element<'a, Message>>,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    container(picker)
+        .padding(Padding {
+            right: BOXED_PICKER_INSET,
+            ..Padding::ZERO
+        })
+        .width(width)
+        .height(layout::CARD_BUTTON_HEIGHT)
+        .align_y(iced::Alignment::Center)
+        .clip(true)
+        .style(rounded(RAISED, 6.0))
+        .into()
+}
+
+/// [`thin_slider`] a little finer, for the inspector's narrow column.
+pub fn inspector_slider(theme: &Theme, status: slider::Status) -> slider::Style {
+    let mut style = thin_slider(RAISED)(theme, status);
+    style.rail.width = 3.0;
+    style.handle.shape = slider::HandleShape::Circle { radius: 5.0 };
+    style
 }
 
 /// A 4 px rail with a muted filled part, `rest` after the handle, and a 12 px white handle.

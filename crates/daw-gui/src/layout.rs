@@ -101,6 +101,8 @@ pub const INSTRUMENT_ROW_HEIGHT: f32 = 28.0;
 pub const DIAL_SIZE: f32 = 32.0;
 pub const DIAL_LABEL_HEIGHT: f32 = 13.0;
 pub const KNOB_GROUP_HEIGHT: f32 = DIAL_SIZE + 2.0 * DIAL_LABEL_HEIGHT;
+/// A plugin card's dial, small enough for two rows of four under its sidechain.
+pub const PLUGIN_DIAL_SIZE: f32 = 28.0;
 /// A button in a card, such as a toggle.
 pub const CARD_BUTTON_HEIGHT: f32 = 24.0;
 /// The height of a card, which fills the dock but for its gutters.
@@ -132,8 +134,6 @@ pub fn max_browser_width(window_width: f32, inspector_open: bool) -> f32 {
     room.clamp(MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH)
 }
 
-/// The column of a plugin card's sidechain labels.
-pub const SIDECHAIN_LABEL_WIDTH: f32 = 70.0;
 /// The most of the list of what a removal disconnects that shows before it scrolls.
 pub const LOST_LIST_HEIGHT: f32 = 200.0;
 

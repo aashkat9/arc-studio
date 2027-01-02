@@ -18,7 +18,7 @@ use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
     Space, button, column, container, row, scrollable, slider, stack, text, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, Padding};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, border};
 
 use crate::app::{App, Message, MeterKey};
 use crate::dock::device_card::mix;
@@ -27,10 +27,9 @@ use crate::dock::piano_roll::instruments::{self, InstrumentRow, instrument_conta
 use crate::dock::{DockMessage, chain_of, clamped_scroll, generator_of, slot_edge};
 use crate::layout;
 use crate::theme::{self, Icon};
-use crate::track_style::{clip_file_name, clip_label, track_color, track_icon, track_kind_label};
+use crate::track_style::{clip_file_name, clip_label, track_color, track_icon};
 use crate::widgets::dropdown::dropdown;
-use crate::widgets::effect_slot::{SLOT_HEIGHT, effect_slot};
-use crate::widgets::meter::stereo_bar_meter;
+use crate::widgets::meter::small_bar_meter;
 
 const CLIP_GAIN_RANGE: (f32, f32) = (-60.0, 24.0);
 
@@ -54,15 +53,28 @@ impl<T> fmt::Display for Choice<T> {
     }
 }
 
-/// Characters that fit beside a label in a property row, at the label size.
-const VALUE_CHARS: usize = 18;
-/// Characters that fit in a picker row before its chevron.
-const PICKER_CHARS: usize = 14;
-/// Characters that fit in the header title beside the kind tag, at the heading size.
-const TITLE_CHARS: usize = 14;
+/// Characters that fit in a value that runs to the panel's edge, at the label size.
+const VALUE_CHARS: usize = 22;
+/// Characters that fit in a picker before its chevron.
+const PICKER_CHARS: usize = 16;
+/// Characters that fit in the header beside its icon, at the heading size.
+const TITLE_CHARS: usize = 19;
 const PADDING: f32 = 12.0;
+/// What is inside the padding, less the rule at the panel's left.
+const CONTENT_WIDTH: f32 = layout::INSPECTOR_WIDTH - 2.0 * PADDING;
+/// The columns of a row: its label, its control and the control's value.
+const LABEL_WIDTH: f32 = 50.0;
+const VALUE_WIDTH: f32 = 50.0;
+const COLUMN_GAP: f32 = 4.0;
+const CONTROL_WIDTH: f32 = CONTENT_WIDTH - LABEL_WIDTH;
+const SLIDER_WIDTH: f32 = CONTROL_WIDTH - COLUMN_GAP - VALUE_WIDTH;
+const ROW_HEIGHT: f32 = 24.0;
 const HEADER_HEIGHT: f32 = 24.0;
-const ROW_HEIGHT: f32 = 22.0;
+const TITLE_HEIGHT: f32 = 16.0;
+const SEND_HEIGHT: f32 = 20.0;
+/// Between two pickers, and between the last of them and what follows.
+const PICKER_GAP: f32 = 6.0;
+const GAP: f32 = 8.0;
 
 /// Cuts the middle out of `text` so the start and the file extension stay visible.
 fn ellipsize_middle(text: &str, max_chars: usize) -> String {
@@ -108,27 +120,42 @@ fn with_full_text<'a>(
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let body = match inspected(app) {
+    // What scrolls, and the removing that stays at the bottom.
+    let (body, removing) = match inspected(app) {
         Some((state, Inspected::Placement(placement))) => placement_view(state, placement),
         Some((state, Inspected::Track(track))) => track_view(app, state, track),
-        Some((state, Inspected::Group(group))) => group_view(app, state, group),
-        None => theme::label("Nothing selected").into(),
+        Some((state, Inspected::Group(group))) => (group_view(app, state, group), None),
+        None => (theme::label("Nothing selected").into(), None),
     };
-    // One pixel less on the right leaves the chain list and its scrollbar their width.
-    let padded = container(body).padding(Padding {
+    // One pixel less on the right leaves room for the rule on the left.
+    let sides = Padding {
+        top: 0.0,
         right: PADDING - 1.0,
-        ..Padding::new(PADDING)
+        bottom: 0.0,
+        left: PADDING,
+    };
+    let padded = container(body).padding(Padding {
+        top: 10.0,
+        bottom: 9.0,
+        ..sides
     });
     let thin = Scrollbar::new().width(4).scroller_width(4).margin(2);
-    let panel = container(
+    let mut content = column![
         scrollable(padded)
             .direction(Direction::Vertical(thin))
             .width(Length::Fill)
             .height(Length::Fill),
-    )
-    .width(layout::INSPECTOR_WIDTH - 1.0)
-    .height(Length::Fill)
-    .style(theme::zone(theme::PANEL));
+    ];
+    if let Some(removing) = removing {
+        content = content.push(container(removing).padding(Padding {
+            bottom: 9.0,
+            ..sides
+        }));
+    }
+    let panel = container(content)
+        .width(layout::INSPECTOR_WIDTH - 1.0)
+        .height(Length::Fill)
+        .style(theme::zone(theme::PANEL));
     row![theme::rule_vertical(), panel].into()
 }
 
@@ -171,39 +198,46 @@ pub(crate) fn other_placements_of_clip(
         .count()
 }
 
-fn header<'a>(icon: Icon, title: &str, kind: &'static str, tint: Color) -> Element<'a, Message> {
-    let shown = ellipsize_end(title, TITLE_CHARS);
+/// An icon on a tile of the inspected thing's color, and its name. `shown` is the name as it
+/// fits, and a tooltip holds the whole of a shortened one.
+fn header<'a>(icon: Icon, title: &str, shown: String, tint: Color) -> Element<'a, Message> {
     let name = with_full_text(
         theme::heading(shown.clone()).wrapping(text::Wrapping::None),
         title,
         &shown,
     );
-    row![
-        theme::icon(icon),
-        container(name).width(Length::Fill),
-        theme::small(kind).color(tint),
-    ]
-    .spacing(8)
-    .height(HEADER_HEIGHT)
-    .align_y(Alignment::Center)
-    .into()
+    let glyph = theme::icon(icon)
+        .size(theme::SMALL_GLYPH_SIZE)
+        .color(theme::TEXT_ON_COLOR);
+    let tile = container(glyph)
+        .center(HEADER_HEIGHT)
+        .style(theme::rounded(tint, 6.0));
+    row![tile, container(name).width(Length::Fill).clip(true)]
+        .spacing(GAP)
+        .height(HEADER_HEIGHT)
+        .align_y(Alignment::Center)
+        .into()
 }
 
-/// A section title with a muted note at the right; every group of rows starts with one.
-fn section<'a>(title: &'static str, note: String) -> Element<'a, Message> {
+/// A section title, with whatever stands at its right.
+fn section<'a>(title: &'static str, note: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     row![
         text(title)
             .size(theme::LABEL_SIZE)
             .font(theme::SEMIBOLD_FONT),
         Space::new().width(Length::Fill),
-        theme::small(note),
+        note.into()
     ]
-    .height(HEADER_HEIGHT)
+    .height(TITLE_HEIGHT)
     .align_y(Alignment::Center)
     .into()
 }
 
-/// A white value, as in the wireframe's property rows.
+fn count<'a>(count: usize) -> Element<'a, Message> {
+    theme::small(count.to_string()).into()
+}
+
+/// A white value.
 fn value<'a>(content: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(content)
         .size(theme::LABEL_SIZE)
@@ -212,29 +246,29 @@ fn value<'a>(content: impl text::IntoFragment<'a>) -> Element<'a, Message> {
         .into()
 }
 
-/// A value that may be long, such as a file name: cut in the middle, full text in a tooltip.
+/// A value that may be long: cut in the middle, full text in a tooltip.
 fn long_value<'a>(full: &str) -> Element<'a, Message> {
     let shown = ellipsize_middle(full, VALUE_CHARS);
     with_full_text(value(shown.clone()), full, &shown)
 }
 
-/// A row with a muted label on the left and its value on the right.
+/// A row with a muted label in the first column and `shown` in the second.
 fn property_row<'a>(
     name: impl text::IntoFragment<'a>,
     shown: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     row![
-        theme::label(name).width(64).wrapping(text::Wrapping::None),
-        Space::new().width(Length::Fill),
+        theme::label(name)
+            .width(LABEL_WIDTH)
+            .wrapping(text::Wrapping::None),
         shown.into()
     ]
-    .spacing(8)
     .height(ROW_HEIGHT)
     .align_y(Alignment::Center)
     .into()
 }
 
-/// A property row whose value is chosen from a list: white text and a chevron, no box.
+/// A property row whose value is chosen from a list.
 fn picker_row<'a, T: Clone + PartialEq + 'a>(
     name: &'static str,
     options: Vec<Choice<T>>,
@@ -247,75 +281,99 @@ fn picker_row<'a, T: Clone + PartialEq + 'a>(
     });
     let picker = dropdown(options, selected, move |choice| on_pick(choice.value))
         .text_size(theme::LABEL_SIZE)
-        .font(theme::BODY_FONT);
-    property_row(name, picker)
+        .font(theme::BODY_FONT)
+        .padding_of(theme::BOXED_PICKER_PADDING)
+        .width(Length::Fill);
+    property_row(name, theme::picker_box(picker, CONTROL_WIDTH))
 }
 
-/// A slider that fills the panel's width, on the dark rest colour.
-fn thin_slider<'a>(
+/// A slider in the control column and what it reads at the panel's edge.
+fn slider_row<'a>(
+    name: impl text::IntoFragment<'a>,
     range: (f32, f32),
     current: f32,
+    shown: String,
     on_change: impl Fn(f32) -> Message + 'a,
 ) -> Element<'a, Message> {
-    slider(
+    let control = slider(
         range.0..=range.1,
         current.clamp(range.0, range.1),
         on_change,
     )
     .step(0.1_f32)
     .on_release(Message::EndGesture)
-    .style(theme::thin_slider(theme::RAISED))
-    .width(Length::Fill)
+    .style(theme::inspector_slider)
+    .width(SLIDER_WIDTH);
+    let shown = container(value(shown)).align_right(VALUE_WIDTH);
+    property_row(
+        name,
+        row![control, shown]
+            .spacing(COLUMN_GAP)
+            .align_y(Alignment::Center),
+    )
+}
+
+/// The volume slider, the level under it and the pan slider of a channel.
+fn mixer_rows<'a>(
+    app: &App,
+    meter: MeterKey,
+    gain_db: f32,
+    pan: f32,
+    on_volume: impl Fn(f32) -> Message + 'a,
+    on_pan: impl Fn(f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    let levels = app.meters.get(&meter).copied().unwrap_or_default();
+    column![
+        slider_row(
+            "Volume",
+            layout::VOLUME_RANGE_DB,
+            gain_db,
+            gain_text(gain_db),
+            on_volume,
+        ),
+        row![
+            Space::new().width(LABEL_WIDTH),
+            small_bar_meter(levels, SLIDER_WIDTH),
+        ],
+        Space::new().height(COLUMN_GAP),
+        slider_row("Pan", (-1.0, 1.0), pan, pan_text(pan), on_pan),
+    ]
     .into()
 }
 
+/// The 1 px line between two sections.
 fn divider<'a>() -> Element<'a, Message> {
     container(
         container(Space::new())
             .width(Length::Fill)
             .height(1)
-            .style(theme::zone(theme::SUBTLE_LINE)),
+            .style(theme::zone(theme::LINE)),
     )
-    .padding([8, 0])
+    .padding([9, 0])
     .into()
 }
 
-fn action_button<'a>(
-    label: &'static str,
-    on_press: Option<Message>,
-) -> iced::widget::Button<'a, Message> {
-    button(theme::centered(theme::body(label)))
-        .height(layout::ICON_BUTTON_SIZE)
-        .padding([0, 10])
-        .style(theme::flat_button(false))
-        .on_press_maybe(on_press)
-}
-
-/// A full-width button for removing something: always raised, red text.
-fn destructive_button<'a>(
-    label: &'static str,
-    on_press: Option<Message>,
-) -> iced::widget::Button<'a, Message> {
-    button(container(theme::body(label)).center(Length::Fill))
+/// Removes something: red words, raised only under the pointer.
+fn remove_button<'a>(label: &'static str, on_press: Option<Message>) -> Element<'a, Message> {
+    button(theme::centered(text(label).size(theme::LABEL_SIZE)))
         .width(Length::Fill)
-        .height(layout::ICON_BUTTON_SIZE)
-        .padding([0, 10])
+        .height(ROW_HEIGHT)
+        .padding(0)
         .style(|_, status| {
             let text_color = match status {
                 button::Status::Disabled => theme::TEXT_MUTED,
                 _ => theme::RECORD,
             };
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(iced::Background::Color(theme::RAISED)),
+                background: hovered.then_some(Background::Color(theme::RAISED)),
                 text_color,
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..iced::Border::default()
-                },
+                border: border::rounded(6.0),
                 ..button::Style::default()
             }
         })
         .on_press_maybe(on_press)
+        .into()
 }
 
 fn seconds_text(frames: u64, sample_rate: u32) -> String {
@@ -337,7 +395,11 @@ pub(crate) fn pan_text(pan: f32) -> String {
     }
 }
 
-fn track_view<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element<'a, Message> {
+fn track_view<'a>(
+    app: &'a App,
+    state: &'a ProjectState,
+    id: TrackId,
+) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
     let track = &state.tracks[&id];
 
     let mut outputs = vec![Choice {
@@ -362,49 +424,51 @@ fn track_view<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
         mute: None,
         solo: None,
     };
-    let volume = thin_slider(layout::VOLUME_RANGE_DB, track.gain_db, move |value| {
-        Message::DragEdit("Track volume".to_owned(), mixer(Some(value), None))
-    });
-    let pan = thin_slider((-1.0, 1.0), track.pan, move |value| {
-        Message::DragEdit("Track pan".to_owned(), mixer(None, Some(value)))
-    });
+    let mixer_rows = mixer_rows(
+        app,
+        MeterKey::Track(id),
+        track.gain_db,
+        track.pan,
+        move |value| Message::DragEdit("Track volume".to_owned(), mixer(Some(value), None)),
+        move |value| Message::DragEdit("Track pan".to_owned(), mixer(None, Some(value))),
+    );
+    let mut pickers = column![].spacing(PICKER_GAP);
+    if track.kind == TrackKind::Audio {
+        pickers = pickers.push(input_section(app, state, id));
+    }
+    pickers = pickers.push(picker_row(
+        "Output",
+        outputs,
+        current_output,
+        move |output| Message::Edit(EditCommand::TrackSetOutput { track: id, output }),
+    ));
 
-    let levels = app
-        .meters
-        .get(&MeterKey::Track(id))
-        .copied()
-        .unwrap_or_default();
-
-    column![
+    let channel = MixerChannel::Track(id);
+    let mut body = column![
         header(
             track_icon(state, id),
             &track.name,
-            track_kind_label(state, id),
+            ellipsize_end(&track.name, TITLE_CHARS),
             track_color(state, id),
         ),
-        Space::new().height(6),
-        picker_row("Output", outputs, current_output, move |output| {
-            Message::Edit(EditCommand::TrackSetOutput { track: id, output })
-        }),
-        fed_by_section(state, id),
-        match track.kind {
-            TrackKind::Audio => input_section(app, state, id),
-            TrackKind::Instrument => Space::new().into(),
-        },
-        property_row("Volume", value(gain_text(track.gain_db))),
-        volume,
-        property_row("Level", stereo_bar_meter(levels, 120)),
-        property_row("Pan", value(pan_text(track.pan))),
-        pan,
+        Space::new().height(12),
+        pickers,
+        Space::new().height(GAP),
+        mixer_rows,
         divider(),
-        sends_section(state, MixerChannel::Track(id)),
-        feeds_section(state, MixerChannel::Track(id)),
-        divider(),
-        chain_section(app, state, DeviceTarget::Track(id)),
-        divider(),
-        destructive_button("Remove track", Some(Message::Remove(Removal::Track(id)))),
-    ]
-    .into()
+        sends_section(state, channel),
+    ];
+    if !bus_sources(state, id).is_empty() {
+        body = body.push(divider()).push(fed_by_section(state, id));
+    }
+    if !channel_feeds(state, channel).is_empty() {
+        body = body.push(divider()).push(feeds_section(state, channel));
+    }
+    let body = body
+        .push(divider())
+        .push(chain_section(app, state, DeviceTarget::Track(id)));
+    let remove = remove_button("Remove track", Some(Message::Remove(Removal::Track(id))));
+    (body.into(), Some(remove))
 }
 
 fn group_view<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element<'a, Message> {
@@ -431,36 +495,36 @@ fn group_view<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element
         mute: None,
         solo: None,
     };
-    let volume = thin_slider(layout::VOLUME_RANGE_DB, group.gain_db, move |value| {
-        Message::DragEdit("Group volume".to_owned(), mixer(Some(value), None))
-    });
-    let pan = thin_slider((-1.0, 1.0), group.pan, move |value| {
-        Message::DragEdit("Group pan".to_owned(), mixer(None, Some(value)))
-    });
-    let levels = app
-        .meters
-        .get(&MeterKey::Group(id))
-        .copied()
-        .unwrap_or_default();
 
-    column![
-        header(Icon::Folder, &group.name, "Group", theme::TEXT_MUTED),
-        Space::new().height(6),
+    let mut body = column![
+        header(
+            Icon::Folder,
+            &group.name,
+            ellipsize_end(&group.name, TITLE_CHARS),
+            theme::TEXT_MUTED,
+        ),
+        Space::new().height(12),
         picker_row("Output", outputs, current_output, move |output| {
             Message::Edit(EditCommand::GroupSetOutput { group: id, output })
         }),
-        property_row("Volume", value(gain_text(group.gain_db))),
-        volume,
-        property_row("Level", stereo_bar_meter(levels, 120)),
-        property_row("Pan", value(pan_text(group.pan))),
-        pan,
+        Space::new().height(GAP),
+        mixer_rows(
+            app,
+            MeterKey::Group(id),
+            group.gain_db,
+            group.pan,
+            move |value| Message::DragEdit("Group volume".to_owned(), mixer(Some(value), None)),
+            move |value| Message::DragEdit("Group pan".to_owned(), mixer(None, Some(value))),
+        ),
         divider(),
         sends_section(state, channel),
-        feeds_section(state, channel),
-        divider(),
-        chain_section(app, state, DeviceTarget::Group(id)),
-    ]
-    .into()
+    ];
+    if !channel_feeds(state, channel).is_empty() {
+        body = body.push(divider()).push(feeds_section(state, channel));
+    }
+    body.push(divider())
+        .push(chain_section(app, state, DeviceTarget::Group(id)))
+        .into()
 }
 
 /// None, then each channel of the device on its own, then each pair.
@@ -512,24 +576,23 @@ fn input_section<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Elem
         (MonitorMode::Auto, "Auto"),
         (MonitorMode::On, "On"),
     ]
-    .map(|(mode, label)| Choice {
-        value: mode,
-        label: label.to_owned(),
-    })
-    .to_vec();
-    let current_monitor = monitors
-        .iter()
-        .find(|choice| choice.value == track.monitor)
-        .cloned();
+    .map(|(mode, label)| theme::Segment {
+        label,
+        on: mode == track.monitor,
+        on_press: Some(Message::Edit(EditCommand::TrackSetMonitor {
+            track: id,
+            mode,
+        })),
+        hint: None,
+    });
 
     column![
         picker_row("Input", inputs, current_input, move |input| {
             Message::Edit(EditCommand::TrackSetInput { track: id, input })
         }),
-        picker_row("Monitor", monitors, current_monitor, move |mode| {
-            Message::Edit(EditCommand::TrackSetMonitor { track: id, mode })
-        }),
+        property_row("Monitor", theme::segmented(CONTROL_WIDTH, monitors)),
     ]
+    .spacing(PICKER_GAP)
     .into()
 }
 
@@ -552,52 +615,72 @@ fn feeds_how(outputs: bool, sends: bool) -> &'static str {
     }
 }
 
-/// The tracks that output or send to `id`, each a button that selects it. Empty for a track
-/// that no other track feeds.
-fn fed_by_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
-    let sources = bus_sources(state, id);
-    if sources.is_empty() {
-        return column![].into();
+/// A row that names another channel or device and opens it. `detail` is a second, muted line.
+fn link_row<'a>(
+    name: String,
+    place: String,
+    detail: Option<String>,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let line = row![
+        clipped(text(name).size(theme::LABEL_SIZE)),
+        theme::small(place).color(theme::TEXT_SOFT),
+    ]
+    .spacing(GAP)
+    .align_y(Alignment::Center);
+    let height = if detail.is_some() { 36.0 } else { ROW_HEIGHT };
+    let mut lines = column![line];
+    if let Some(detail) = detail {
+        lines = lines.push(theme::small(detail));
     }
+    button(container(lines).center_y(Length::Fill))
+        .width(Length::Fill)
+        .height(height)
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 12.0,
+        })
+        .style(theme::chain_slot(false, theme::RAISED))
+        .on_press(on_press)
+        .into()
+}
 
-    let mut list = column![section("Fed by", String::new())];
-    for source in sources {
-        let output = match source {
-            MixerChannel::Track(track) => state.tracks[&track].output,
-            MixerChannel::Group(group) => state.groups[&group].output,
-        };
-        let sends_here = state
-            .routing
-            .sends
-            .iter()
-            .any(|send| send.from == source && send.to_bus == id);
-        let how = feeds_how(output == OutputTarget::Bus(id), sends_here);
-        let icon = match source {
-            MixerChannel::Track(track) => track_icon(state, track),
-            MixerChannel::Group(_) => Icon::Folder,
-        };
-        let source_row = row![
-            theme::icon(icon),
-            theme::body(channel_name(state, source).to_owned()),
-            Space::new().width(Length::Fill),
-            theme::small(how),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let select = match source {
-            MixerChannel::Track(track) => Message::SelectTrack(track),
-            MixerChannel::Group(group) => Message::Groups(GroupMessage::Select(group)),
-        };
-        list = list.push(
-            button(source_row)
-                .width(Length::Fill)
-                .height(ROW_HEIGHT)
-                .padding([0, 4])
-                .style(theme::flat_button(false))
-                .on_press(select),
-        );
-    }
-    list.push(Space::new().height(6)).into()
+/// A title with its count over the rows it counts.
+fn link_list<'a>(title: &'static str, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    column![
+        section(title, count(rows.len())),
+        Space::new().height(PICKER_GAP),
+        column(rows).spacing(COLUMN_GAP),
+    ]
+    .into()
+}
+
+/// The tracks that output or send to `id`, each a button that selects it.
+fn fed_by_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
+    let rows = bus_sources(state, id)
+        .into_iter()
+        .map(|source| {
+            let output = match source {
+                MixerChannel::Track(track) => state.tracks[&track].output,
+                MixerChannel::Group(group) => state.groups[&group].output,
+            };
+            let sends_here = state
+                .routing
+                .sends
+                .iter()
+                .any(|send| send.from == source && send.to_bus == id);
+            let how = feeds_how(output == OutputTarget::Bus(id), sends_here);
+            let select = match source {
+                MixerChannel::Track(track) => Message::SelectTrack(track),
+                MixerChannel::Group(group) => Message::Groups(GroupMessage::Select(group)),
+            };
+            let name = channel_name(state, source).to_owned();
+            link_row(name, how.to_owned(), None, select)
+        })
+        .collect();
+    link_list("Fed by", rows)
 }
 
 /// A device whose sidechain something feeds.
@@ -645,42 +728,21 @@ fn channel_feeds(state: &ProjectState, channel: MixerChannel) -> Vec<Feed> {
         .collect()
 }
 
-/// The devices this channel triggers, each a button that shows it. Empty when there are none.
+/// The devices this channel triggers, each a button that shows it.
 fn feeds_section(state: &ProjectState, channel: MixerChannel) -> Element<'_, Message> {
-    let feeds = channel_feeds(state, channel);
-    if feeds.is_empty() {
-        return column![].into();
-    }
-    let count = feeds.len().to_string();
-    let mut list = column![divider(), section("Feeds sidechains", count)];
-    for feed in feeds {
-        let Some(target) = state.chain_owner(feed.device) else {
-            continue;
-        };
-        let device_row = row![
-            theme::icon(Icon::Plug),
-            clipped(theme::body(feed.name)),
-            theme::small(feed.place),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let mut entry = column![device_row].spacing(2);
-        if let Some(chain) = feed.chain {
-            entry = entry.push(theme::small(format!("from the {chain} chain")));
-        }
-        let show = DockMessage::ShowDevice {
-            target,
-            device: feed.device,
-        };
-        list = list.push(
-            button(entry)
-                .width(Length::Fill)
-                .padding([4, 4])
-                .style(theme::flat_button(false))
-                .on_press(Message::Dock(show)),
-        );
-    }
-    list.into()
+    let rows = channel_feeds(state, channel)
+        .into_iter()
+        .filter_map(|feed| {
+            let target = state.chain_owner(feed.device)?;
+            let show = DockMessage::ShowDevice {
+                target,
+                device: feed.device,
+            };
+            let chain = feed.chain.map(|chain| format!("from the {chain} chain"));
+            Some(link_row(feed.name, feed.place, chain, Message::Dock(show)))
+        })
+        .collect();
+    link_list("Feeds sidechains", rows)
 }
 
 fn sends_section(state: &ProjectState, from: MixerChannel) -> Element<'_, Message> {
@@ -694,38 +756,37 @@ fn sends_section(state: &ProjectState, from: MixerChannel) -> Element<'_, Messag
         })
         .collect();
 
-    let mut title = row![
-        text("Sends")
-            .size(theme::LABEL_SIZE)
-            .font(theme::SEMIBOLD_FONT),
-        Space::new().width(Length::Fill)
-    ]
-    .height(HEADER_HEIGHT)
-    .align_y(Alignment::Center);
-    if !free_targets.is_empty() {
-        title = title.push(
-            dropdown(free_targets, None::<Choice<TrackId>>, move |choice| {
-                Message::Edit(EditCommand::RoutingAddSend {
-                    from,
-                    to_bus: choice.value,
-                    gain_db: 0.0,
-                    pre_fader: false,
-                })
-            })
-            .placeholder("Add send")
-            .icon(Icon::Plus)
-            .text_size(theme::LABEL_SIZE)
-            .font(theme::BODY_FONT),
-        );
-    }
+    let words = if free_targets.is_empty() {
+        "No bus to send to"
+    } else {
+        "Add send"
+    };
+    let any = !free_targets.is_empty();
+    let add = dropdown(free_targets, None::<Choice<TrackId>>, move |choice| {
+        Message::Edit(EditCommand::RoutingAddSend {
+            from,
+            to_bus: choice.value,
+            gain_db: 0.0,
+            pre_fader: false,
+        })
+    })
+    .icon(Icon::Plus)
+    .text_size(theme::LABEL_SIZE)
+    .font(theme::BODY_FONT)
+    .padding_of(Padding::ZERO)
+    .enabled(any);
+    let add = theme::hint(add, words, tooltip::Position::Left);
 
-    let mut list = column![title];
+    let mut list = column![section("Sends", add)];
     for send in sends {
-        list = list.push(send_block(state, send));
+        list = list
+            .push(Space::new().height(PICKER_GAP))
+            .push(send_block(state, send));
     }
     list.into()
 }
 
+/// A send as its bus's name with its tap and removal, over its level.
 fn send_block<'a>(state: &'a ProjectState, send: &SendEdge) -> Element<'a, Message> {
     let (from, bus, pre_fader) = (send.from, send.to_bus, send.pre_fader);
     let set_send = move |gain_db, pre_fader| EditCommand::RoutingSetSend {
@@ -734,48 +795,70 @@ fn send_block<'a>(state: &'a ProjectState, send: &SendEdge) -> Element<'a, Messa
         gain_db,
         pre_fader,
     };
-    let gain = thin_slider(layout::VOLUME_RANGE_DB, send.gain_db, move |value| {
-        Message::DragEdit("Change send".to_owned(), set_send(Some(value), None))
-    });
-    let state_label = if pre_fader { "On" } else { "Off" };
-    let pre_fader_toggle = action_button(
-        state_label,
-        Some(Message::Edit(set_send(None, Some(!pre_fader)))),
-    );
-
-    let remove = theme::icon_button(
-        Icon::X,
-        theme::flat_button(false),
-        Some(Message::Edit(EditCommand::RoutingRemoveSend {
+    let tap = button(theme::centered(text("Pre").size(theme::SMALL_SIZE)))
+        .width(30)
+        .height(SEND_HEIGHT)
+        .padding(0)
+        .style(move |_, status| {
+            let lit = pre_fader || matches!(status, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if pre_fader {
+                    theme::SELECTED_REST
+                } else {
+                    theme::RAISED
+                })),
+                text_color: if lit { theme::TEXT } else { theme::TEXT_MUTED },
+                border: border::rounded(4.0),
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::Edit(set_send(None, Some(!pre_fader))));
+    let words = if pre_fader {
+        "Pre-fader: on"
+    } else {
+        "Pre-fader: off"
+    };
+    let glyph = theme::icon(Icon::X)
+        .size(theme::SMALL_GLYPH_SIZE)
+        .color(theme::TEXT_MUTED);
+    let remove = button(theme::centered(glyph))
+        .width(SEND_HEIGHT)
+        .height(SEND_HEIGHT)
+        .padding(0)
+        .style(theme::flat_button(false))
+        .on_press(Message::Edit(EditCommand::RoutingRemoveSend {
             from,
             to_bus: bus,
-        })),
-    );
-    column![
-        property_row(
-            state.tracks[&bus].name.clone(),
-            row![value(gain_text(send.gain_db)), remove]
-                .spacing(4)
-                .align_y(Alignment::Center),
-        ),
-        gain,
-        row![
-            theme::label("Pre-fader").width(Length::Fill),
-            pre_fader_toggle,
-        ]
-        .align_y(Alignment::Center),
+        }));
+    let name = text(state.tracks[&bus].name.as_str()).size(theme::LABEL_SIZE);
+    let top = row![
+        clipped(name),
+        theme::hint(tap, words, tooltip::Position::Top),
+        remove,
     ]
-    .into()
+    .spacing(COLUMN_GAP)
+    .height(SEND_HEIGHT)
+    .align_y(Alignment::Center);
+    let level = slider_row(
+        "",
+        layout::VOLUME_RANGE_DB,
+        send.gain_db,
+        gain_text(send.gain_db),
+        move |value| Message::DragEdit("Change send".to_owned(), set_send(Some(value), None)),
+    );
+    column![top, level].into()
 }
 
-/// The list's rows are one width, beside a gutter for its scrollbar.
+/// Room beside the rows for the scrollbar, while the list scrolls.
 const CHAIN_GUTTER: f32 = 12.0;
-const CHAIN_ROW_WIDTH: f32 = layout::INSPECTOR_WIDTH - 2.0 * PADDING - CHAIN_GUTTER;
 const CHAIN_ROW_GAP: f32 = 4.0;
+pub(crate) const CHAIN_ROW_HEIGHT: f32 = 24.0;
+const CHAIN_EDGE_WIDTH: f32 = 3.0;
+/// How much of a track's color tints an instrument's row.
+const INSTRUMENT_TINT: f32 = 0.2;
 /// Five and a half rows, so that a longer list visibly goes on.
-const CHAIN_MAX_HEIGHT: f32 = 5.5 * SLOT_HEIGHT + 5.0 * CHAIN_ROW_GAP;
+const CHAIN_MAX_HEIGHT: f32 = 5.5 * CHAIN_ROW_HEIGHT + 5.0 * CHAIN_ROW_GAP;
 const CHAIN_FADE: f32 = 24.0;
-const GENERATOR_ROW_HEIGHT: f32 = 24.0;
 
 pub fn chain_list_id() -> iced::widget::Id {
     iced::widget::Id::new("inspector-chain")
@@ -783,7 +866,7 @@ pub fn chain_list_id() -> iced::widget::Id {
 
 /// The top of the `index`th effect in the list.
 pub(crate) fn chain_row_start(index: usize) -> f32 {
-    index as f32 * (SLOT_HEIGHT + CHAIN_ROW_GAP)
+    index as f32 * (CHAIN_ROW_HEIGHT + CHAIN_ROW_GAP)
 }
 
 /// The height of every row of `effects` together.
@@ -824,23 +907,22 @@ fn chain_section<'a>(
         DeviceTarget::Master | DeviceTarget::Group(_) | DeviceTarget::Chain(_) => (None, "Effects"),
     };
     let instruments = track.map_or_else(Vec::new, |track| listed_instruments(state, track));
-    let count = match (instruments.len(), effects.len()) {
-        (several @ 2.., _) => format!("{several} instruments"),
-        (_, 1) => "1 effect".to_owned(),
-        (_, count) => format!("{count} effects"),
-    };
-    let mut content = column![section(title, count)];
+    let rows = usize::from(generator.is_some()) + instruments.len() + effects.len();
+    let mut content = column![section(title, count(rows))];
+    if rows > 0 {
+        content = content.push(Space::new().height(PICKER_GAP));
+    }
+    let listed = !instruments.is_empty() || !effects.is_empty();
     if let Some(generator) = generator
         && let Some(track) = track
     {
         content = content.push(generator_row(app, state, track, generator));
-        content = content.push(Space::new().height(CHAIN_ROW_GAP));
+        if listed {
+            content = content.push(Space::new().height(CHAIN_ROW_GAP));
+        }
     }
-    if !instruments.is_empty() || !effects.is_empty() {
+    if listed {
         content = content.push(effect_list(app, state, target, &instruments, &effects));
-    }
-    if effects.is_empty() {
-        content = content.push(theme::label("No effects"));
     }
     content.into()
 }
@@ -852,67 +934,97 @@ fn show_device(target: DeviceTarget, device: &DeviceInstance) -> Message {
     })
 }
 
+/// What one row of the chain list shows.
+struct ChainRow {
+    name: String,
+    off: bool,
+    selected: bool,
+    edge: Color,
+    /// An instrument's row, tinted with its color and in bold.
+    instrument: bool,
+}
+
+/// A device or instrument as a row: its color down the left edge, its name, and a dot that is
+/// green while it is on.
+fn chain_row<'a>(found: ChainRow, width: f32, on_press: Message) -> Element<'a, Message> {
+    let ChainRow {
+        name,
+        off,
+        selected,
+        edge,
+        instrument,
+    } = found;
+    let stripe = container(Space::new())
+        .width(CHAIN_EDGE_WIDTH)
+        .height(Length::Fill)
+        .style(theme::rounded(edge, border::left(4.0)));
+    let font = if instrument {
+        theme::SEMIBOLD_FONT
+    } else {
+        theme::BODY_FONT
+    };
+    let label = text(name)
+        .size(theme::LABEL_SIZE)
+        .font(font)
+        .wrapping(text::Wrapping::None);
+    let dot_color = if off { theme::LINE } else { theme::PLAY };
+    let dot = container(Space::new())
+        .width(6)
+        .height(6)
+        .style(theme::rounded(dot_color, 3.0));
+    let content = row![
+        stripe,
+        Space::new().width(9),
+        container(label).width(Length::Fill).clip(true),
+        dot,
+        Space::new().width(8),
+    ]
+    .align_y(Alignment::Center);
+    let fill = if instrument {
+        mix(edge, theme::PANEL, INSTRUMENT_TINT)
+    } else {
+        theme::RAISED
+    };
+    button(content)
+        .padding(0)
+        .width(width)
+        .height(CHAIN_ROW_HEIGHT)
+        .style(move |_, status| {
+            let line = match (selected, status) {
+                (true, _) => edge,
+                (false, button::Status::Hovered | button::Status::Pressed) => theme::LINE,
+                (false, _) => fill,
+            };
+            button::Style {
+                background: Some(Background::Color(fill)),
+                text_color: theme::TEXT,
+                border: Border {
+                    color: line,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(on_press)
+        .into()
+}
+
 fn generator_row<'a>(
     app: &App,
     state: &ProjectState,
     track: TrackId,
     device: &'a DeviceInstance,
 ) -> Element<'a, Message> {
-    let color = track_color(state, track);
-    let (background, ink) = if device.bypassed {
-        (mix(color, theme::PANEL, 0.36), theme::TEXT)
-    } else {
-        (color, theme::TEXT_ON_COLOR)
+    let found = ChainRow {
+        name: device.name.clone(),
+        off: device.bypassed,
+        selected: app.view.selected_device == Some(device.id),
+        edge: track_color(state, track),
+        instrument: true,
     };
-    let selected = app.view.selected_device == Some(device.id);
-    let name = container(
-        text(device.name.as_str())
-            .size(theme::LABEL_SIZE)
-            .font(theme::SEMIBOLD_FONT)
-            .color(ink)
-            .wrapping(text::Wrapping::None),
-    )
-    .width(Length::Fill)
-    .clip(true);
-    let dot_color = if device.bypassed {
-        theme::LINE
-    } else {
-        theme::PLAY
-    };
-    let dot = container(Space::new())
-        .width(6)
-        .height(6)
-        .style(theme::rounded(dot_color, 3.0));
-    let well = container(dot)
-        .center(12)
-        .style(theme::rounded(theme::TEXT_ON_COLOR, 6.0));
-    let content = row![
-        Space::new().width(layout::GENERATOR_EDGE_WIDTH),
-        theme::icon(Icon::Piano).color(ink),
-        name,
-        well,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    button(content)
-        .padding(Padding {
-            right: 8.0,
-            ..Padding::ZERO
-        })
-        .width(CHAIN_ROW_WIDTH)
-        .height(GENERATOR_ROW_HEIGHT)
-        .style(move |_, _| button::Style {
-            background: Some(background.into()),
-            text_color: ink,
-            border: iced::Border {
-                color: theme::TEXT,
-                width: if selected { 2.0 } else { 0.0 },
-                radius: 6.0.into(),
-            },
-            ..button::Style::default()
-        })
-        .on_press(show_device(DeviceTarget::Track(track), device))
-        .into()
+    let on_press = show_device(DeviceTarget::Track(track), device);
+    chain_row(found, CONTENT_WIDTH, on_press)
 }
 
 fn effect_list<'a>(
@@ -922,6 +1034,15 @@ fn effect_list<'a>(
     instruments: &[InstrumentRow],
     effects: &[&DeviceInstance],
 ) -> Element<'a, Message> {
+    let listed = instruments.len() + effects.len();
+    let height = chain_list_height(listed);
+    let content_height = chain_rows_height(listed);
+    // Only a list that scrolls gives up room to its scrollbar.
+    let row_width = if content_height > height {
+        CONTENT_WIDTH - CHAIN_GUTTER
+    } else {
+        CONTENT_WIDTH
+    };
     let mut rows = column![].spacing(CHAIN_ROW_GAP);
     // Only a track has instruments to open.
     let open = match target {
@@ -935,31 +1056,26 @@ fn effect_list<'a>(
         let Some(chain) = lit.or_else(|| instrument.chains.first().copied()) else {
             continue;
         };
-        rows = rows.push(effect_slot(
-            &format!("{}  {}", instrument.number, instrument.name),
-            instrument.mute,
-            lit.is_some(),
-            CHAIN_ROW_WIDTH,
-            instrument.color,
-            theme::RAISED,
-            theme::LABEL_SIZE,
-            Message::Dock(DockMessage::OpenChain(chain)),
-        ));
+        let found = ChainRow {
+            name: format!("{}  {}", instrument.number, instrument.name),
+            off: instrument.mute,
+            selected: lit.is_some(),
+            edge: instrument.color,
+            instrument: true,
+        };
+        let on_press = Message::Dock(DockMessage::OpenChain(chain));
+        rows = rows.push(chain_row(found, row_width, on_press));
     }
     for device in effects {
-        rows = rows.push(effect_slot(
-            &device.name,
-            device.bypassed,
-            app.view.selected_device == Some(device.id),
-            CHAIN_ROW_WIDTH,
-            slot_edge(state, device, target),
-            theme::RAISED,
-            theme::LABEL_SIZE,
-            show_device(target, device),
-        ));
+        let found = ChainRow {
+            name: device.name.clone(),
+            off: device.bypassed,
+            selected: app.view.selected_device == Some(device.id),
+            edge: slot_edge(state, device, target),
+            instrument: false,
+        };
+        rows = rows.push(chain_row(found, row_width, show_device(target, device)));
     }
-    let height = chain_list_height(instruments.len() + effects.len());
-    let width = CHAIN_ROW_WIDTH + CHAIN_GUTTER;
     let list = scrollable(rows)
         .id(chain_list_id())
         .on_scroll(|viewport| {
@@ -968,10 +1084,9 @@ fn effect_list<'a>(
         .direction(Direction::Vertical(
             Scrollbar::new().width(6).scroller_width(6).margin(3),
         ))
-        .width(width)
+        .width(CONTENT_WIDTH)
         .height(height);
 
-    let content_height = chain_rows_height(instruments.len() + effects.len());
     let offset = clamped_scroll(app.view.chain_scroll, content_height, height);
     let more_above = offset > 0.5;
     let more_below = offset + height < content_height - 0.5;
@@ -983,7 +1098,7 @@ fn effect_list<'a>(
             Space::new().height(Length::Fill),
             fade(more_below, false),
         ]
-        .width(CHAIN_ROW_WIDTH)
+        .width(row_width)
         .height(height),
     ]
     .into()
@@ -1019,27 +1134,30 @@ fn clip_properties<'a>(state: &ProjectState, clip_id: ClipId, clip: &Clip) -> El
     match clip {
         Clip::Audio(audio) => {
             let asset = &state.assets[&audio.asset];
-            let clip_gain = thin_slider(CLIP_GAIN_RANGE, audio.gain_db, move |value| {
-                Message::DragEdit(
-                    "Clip gain".to_owned(),
-                    EditCommand::ClipSetGain {
-                        clip: clip_id,
-                        gain_db: value,
-                    },
-                )
-            });
             column![
-                property_row("Source", long_value(clip_file_name(&asset.path))),
-                property_row(
-                    "Source start",
-                    value(seconds_text(audio.source_start, asset.sample_rate))
-                ),
                 property_row(
                     "Length",
                     value(seconds_text(audio.source_length, asset.sample_rate))
                 ),
-                property_row("Clip gain", value(gain_text(audio.gain_db))),
-                clip_gain,
+                property_row(
+                    "Offset",
+                    value(seconds_text(audio.source_start, asset.sample_rate))
+                ),
+                slider_row(
+                    "Gain",
+                    CLIP_GAIN_RANGE,
+                    audio.gain_db,
+                    gain_text(audio.gain_db),
+                    move |value| {
+                        Message::DragEdit(
+                            "Clip gain".to_owned(),
+                            EditCommand::ClipSetGain {
+                                clip: clip_id,
+                                gain_db: value,
+                            },
+                        )
+                    },
+                ),
             ]
             .into()
         }
@@ -1074,14 +1192,30 @@ fn clip_icon(clip: &Clip) -> Icon {
     }
 }
 
-fn placement_view(state: &ProjectState, id: PlacementId) -> Element<'_, Message> {
+fn used_text(placements: usize) -> String {
+    if placements == 1 {
+        "Used once".to_owned()
+    } else {
+        format!("Used {placements} times")
+    }
+}
+
+fn placement_view(
+    state: &ProjectState,
+    id: PlacementId,
+) -> (Element<'_, Message>, Option<Element<'_, Message>>) {
     let placement = &state.placements[&id];
     let clip_id = placement.clip;
     let clip = &state.clips[&clip_id];
+    // A file's name, whose extension says what it is, is cut in the middle.
     let clip_name = match clip {
         Clip::Audio(audio) => clip_label(&state.assets[&audio.asset].path).to_owned(),
         Clip::Midi(_) => "MIDI".to_owned(),
         Clip::Empty(_) => "Empty".to_owned(),
+    };
+    let full_name = match clip {
+        Clip::Audio(audio) => clip_file_name(&state.assets[&audio.asset].path).to_owned(),
+        Clip::Midi(_) | Clip::Empty(_) => clip_name.clone(),
     };
 
     let tracks: Vec<Choice<TrackId>> = state
@@ -1101,65 +1235,71 @@ fn placement_view(state: &ProjectState, id: PlacementId) -> Element<'_, Message>
     let signatures = &state.time_signatures;
 
     let others = other_placements_of_clip(state, clip_id, id);
-    let remove_clip = destructive_button(
+    let remove_clip = remove_button(
         "Remove clip",
-        (other_placements_of_clip(state, clip_id, id) == 0).then_some(Message::DeleteClip(clip_id)),
+        (others == 0).then_some(Message::DeleteClip(clip_id)),
     );
-    let remove_clip: Element<'_, Message> = if others == 0 {
-        remove_clip.into()
+    let remove_clip = if others == 0 {
+        remove_clip
     } else {
-        tooltip(
+        theme::hint(
             remove_clip,
-            container(theme::small(format!("Used by {others} other placement(s)")))
-                .padding(6)
-                .style(theme::card(theme::RAISED, 6.0)),
+            format!("Used by {others} other placement(s)"),
             tooltip::Position::Top,
         )
-        .into()
     };
+    let remove_placement = remove_button(
+        "Remove placement",
+        Some(Message::Edit(EditCommand::PlacementRemove {
+            placement: id,
+        })),
+    );
 
-    column![
-        header(clip_icon(clip), &clip_name, "Placement", theme::TEXT_MUTED),
-        Space::new().height(6),
-        section("Clip", format!("Used by {} placement(s)", others + 1)),
+    let track_picker = picker_row("Track", tracks, current_track, move |track| {
+        Message::Edit(EditCommand::PlacementMove {
+            placement: id,
+            start,
+            track: Some(track),
+            sub_track: placement.sub_track.filter(|_| track == placement.track),
+        })
+    });
+    let mut body = column![
+        header(
+            clip_icon(clip),
+            &full_name,
+            ellipsize_middle(&clip_name, TITLE_CHARS),
+            track_color(state, placement.track),
+        ),
+        Space::new().height(14),
+        section("Clip", theme::small(used_text(others + 1))),
+        Space::new().height(COLUMN_GAP),
         clip_properties(state, clip_id, clip),
         divider(),
-        section("Placement", "On track".to_owned()),
-        picker_row("Track", tracks, current_track, move |track| {
-            Message::Edit(EditCommand::PlacementMove {
-                placement: id,
-                start,
-                track: Some(track),
-                sub_track: placement.sub_track.filter(|_| track == placement.track),
-            })
-        }),
-        // Only a clip on a sub-track says which row it is on.
-        match placement
-            .sub_track
-            .and_then(|sub_track| state.sub_tracks.get(&sub_track))
-        {
-            Some(sub_track) => property_row("Row", long_value(&sub_track.name)),
-            None => Space::new().into(),
-        },
-        property_row(
+        section("Placement", Space::new()),
+        Space::new().height(PICKER_GAP),
+        track_picker,
+        Space::new().height(PICKER_GAP),
+    ];
+    // Only a clip on a sub-track says which row it is on.
+    if let Some(sub_track) = placement
+        .sub_track
+        .and_then(|sub_track| state.sub_tracks.get(&sub_track))
+    {
+        body = body.push(property_row("Row", long_value(&sub_track.name)));
+    }
+    let body = body
+        .push(property_row(
             "Start",
-            value(bar_beat_sixteenth(signatures, placement.range.start).to_string())
-        ),
-        property_row(
+            value(bar_beat_sixteenth(signatures, placement.range.start).to_string()),
+        ))
+        .push(property_row(
             "End",
-            value(bar_beat_sixteenth(signatures, placement.range.end).to_string())
-        ),
-        divider(),
-        destructive_button(
-            "Remove placement",
-            Some(Message::Edit(EditCommand::PlacementRemove {
-                placement: id
-            })),
-        ),
-        Space::new().height(6),
-        remove_clip,
-    ]
-    .into()
+            value(bar_beat_sixteenth(signatures, placement.range.end).to_string()),
+        ));
+    (
+        body.into(),
+        Some(column![remove_placement, remove_clip].into()),
+    )
 }
 
 #[cfg(test)]
@@ -1285,10 +1425,10 @@ mod tests {
     #[test]
     fn the_chain_list_grows_with_its_effects_up_to_five_and_a_half() {
         assert_eq!(super::chain_list_height(0), 0.0);
-        assert_eq!(super::chain_list_height(1), 22.0);
-        assert_eq!(super::chain_list_height(5), 126.0);
-        assert_eq!(super::chain_list_height(6), 141.0);
-        assert_eq!(super::chain_list_height(20), 141.0);
+        assert_eq!(super::chain_list_height(1), 24.0);
+        assert_eq!(super::chain_list_height(5), 136.0);
+        assert_eq!(super::chain_list_height(6), 152.0);
+        assert_eq!(super::chain_list_height(20), 152.0);
     }
 
     #[test]

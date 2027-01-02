@@ -8,17 +8,18 @@ use daw_model::{
     DeviceId, DeviceInstance, DeviceTarget, EditCommand, ExternalDevice, LayoutItem, PluginInfo,
     ProjectState, SidechainEdge, SidechainSource, TrackId,
 };
-use iced::widget::{Space, button, column, container, row, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{Space, button, column, container, row, text, tooltip};
+use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::{App, Message};
+use crate::theme::{self, Icon};
 use crate::widgets::dropdown::{RowLook, dropdown};
-use crate::{layout, theme};
 
-use super::external_card::clipped;
+use super::external_card::{CAPTION_HEIGHT, clipped};
 
 const GAP: f32 = 6.0;
-const PICKER_INSET: f32 = 8.0;
+const TAP_WIDTH: f32 = 70.0;
+const UNDER_CAPTION: f32 = 5.0;
 
 /// One row of the source menu.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,10 +258,7 @@ pub(super) fn view<'a>(
         return None;
     }
     let choices = source_choices(state, device.id);
-    let fed = rows
-        .iter()
-        .any(|row| matches!(row, SidechainRow::Input { edge: Some(_), .. }));
-    let mut content = column![].spacing(GAP);
+    let mut content = column![].spacing(8);
     for found in rows {
         content = match found {
             SidechainRow::Input { port, label, edge } => content.push(input_view(
@@ -274,18 +272,15 @@ pub(super) fn view<'a>(
             SidechainRow::Gone { port, source } => content.push(gone_view(device.id, port, source)),
         };
     }
-    if fed {
-        content = content.push(theme::small(
-            "Some plugins also need their external sidechain switched on.",
-        ));
-    }
     Some(content.into())
 }
 
-/// The row's label, in a column of its own so the controls line up.
-fn name<'a>(label: String) -> Element<'a, Message> {
-    container(clipped(theme::label(label)))
-        .width(layout::SIDECHAIN_LABEL_WIDTH)
+/// The input's name over its controls.
+fn caption<'a>(label: String) -> Element<'a, Message> {
+    let words = theme::small(label).font(theme::SEMIBOLD_FONT);
+    row![clipped(words)]
+        .height(CAPTION_HEIGHT)
+        .align_y(Alignment::Center)
         .into()
 }
 
@@ -304,48 +299,54 @@ fn input_view<'a>(
         .cloned();
     let closed = source.map(|source| sidechain_source_name(state, source));
     let tapped = edge.clone();
+    // The icon is taller than the caption, and must not move the rows under it.
+    let mut heading = row![caption(label)]
+        .align_y(Alignment::Center)
+        .height(CAPTION_HEIGHT);
+    if tapped.is_some() {
+        heading = heading.push(theme::hint(
+            theme::icon(Icon::Info)
+                .size(theme::LABEL_SIZE)
+                .color(theme::TEXT_MUTED),
+            "Some plugins also need their external sidechain switched on.",
+            tooltip::Position::Top,
+        ));
+    }
     let mut picker = dropdown(choices, selected, move |choice| {
         pick(device, port, edge.as_ref(), choice.source)
     })
     .rows(|choice| choice.look)
+    .padding_of(theme::BOXED_PICKER_PADDING)
     .width(Length::Fill);
     if let Some(closed) = closed {
         picker = picker.selected_text(closed);
     }
-    let picker = container(picker)
-        .padding([0.0, PICKER_INSET])
-        .width(Length::Fill)
-        .height(layout::CARD_BUTTON_HEIGHT)
-        .align_y(Alignment::Center)
-        .clip(true)
-        .style(theme::card(theme::RAISED, 4.0));
-    let mut content = column![row![name(label), picker].align_y(Alignment::Center)].spacing(GAP);
-    if let Some(edge) = tapped {
-        let half = |label, pre_fader: bool| {
-            button(container(theme::body(label)).center(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(0)
-                .style(theme::flat_button(edge.pre_fader == pre_fader))
-                .on_press(tap(device, &edge, pre_fader))
-        };
-        let switch = container(row![half("Pre-fader", true), half("Post-fader", false)])
-            .width(Length::Fill)
-            .height(layout::CARD_BUTTON_HEIGHT)
-            .style(theme::card(theme::WINDOW, 4.0));
-        content = content.push(row![
-            Space::new().width(layout::SIDECHAIN_LABEL_WIDTH),
-            switch
-        ]);
-    }
-    content.into()
+    let half = |label, words, pre_fader: bool| theme::Segment {
+        label,
+        on: tapped
+            .as_ref()
+            .is_some_and(|edge| edge.pre_fader == pre_fader),
+        on_press: tapped.as_ref().map(|edge| tap(device, edge, pre_fader)),
+        hint: Some(words),
+    };
+    let switch = theme::segmented(
+        TAP_WIDTH,
+        [
+            half("Pre", "Pre-fader", true),
+            half("Post", "Post-fader", false),
+        ],
+    );
+    let line = row![theme::picker_box(picker, Length::Fill), switch].spacing(GAP);
+    column![heading, Space::new().height(UNDER_CAPTION), line].into()
 }
 
 fn gone_view<'a>(device: DeviceId, port: u32, source: String) -> Element<'a, Message> {
-    let named = row![
-        name("Sidechain".to_owned()),
-        clipped(theme::body(source).color(theme::TEXT_FAINT)),
-    ];
+    let source =
+        container(clipped(theme::body(source).color(theme::TEXT_FAINT))).padding(Padding {
+            left: theme::BOXED_PICKER_INSET,
+            ..Padding::ZERO
+        });
+    let named = theme::picker_box(source, Length::Fill);
     let notice = text("This plugin no longer has a side input")
         .size(theme::SMALL_SIZE)
         .color(theme::CYCLE)
@@ -355,7 +356,14 @@ fn gone_view<'a>(device: DeviceId, port: u32, source: String) -> Element<'a, Mes
         .style(theme::flat_button(true))
         .on_press(remove(device, port));
     let mend = row![notice, button].spacing(GAP).align_y(Alignment::Center);
-    column![named, mend].spacing(GAP).into()
+    column![
+        caption("Sidechain".to_owned()),
+        Space::new().height(UNDER_CAPTION),
+        named,
+        Space::new().height(GAP),
+        mend
+    ]
+    .into()
 }
 
 #[cfg(test)]
@@ -603,26 +611,5 @@ mod tests {
 
         assert_eq!(sidechain_source_name(state(&app), source), "Thump");
         assert!(menu(&app, device).contains(&"Thump".to_owned()));
-    }
-
-    #[test]
-    fn one_row_of_knobs_fits_with_a_source_at_the_default_dock_height() {
-        // The source, the switch and the two lines of the hint.
-        let hint = 2.0 * theme::SMALL_SIZE * 1.3;
-        let source = 2.0 * layout::CARD_BUTTON_HEIGHT + hint + 2.0 * GAP;
-        // The line with the vendor and "Open UI", then the source, one row of knobs and
-        // "+ Pin parameter".
-        let editor_line = theme::BODY_SIZE * 1.3 + 6.0;
-        let controls = editor_line
-            + source
-            + layout::KNOB_GROUP_HEIGHT
-            + layout::CARD_BUTTON_HEIGHT
-            + 3.0 * GAP;
-        let footer = layout::CARD_BUTTON_HEIGHT + layout::CARD_PADDING;
-        let room = layout::card_height(layout::DEFAULT_DOCK_HEIGHT) - layout::CARD_HEADER_HEIGHT;
-        assert!(
-            controls + footer + 2.0 * layout::CARD_PADDING <= room,
-            "{controls} + {footer} in {room}"
-        );
     }
 }

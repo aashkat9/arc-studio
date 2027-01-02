@@ -77,6 +77,7 @@ where
         on_select: Box::new(on_select),
         placeholder: None,
         icon: Icon::ChevronDown,
+        padding: theme::PICKER_PADDING,
         text_size: Pixels(theme::LABEL_SIZE),
         font: theme::BODY_FONT,
         width: Length::Shrink,
@@ -112,6 +113,8 @@ pub struct Dropdown<'a, T, Message> {
     on_select: Box<dyn Fn(T) -> Message + 'a>,
     placeholder: Option<String>,
     icon: Icon,
+    /// Around the closed dropdown's value.
+    padding: Padding,
     text_size: Pixels,
     font: Font,
     width: Length,
@@ -145,6 +148,12 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
         self
     }
 
+    /// Replaces [`theme::PICKER_PADDING`], for a dropdown inside a box of its own.
+    pub fn padding_of(mut self, padding: Padding) -> Self {
+        self.padding = padding;
+        self
+    }
+
     pub fn text_size(mut self, size: impl Into<Pixels>) -> Self {
         self.text_size = size.into();
         self
@@ -167,7 +176,7 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
     }
 
     fn padding(&self) -> Padding {
-        theme::PICKER_PADDING
+        self.padding
     }
 
     fn line_height(&self) -> f32 {
