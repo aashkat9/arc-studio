@@ -128,7 +128,14 @@ pub fn view<'a>(
             let footer = instrument_rack::footer(app, state, device.id, color);
             (Length::Shrink, Some(footer))
         }
-        DeviceKind::External(_) => (Length::Shrink, Some(external_card::footer(device.id))),
+        DeviceKind::External(external) => {
+            let color = match external.category {
+                DeviceCategory::Generator => accent,
+                DeviceCategory::Effect => theme::EFFECT,
+            };
+            let footer = external_card::footer(app, device.id, external, color);
+            (Length::Shrink, Some(footer))
+        }
     };
     // A list of chains has the same room around it in a rack and in an effect container.
     let listed = rack.is_some() || (effects.is_some() && !app.is_split(device));
@@ -137,7 +144,12 @@ pub fn view<'a>(
     } else {
         layout::CARD_PADDING
     };
-    let inset = iced::Padding::new(padding);
+    // A plugin's card sets its own room above and under, to fit two rows of knobs.
+    let plugin = matches!(device.kind, DeviceKind::External(_));
+    let mut inset = iced::Padding::new(padding);
+    if plugin {
+        inset = inset.top(external_card::TOP).bottom(0.0);
+    }
     let controls = container(controls)
         .padding(inset)
         .width(Length::Fill)
@@ -155,7 +167,10 @@ pub fn view<'a>(
     };
     let mut controls = column![controls];
     if let Some(footer) = footer {
-        let inset = iced::Padding::new(padding).top(0.0);
+        let mut inset = iced::Padding::new(padding).top(0.0);
+        if plugin {
+            inset = inset.bottom(external_card::BOTTOM);
+        }
         // A split view is wide, and its footer stays as wide as a list's.
         let width = if effects.is_some() {
             Length::Fixed(layout::CONTAINER_CARD_WIDTH)

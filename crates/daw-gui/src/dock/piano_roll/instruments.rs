@@ -34,7 +34,7 @@ const LIST_PADDING: f32 = 6.0;
 const ROW_GAP: f32 = 2.0;
 const HANDLE_WIDTH: f32 = 6.0;
 const HANDLE_LINE: f32 = 2.0;
-/// The name of the container that + Instrument makes.
+/// The name of the container that "Add Instrument" makes.
 const CONTAINER_NAME: &str = "Instrument rack";
 
 /// Which instrument of a track the piano roll writes for.

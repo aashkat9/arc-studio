@@ -14,14 +14,14 @@ use std::time::Instant;
 use crate::app::{App, Message, window_height};
 use crate::context_menu::MenuSubject;
 use crate::inspector::{
-    chain_list_height, chain_list_id, chain_row_start, chain_rows_height, listed_instruments,
+    CHAIN_ROW_HEIGHT, chain_list_height, chain_list_id, chain_row_start, chain_rows_height,
+    listed_instruments,
 };
 use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
 use crate::layout;
 use crate::prefs::{self, ViewPrefs};
 use crate::removal::Removal;
-use crate::widgets::effect_slot::SLOT_HEIGHT;
 
 use super::piano_roll::InstrumentPick;
 use super::row_layout::Item;
@@ -294,7 +294,7 @@ impl App {
                 clamped_scroll(self.view.chain_scroll, chain_rows_height(rows), height),
                 height,
                 start,
-                start + SLOT_HEIGHT,
+                start + CHAIN_ROW_HEIGHT,
             );
             self.view.chain_scroll = offset;
             tasks.push(operation::scroll_to(
@@ -307,13 +307,6 @@ impl App {
 
     /// Scrolls the row of cards as little as it takes to show the card at `left..right`.
     fn scroll_to_card(&mut self, left: f32, right: f32) -> Task<Message> {
-        // The "+ Layer" tab is part of the instrument it stands beside.
-        let tab = self.device_row().and_then(|row| {
-            row.items.into_iter().find(|placed| {
-                matches!(placed.item, Item::InstrumentTab(_)) && placed.right() == left
-            })
-        });
-        let left = tab.map_or(left, |tab| tab.left);
         let offset = scroll_into_view(
             device_row_scroll(self),
             self.dock_width(),
@@ -874,7 +867,7 @@ impl App {
             row.items.iter().copied().find(|placed| match placed.item {
                 Item::Gap { owner, index, .. } => owner == at.target && Some(index) == at.index,
                 Item::Slot(chain) => at.index.is_none() && at.target == DeviceTarget::Chain(chain),
-                Item::Card { .. } | Item::Space | Item::InstrumentTab(_) => false,
+                Item::Card { .. } | Item::Space => false,
             })
         });
         // A split view has no row items for its chains: the menu opens under the container.
@@ -1799,6 +1792,37 @@ mod card_tests {
             assert_eq!(app.status.as_deref(), Some(error));
             assert_eq!(state(&app).chains[&chain].name, name);
         }
+    }
+
+    #[test]
+    fn a_lone_instrument_takes_another_from_its_menu_only() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let add = EditCommand::TrackAdd {
+            name: "Keys".to_owned(),
+            output: Default::default(),
+            kind: TrackKind::Instrument,
+        };
+        let track = TrackId::new(edit(&mut app, add).unwrap());
+        app.view.dock_target = Some(DeviceTarget::Track(track));
+        let before = state(&app).clone();
+        let lone = before.tracks[&track].device_chain[0];
+
+        let entries = menus::context_entries(&app, MenuSubject::Device(lone));
+        let add = entries.into_iter().find_map(|entry| match entry {
+            Entry::Item(item) if item.label == "Add Instrument\u{2026}" => item.message,
+            Entry::Item(_) | Entry::Submenu { .. } | Entry::Separator => None,
+        });
+        drop(app.update(add.expect("the menu offers another instrument")));
+        drop(app.update(Message::Dock(DockMessage::ConfirmGenerator)));
+
+        let rack = state(&app).tracks[&track].device_chain[0];
+        let DeviceKind::Container(found) = &state(&app).devices[&rack].kind else {
+            panic!("a rack");
+        };
+        assert_eq!(found.chains.len(), 2);
+        drop(app.update(Message::Undo));
+        assert_eq!(state(&app).devices, before.devices);
     }
 
     #[test]

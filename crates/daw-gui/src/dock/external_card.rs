@@ -1,23 +1,49 @@
 //! The card of a third-party plugin: what it is doing, a dial for each pinned parameter, and
 //! its state as a file. Its header is the same as every other device's.
+//!
+//! The heights and gaps are those of section 29 of the wireframes, where two rows of knobs and
+//! one sidechain fit a card at the default dock height.
 
 use daw_model::{
     DeviceId, DeviceInstance, EditCommand, EditorState, ExternalDevice, ExternalDeviceStatus,
     MAX_PINNED_PARAMS, NoteMode, NoteSupport, PluginInfo,
 };
-use iced::widget::{Space, button, column, container, row, text, toggler, tooltip};
-use iced::{Alignment, Color, Element, Length};
+use iced::widget::canvas::{self, Canvas, Geometry, LineDash, Path, Stroke};
+use iced::widget::{Space, button, center, column, container, row, stack, text, tooltip};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme,
+    alignment, mouse,
+};
 
 use crate::app::{App, Message};
 use crate::layout;
-use crate::theme;
+use crate::theme::{self, Icon};
 
 use super::DockMessage;
-use super::param_dial::plugin_dial;
+use super::param_dial::{PLUGIN_CELL_HEIGHT, plugin_dial};
 use super::sidechain_row;
 
 const DIALS_PER_ROW: usize = 4;
 const GAP: f32 = 6.0;
+
+/// Between the header and the line with the vendor.
+pub(super) const TOP: f32 = 8.0;
+/// Under the footer.
+pub(super) const BOTTOM: f32 = 6.0;
+const IDENTITY_HEIGHT: f32 = 22.0;
+const ABOVE_RULE: f32 = 8.0;
+const ABOVE_SIDECHAIN: f32 = 7.0;
+const UNDER_SIDECHAIN: f32 = 9.0;
+/// Over the knobs' caption, under a sidechain and under the vendor's line.
+const ABOVE_KNOBS: f32 = 7.0;
+const ABOVE_KNOBS_ALONE: f32 = 9.0;
+pub(super) const CAPTION_HEIGHT: f32 = 13.0;
+const UNDER_CAPTION: f32 = 4.0;
+/// Two rows of dials.
+const KNOB_AREA_HEIGHT: f32 = 108.0;
+const ABOVE_PROBLEM: f32 = 39.0;
+const FOOTER_ROW_HEIGHT: f32 = 22.0;
+const UNDER_FOOTER_RULE: f32 = 5.0;
 
 /// What the card says instead of its dials, and the button that may mend it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,17 +126,48 @@ fn overlap_switch(support: NoteSupport, setting: Option<bool>) -> Option<Overlap
     })
 }
 
-fn overlap_view<'a>(device: DeviceId, switch: OverlapSwitch) -> Element<'a, Message> {
-    let set = move |allowed| {
-        Message::Edit(EditCommand::DeviceSetOverlappingNotes {
-            device,
-            allowed: Some(allowed),
-        })
+fn overlap_view<'a>(device: DeviceId, found: OverlapSwitch, accent: Color) -> Element<'a, Message> {
+    let toggled = Message::Edit(EditCommand::DeviceSetOverlappingNotes {
+        device,
+        allowed: Some(!found.on),
+    });
+    let line = row![
+        theme::small("Overlap notes"),
+        switch(found.on, accent, found.can_toggle.then_some(toggled)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    theme::hint(line, found.hint, tooltip::Position::Top)
+}
+
+/// A switch as low as a line of small text. `None` for `on_press` dims it.
+fn switch<'a>(on: bool, accent: Color, on_press: Option<Message>) -> Element<'a, Message> {
+    let alpha = if on_press.is_some() { 1.0 } else { 0.4 };
+    let knob = container(Space::new())
+        .width(10)
+        .height(10)
+        .style(theme::rounded(theme::TEXT.scale_alpha(alpha), 5.0));
+    let side = if on {
+        alignment::Horizontal::Right
+    } else {
+        alignment::Horizontal::Left
     };
-    let label = clipped(theme::body("Allow overlapping notes"));
-    let toggle = toggler(switch.on).on_toggle_maybe(switch.can_toggle.then_some(set));
-    let line = row![label, toggle].spacing(GAP).align_y(Alignment::Center);
-    column![line, theme::small(switch.hint)].spacing(2).into()
+    let fill = if on { accent } else { theme::SELECTED_REST };
+    let fill = fill.scale_alpha(alpha);
+    button(container(knob).width(Length::Fill).align_x(side))
+        .width(26)
+        .height(14)
+        .padding(2)
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(fill)),
+            border: Border {
+                radius: 7.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        })
+        .on_press_maybe(on_press)
+        .into()
 }
 
 /// Whether the installed version of the plugin no longer has this parameter. Without a scan
@@ -131,43 +188,101 @@ pub(super) fn body<'a>(
         .telemetry
         .as_ref()
         .and_then(|telemetry| telemetry.plugins.get(&device.id));
-    let vendor = clipped(theme::label(external.vendor.as_str()));
-    let content = match problem(status, app.telemetry.is_some(), &external.plugin_id) {
-        Some(problem) => problem_view(device.id, problem),
-        None => dials(app, device, external, accent),
+    let format = external.format.to_string();
+    let maker = if external.vendor.is_empty() {
+        format
+    } else {
+        format!("{} \u{b7} {format}", external.vendor)
     };
-    let format = theme::small(external.format.to_string());
-    let mut top = row![vendor, format].spacing(GAP).align_y(Alignment::Center);
-    let mut overlap = None;
-    if let Some(ExternalDeviceStatus::Loaded {
-        editor,
-        note_support,
-        ..
-    }) = status
-    {
-        top = top.push(editor_button(device.id, *editor));
-        overlap = overlap_switch(*note_support, external.overlapping_notes);
+    let mut identity = row![clipped(theme::small(maker))]
+        .spacing(GAP)
+        .height(IDENTITY_HEIGHT)
+        .align_y(Alignment::Center);
+    if let Some(ExternalDeviceStatus::Loaded { editor, .. }) = status {
+        identity = identity.push(editor_button(device.id, *editor));
     }
+    let mut body = column![identity, Space::new().height(ABOVE_RULE), divider()];
     // Above a problem too, so a plugin that is missing still shows what feeds it.
-    let mut body = column![top]
-        .extend(sidechain_row::view(app, device, external))
-        .push(content)
-        .spacing(GAP);
-    if let Some(switch) = overlap {
-        body = body.push(overlap_view(device.id, switch));
+    let sidechain = sidechain_row::view(app, device, external);
+    let above_knobs = if sidechain.is_some() {
+        ABOVE_KNOBS
+    } else {
+        ABOVE_KNOBS_ALONE
+    };
+    if let Some(sidechain) = sidechain {
+        body = body
+            .push(Space::new().height(ABOVE_SIDECHAIN))
+            .push(sidechain)
+            .push(Space::new().height(UNDER_SIDECHAIN))
+            .push(divider());
     }
-    body.into()
+    match problem(status, app.telemetry.is_some(), &external.plugin_id) {
+        Some(problem) => body.push(problem_view(device.id, problem)),
+        None => body
+            .push(Space::new().height(above_knobs))
+            .push(dials(app, device, external, accent)),
+    }
+    .into()
 }
 
-/// The buttons for the plugin's state as a file, kept at the bottom of the card.
-pub(super) fn footer<'a>(device: DeviceId) -> Element<'a, Message> {
-    let state_button = |label, message| wide_button(label, Some(Message::Dock(message)));
-    row![
-        state_button("Load state\u{2026}", DockMessage::LoadPluginState(device)),
-        state_button("Save state\u{2026}", DockMessage::SavePluginState(device)),
+/// The overlap switch and the plugin's state as a file, kept at the bottom of the card.
+pub(super) fn footer<'a>(
+    app: &App,
+    device: DeviceId,
+    external: &ExternalDevice,
+    accent: Color,
+) -> Element<'a, Message> {
+    let status = app
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.plugins.get(&device));
+    let overlap = match status {
+        Some(ExternalDeviceStatus::Loaded { note_support, .. }) => {
+            overlap_switch(*note_support, external.overlapping_notes)
+        }
+        _ => None,
+    };
+    let overlap = match overlap {
+        Some(found) => overlap_view(device, found, accent),
+        None => Space::new().into(),
+    };
+    let state_button = |icon, words, message| {
+        let glyph = theme::icon(icon).size(theme::SMALL_GLYPH_SIZE);
+        let pressed = button(center(glyph))
+            .width(23)
+            .height(FOOTER_ROW_HEIGHT)
+            .padding(0)
+            .style(theme::flat_button(true))
+            .on_press(Message::Dock(message));
+        theme::hint(pressed, words, tooltip::Position::Top)
+    };
+    let line = row![
+        overlap,
+        Space::new().width(Length::Fill),
+        state_button(
+            Icon::FolderOpen,
+            "Load state\u{2026}",
+            DockMessage::LoadPluginState(device)
+        ),
+        state_button(
+            Icon::Download,
+            "Save state\u{2026}",
+            DockMessage::SavePluginState(device)
+        ),
     ]
-    .spacing(GAP)
-    .into()
+    .spacing(4)
+    .height(FOOTER_ROW_HEIGHT)
+    .align_y(Alignment::Center);
+    column![divider(), Space::new().height(UNDER_FOOTER_RULE), line].into()
+}
+
+/// The 1 px line between the card's parts.
+fn divider<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::zone(theme::LINE))
+        .into()
 }
 
 /// What the button for the plugin's own window says and does, and why it does nothing.
@@ -186,23 +301,17 @@ fn editor_action(
 fn editor_button<'a>(device: DeviceId, editor: EditorState) -> Element<'a, Message> {
     let (label, action) = editor_action(device, editor);
     let show = |on_press| {
-        button(theme::body(label))
-            .padding([3, 8])
+        button(center(text(label).size(theme::LABEL_SIZE)))
+            .width(60)
+            .height(IDENTITY_HEIGHT)
+            .padding(0)
             .style(theme::flat_button(true))
             .on_press_maybe(on_press)
     };
-    let reason = match action {
-        Ok(message) => return show(Some(Message::Dock(message))).into(),
-        Err(reason) => reason,
-    };
-    tooltip(
-        show(None),
-        container(theme::small(reason))
-            .padding(6)
-            .style(theme::card(theme::RAISED, 6.0)),
-        tooltip::Position::Top,
-    )
-    .into()
+    match action {
+        Ok(message) => show(Some(Message::Dock(message))).into(),
+        Err(reason) => theme::hint(show(None), reason, tooltip::Position::Top),
+    }
 }
 
 fn problem_view<'a>(device: DeviceId, problem: Problem) -> Element<'a, Message> {
@@ -213,18 +322,28 @@ fn problem_view<'a>(device: DeviceId, problem: Problem) -> Element<'a, Message> 
     };
     let centered = |content: iced::widget::Text<'a>| content.width(Length::Fill).center();
     let mut content = column![
-        Space::new().height(16),
+        Space::new().height(ABOVE_PROBLEM),
         centered(theme::heading(problem.title).color(color)),
+        Space::new().height(2),
     ]
-    .spacing(GAP);
+    .spacing(4);
     for line in problem.lines {
         content = content.push(centered(theme::label(line)));
     }
     if let Some(action) = problem.action {
         let retry = Message::Dock(DockMessage::RetryPlugin(device));
-        content = content.push(wide_button(action, Some(retry)));
+        content = content
+            .push(Space::new().height(0))
+            .push(wide_button(action, Some(retry)));
     }
     content.into()
+}
+
+/// The count beside "Knobs", and whether "+ Pin" stands after it. With no knob the empty
+/// box holds that button, and a full card has no room for another.
+fn pin_header(pinned: usize) -> (String, bool) {
+    let count = format!("{pinned}/{MAX_PINNED_PARAMS}");
+    (count, (1..MAX_PINNED_PARAMS).contains(&pinned))
 }
 
 fn dials<'a>(
@@ -257,33 +376,102 @@ fn dials<'a>(
         .collect();
 
     let pinned = dials.len();
-    let mut content = column![].spacing(GAP);
-    if pinned == 0 {
-        content = content
-            .push(theme::body("No knobs yet."))
-            .push(theme::label(format!(
-                "Pin up to {MAX_PINNED_PARAMS} parameters."
-            )))
-            .align_x(Alignment::Center);
-    }
-    let mut dials = dials.into_iter().peekable();
-    while dials.peek().is_some() {
-        let mut line = row![];
-        for _ in 0..DIALS_PER_ROW {
-            line = line.push(match dials.next() {
-                Some(dial) => dial,
-                None => Space::new().width(Length::Fill).into(),
-            });
-        }
-        content = content.push(line);
-    }
-    let label = if pinned < MAX_PINNED_PARAMS {
-        "+ Pin parameter".to_owned()
-    } else {
-        format!("{pinned} of {MAX_PINNED_PARAMS} pinned")
-    };
     let open = Message::Dock(DockMessage::OpenPinList(device.id));
-    content.push(wide_button(label, Some(open))).into()
+    let (count, can_add) = pin_header(pinned);
+    let link = |words: iced::widget::Text<'a>| {
+        button(words)
+            .padding(0)
+            .style(theme::flat_button(false))
+            .on_press(open.clone())
+    };
+    // The count opens the list at any number, which is where a knob is unpinned.
+    let mut caption = row![
+        theme::small("Knobs").font(theme::SEMIBOLD_FONT),
+        Space::new().width(Length::Fill),
+        link(theme::small(count)),
+    ]
+    .spacing(8)
+    .height(CAPTION_HEIGHT);
+    if can_add {
+        let add = text("+ Pin")
+            .size(theme::SMALL_SIZE)
+            .font(theme::SEMIBOLD_FONT);
+        caption = caption.push(link(add));
+    }
+
+    let area: Element<'a, Message> = if pinned == 0 {
+        no_knobs(open.clone())
+    } else {
+        let mut lines = column![].spacing(KNOB_AREA_HEIGHT - 2.0 * PLUGIN_CELL_HEIGHT);
+        let mut dials = dials.into_iter().peekable();
+        while dials.peek().is_some() {
+            let mut line = row![];
+            for _ in 0..DIALS_PER_ROW {
+                line = line.push(match dials.next() {
+                    Some(dial) => dial,
+                    None => Space::new().width(Length::Fill).into(),
+                });
+            }
+            lines = lines.push(line.height(PLUGIN_CELL_HEIGHT));
+        }
+        lines.into()
+    };
+    column![caption, Space::new().height(UNDER_CAPTION), area].into()
+}
+
+/// The dashed box where the knobs will be.
+fn no_knobs<'a>(open: Message) -> Element<'a, Message> {
+    let pin = button(center(text("+ Pin parameter").size(theme::LABEL_SIZE)))
+        .width(120)
+        .height(layout::CARD_BUTTON_HEIGHT)
+        .padding(0)
+        .style(theme::flat_button(true))
+        .on_press(open);
+    let limit = theme::small(format!("Up to {MAX_PINNED_PARAMS} knobs"));
+    let content = column![
+        Space::new().height(34),
+        container(pin).center_x(Length::Fill),
+        Space::new().height(8),
+        container(limit).center_x(Length::Fill),
+    ];
+    let frame = Canvas::new(DashedBox)
+        .width(Length::Fill)
+        .height(KNOB_AREA_HEIGHT);
+    stack![frame, content].into()
+}
+
+/// A dashed outline, which a container's border cannot draw.
+struct DashedBox;
+
+impl<Message> canvas::Program<Message> for DashedBox {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let path = Path::rounded_rectangle(
+            Point::new(0.5, 0.5),
+            Size::new(bounds.width - 1.0, bounds.height - 1.0),
+            6.0.into(),
+        );
+        let stroke = Stroke {
+            line_dash: LineDash {
+                segments: &[4.0, 3.0],
+                offset: 0,
+            },
+            ..Stroke::default()
+                .with_width(1.0)
+                .with_color(theme::SELECTED_REST)
+        };
+        frame.stroke(&path, stroke);
+        vec![frame.into_geometry()]
+    }
 }
 
 /// One line that is cut off rather than wrapped.
@@ -363,6 +551,34 @@ mod tests {
             row(NoteSupport::Ids, Some(true)),
             free(true, "On: your choice")
         );
+    }
+
+    #[test]
+    fn two_rows_of_knobs_and_a_sidechain_fit_at_the_default_dock_height() {
+        let sidechain = CAPTION_HEIGHT + 5.0 + layout::CARD_BUTTON_HEIGHT;
+        let body = TOP
+            + IDENTITY_HEIGHT
+            + ABOVE_RULE
+            + 1.0
+            + ABOVE_SIDECHAIN
+            + sidechain
+            + UNDER_SIDECHAIN
+            + 1.0
+            + ABOVE_KNOBS
+            + CAPTION_HEIGHT
+            + UNDER_CAPTION
+            + KNOB_AREA_HEIGHT;
+        let footer = 1.0 + UNDER_FOOTER_RULE + FOOTER_ROW_HEIGHT + BOTTOM;
+        let room = layout::card_height(layout::DEFAULT_DOCK_HEIGHT) - layout::CARD_HEADER_HEIGHT;
+        assert!(body + footer <= room, "{body} + {footer} in {room}");
+        const { assert!(2.0 * PLUGIN_CELL_HEIGHT <= KNOB_AREA_HEIGHT) };
+    }
+
+    #[test]
+    fn a_card_offers_another_knob_between_one_and_the_limit() {
+        assert_eq!(pin_header(0), ("0/8".to_owned(), false));
+        assert_eq!(pin_header(3), ("3/8".to_owned(), true));
+        assert_eq!(pin_header(8), ("8/8".to_owned(), false));
     }
 
     #[test]

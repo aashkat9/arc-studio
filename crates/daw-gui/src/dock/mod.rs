@@ -678,7 +678,6 @@ fn chain_cards(app: &App) -> Option<Element<'_, Message>> {
                 let accent = accent_of(state, owner);
                 device_card::view(app, state, found, height, accent, lift, dimmed)
             }
-            Item::InstrumentTab(track) => instrument_tab(state, track, placed.width, height),
             Item::Space => Space::new().width(placed.width).into(),
             Item::Slot(chain) => {
                 let target = DeviceTarget::Chain(chain);
@@ -884,31 +883,6 @@ fn thick_plus<'a>(color: iced::Color) -> Element<'a, Message> {
 
 const PLUS_SIZE: f32 = 14.0;
 const PLUS_WEIGHT: f32 = 2.5;
-
-/// "+ Instrument", beside a track's only instrument.
-fn instrument_tab<'a>(
-    state: &ProjectState,
-    track: TrackId,
-    width: f32,
-    height: f32,
-) -> Element<'a, Message> {
-    let label = column![
-        theme::body("+").color(track_color(state, track)),
-        theme::small("Instrument").color(theme::TEXT),
-    ]
-    .align_x(Alignment::Center);
-    let tab = iced::widget::button(container(label).center(Length::Fill))
-        .width(width - 6.0)
-        .height(38)
-        .padding(0)
-        .style(theme::outlined_button(theme::CANVAS))
-        .on_press(Message::Dock(DockMessage::AddInstrument(track)));
-    container(tab)
-        .width(width)
-        .height(height)
-        .align_y(Alignment::Center)
-        .into()
-}
 
 /// How much darker than its color an "Add effects" strip is filled.
 const STRIP_SHADE: f32 = 0.23;

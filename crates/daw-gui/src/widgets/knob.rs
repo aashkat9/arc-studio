@@ -84,8 +84,13 @@ pub fn sized_knob<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// The dial of a device card, on a card whose disc colour is `fill`.
+/// The dial of a device card, `size` px across, on a card whose disc colour is `fill`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one dial's look and messages, each set by its caller"
+)]
 pub fn dial<'a, Message: Clone + 'a>(
+    size: f32,
     value: f32,
     enabled: bool,
     fill: Color,
@@ -104,8 +109,8 @@ pub fn dial<'a, Message: Clone + 'a>(
         on_release,
         on_reset,
     })
-    .width(layout::DIAL_SIZE)
-    .height(layout::DIAL_SIZE)
+    .width(size)
+    .height(size)
     .into()
 }
 
@@ -166,13 +171,16 @@ impl<Message> Knob<'_, Message> {
             let (filled, filled_stroke) = ring(-SWEEP, value_angle, self.accent);
             frame.stroke(&filled, filled_stroke);
         }
+        // A smaller dial keeps the ring's width and shrinks what is inside it.
+        let scale = radius * 2.0 / layout::DIAL_SIZE;
         frame.fill(
-            &Path::circle(center, DIAL_DISC_RADIUS),
+            &Path::circle(center, DIAL_DISC_RADIUS * scale),
             self.faded(self.fill),
         );
+        let distance = DIAL_POINTER_DISTANCE * scale;
         let pointer = Point::new(
-            center.x + DIAL_POINTER_DISTANCE * value_angle.sin(),
-            center.y - DIAL_POINTER_DISTANCE * value_angle.cos(),
+            center.x + distance * value_angle.sin(),
+            center.y - distance * value_angle.cos(),
         );
         frame.fill(
             &Path::circle(pointer, DIAL_POINTER_RADIUS),

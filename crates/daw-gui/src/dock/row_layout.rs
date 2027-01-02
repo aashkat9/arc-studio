@@ -4,7 +4,6 @@
 
 use daw_model::{
     ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, ProjectState,
-    TrackId,
 };
 
 use iced::time::Instant;
@@ -16,8 +15,6 @@ use super::{chain_of, generator_of, takes_container};
 
 /// The narrow + at the end of an empty instrument chain.
 pub(crate) const SLOT_WIDTH: f32 = 28.0;
-/// The "+ Layer" tab and the space between it and the instrument's card.
-pub(crate) const INSTRUMENT_TAB_WIDTH: f32 = 72.0;
 /// Around the cards of an outermost frame. Each frame inside is this much smaller, down to it.
 const FRAME_PADDING: f32 = 8.0;
 const FRAME_STEP: f32 = 2.0;
@@ -36,8 +33,6 @@ pub(crate) enum Item {
     Slot(ChainId),
     /// Room that only a frame takes: before an open container, and after an empty chain.
     Space,
-    /// "+ Layer" beside a track's only instrument.
-    InstrumentTab(TrackId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,7 +100,7 @@ impl DeviceRow {
     pub(crate) fn cards(&self) -> impl Iterator<Item = (DeviceId, Placed)> + '_ {
         self.items.iter().filter_map(|placed| match placed.item {
             Item::Card { device, .. } => Some((device, *placed)),
-            Item::Gap { .. } | Item::Slot(_) | Item::Space | Item::InstrumentTab(_) => None,
+            Item::Gap { .. } | Item::Slot(_) | Item::Space => None,
         })
     }
 
@@ -201,7 +196,7 @@ impl DeviceRow {
                         && device != dragged
                         && (placed.left + self.block_right(device, **placed)) / 2.0 < x
                 }
-                Item::Gap { .. } | Item::Slot(_) | Item::Space | Item::InstrumentTab(_) => false,
+                Item::Gap { .. } | Item::Slot(_) | Item::Space => false,
             })
             .count();
         let first =
@@ -269,12 +264,6 @@ impl Builder<'_> {
         for (index, device) in devices.iter().enumerate() {
             if index > 0 {
                 self.gap(owner, index, layout::CARD_GAP);
-            }
-            if let DeviceTarget::Track(track) = owner
-                && device.category() == DeviceCategory::Generator
-                && !matches!(device.kind, DeviceKind::Container(_))
-            {
-                self.push(Item::InstrumentTab(track), INSTRUMENT_TAB_WIDTH);
             }
             let card = Item::Card {
                 device: device.id,
@@ -453,7 +442,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{EditCommand, GainParams, StockDevice, TrackKind};
+    use daw_model::{EditCommand, GainParams, StockDevice};
     use tempfile::TempDir;
 
     use super::*;
@@ -529,47 +518,6 @@ mod tests {
         assert_eq!(inner_left, row.card(inner).unwrap().left);
         assert!(inner_left - within.padding >= head.right());
         assert!(within.right <= around.right - around.padding);
-    }
-
-    #[test]
-    fn only_a_tracks_lone_instrument_has_a_layer_tab() {
-        let dir = TempDir::new().unwrap();
-        let mut app = app_with_project(&dir);
-        let add = EditCommand::TrackAdd {
-            name: "Keys".to_owned(),
-            output: Default::default(),
-            kind: TrackKind::Instrument,
-        };
-        let track = TrackId::new(edit(&mut app, add).unwrap());
-        let tabs = |app: &App| {
-            let row = app.device_row().unwrap();
-            let found = row.items.iter();
-            found
-                .filter(|placed| matches!(placed.item, Item::InstrumentTab(_)))
-                .count()
-        };
-        app.view.dock_target = Some(DeviceTarget::Track(track));
-        assert_eq!(tabs(&app), 1);
-        app.view.dock_target = Some(DeviceTarget::Master);
-        gain(&mut app, DeviceTarget::Master);
-        assert_eq!(tabs(&app), 0);
-
-        app.view.dock_target = Some(DeviceTarget::Track(track));
-        let before = app.session.as_ref().unwrap().state().clone();
-        let _ = app.update(Message::Dock(DockMessage::AddInstrument(track)));
-        let _ = app.update(Message::Dock(DockMessage::ConfirmGenerator));
-
-        // A rack, whose open instrument is in a chain: neither has a tab.
-        assert_eq!(tabs(&app), 0);
-        let state = app.session.as_ref().unwrap().state();
-        let rack = state.tracks[&track].device_chain[0];
-        let DeviceKind::Container(found) = &state.devices[&rack].kind else {
-            panic!("a rack");
-        };
-        assert_eq!(found.chains.len(), 2);
-        let _ = app.update(Message::Undo);
-        let state = app.session.as_ref().unwrap().state();
-        assert_eq!(state.devices, before.devices);
     }
 
     #[test]

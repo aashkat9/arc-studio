@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.4
+
+- A plugin's card is tidier: its sidechain, knobs and footer sit in the same place on every card, and the hints are tooltips. Press the **n/8** count to change which knobs are pinned. **Load state** and **Save state** are the two icons at the bottom.
+- The inspector has a new layout, with the level meter under the volume slider and **+** beside **Sends** to add one. A clip's **Source start** is now **Offset**, and its file name is at the top.
+- The **+ Instrument** tab beside a lone instrument is gone. Right-click its card and choose **Add Instrument…**.
+
 ## 0.4.3
 
 - Projects from 0.4.2 and earlier open in a new project format, which older versions cannot open. The original is kept beside it, such as `<name> (format 17).arc`.

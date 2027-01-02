@@ -140,17 +140,6 @@ pub fn track_icon(state: &ProjectState, track: TrackId) -> Icon {
     }
 }
 
-/// The word the inspector shows for what a track is.
-pub fn track_kind_label(state: &ProjectState, track: TrackId) -> &'static str {
-    if is_bus(state, track) {
-        return "Bus";
-    }
-    match state.tracks.get(&track).map(|track| track.kind) {
-        Some(TrackKind::Instrument) => "Instrument",
-        Some(TrackKind::Audio) | None => "Audio",
-    }
-}
-
 /// The file name of an imported asset as the user knows it: imports are stored as
 /// `audio/<6 hex digits>_<name>`, and the prefix only keeps names apart.
 pub fn clip_file_name(asset_path: &str) -> &str {

@@ -104,12 +104,11 @@ const BAR_METER_BAR_HEIGHT: f32 = 5.0;
 const PEAK_BAR_ALPHA: f32 = 0.4;
 const RAIL_BAR_HEIGHT: f32 = 2.0;
 const BAR_METER_BAR_GAP: f32 = 2.0;
-pub const BAR_METER_HEIGHT: f32 = 2.0 * BAR_METER_BAR_HEIGHT + BAR_METER_BAR_GAP;
 
 pub struct StereoBarMeter {
     levels: StereoMeter,
     /// Whether the dark track behind the bars is drawn.
-    well: bool,
+    well: Option<Color>,
     bar_height: f32,
     bar_gap: f32,
 }
@@ -122,9 +121,23 @@ pub fn stereo_bar_meter<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let meter = StereoBarMeter {
         levels,
-        well: true,
+        well: Some(theme::CANVAS),
         bar_height: BAR_METER_BAR_HEIGHT,
         bar_gap: BAR_METER_BAR_GAP,
+    };
+    bar_meter(meter, width)
+}
+
+/// [`stereo_bar_meter`] thin enough to sit under a slider.
+pub fn small_bar_meter<'a, Message: 'a>(
+    levels: StereoMeter,
+    width: impl Into<Length>,
+) -> Element<'a, Message> {
+    let meter = StereoBarMeter {
+        levels,
+        well: Some(theme::RAISED),
+        bar_height: 3.0,
+        bar_gap: 2.0,
     };
     bar_meter(meter, width)
 }
@@ -137,7 +150,7 @@ pub fn level_meter<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let meter = StereoBarMeter {
         levels,
-        well: false,
+        well: None,
         bar_height: BAR_METER_BAR_HEIGHT,
         bar_gap: BAR_METER_BAR_GAP,
     };
@@ -151,7 +164,7 @@ pub fn rail_meter<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let meter = StereoBarMeter {
         levels,
-        well: false,
+        well: None,
         bar_height: RAIL_BAR_HEIGHT,
         bar_gap: 0.0,
     };
@@ -165,10 +178,8 @@ fn bar_meter<'a, Message: 'a>(
     meter: StereoBarMeter,
     width: impl Into<Length>,
 ) -> Element<'a, Message> {
-    Canvas::new(meter)
-        .width(width)
-        .height(BAR_METER_HEIGHT)
-        .into()
+    let height = 2.0 * meter.bar_height + meter.bar_gap;
+    Canvas::new(meter).width(width).height(height).into()
 }
 
 impl<Message> canvas::Program<Message> for StereoBarMeter {
@@ -193,8 +204,8 @@ impl<Message> canvas::Program<Message> for StereoBarMeter {
                 Size::new(bounds.width, self.bar_height),
                 BAR_RADIUS.into(),
             );
-            if self.well {
-                frame.fill(&well, theme::CANVAS);
+            if let Some(color) = self.well {
+                frame.fill(&well, color);
             }
             // The peak is the pale bar behind; the solid bar in front is the RMS level.
             let peak_length = bar_length(channel.level_db, bounds.width);
