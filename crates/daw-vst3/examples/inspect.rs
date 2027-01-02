@@ -58,7 +58,7 @@ fn describe(module: Vst3Module, class: &ClassInfo) -> Result<(), Vst3Error> {
             param.id, param.name, param.units, param.default
         );
     }
-    let activation = instance.activate(CONFIG)?;
+    let activation = instance.activate(CONFIG, &[])?;
     println!(
         "  latency: {} samples, tail: {:?}",
         activation.latency, activation.tail

@@ -169,6 +169,30 @@ impl TestPlugins {
         }
     }
 
+    /// The file name to install under, and the ID to ask for, to get "Side Input": an effect
+    /// that puts out what arrives at its side input of 1, 2 or 4 channels, after the gain's
+    /// delay, and records `side on` and `side off`.
+    #[must_use]
+    pub fn side_input(&self, channels: u32) -> (&'static str, &'static str) {
+        use daw_vst3_test_plugin as vst3;
+
+        let (stem, class) = match channels {
+            1 => ("monoside", vst3::SIDE_INPUT_MONO),
+            4 => ("quadside", vst3::SIDE_INPUT_QUAD),
+            _ => ("side", vst3::SIDE_INPUT),
+        };
+        match self.format {
+            PluginFormat::Clap => (stem, daw_clap_test_plugin::SIDE_ID),
+            PluginFormat::Vst3 => (stem, class),
+        }
+    }
+
+    /// "Side Input" of a CLAP plugin whose inputs the host cannot switch.
+    #[must_use]
+    pub fn side_input_without_switch(&self) -> (&'static str, &'static str) {
+        ("side", daw_clap_test_plugin::SIDE_FIXED_ID)
+    }
+
     /// The file name to install under, and the plugin to ask for, to get `fault`.
     #[must_use]
     pub fn fault(&self, fault: Fault) -> (&'static str, &'static str) {
@@ -221,7 +245,7 @@ fn clap_words(call: &str) -> Option<String> {
         "view.released" => "destroy".to_owned(),
         "view.windowGone" => "window gone before removed".to_owned(),
         "twin.terminate" => "plugin destroyed".to_owned(),
-        "param" | "controller" => call.to_owned(),
+        "param" | "controller" | "side" => call.to_owned(),
         _ => return None,
     };
     Some(words)

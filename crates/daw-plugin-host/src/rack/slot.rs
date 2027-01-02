@@ -38,6 +38,10 @@ pub(super) struct Slot {
     pub(super) ignore_restarts_until: Option<Instant>,
     /// Whether the instance ever had a node, so that it has a state worth saving.
     pub(super) loaded: bool,
+    /// The side inputs the current activation was sent with.
+    pub(super) sent_inputs: Vec<u32>,
+    /// Whether the active plugin has to be restarted to switch a side input.
+    pub(super) switches_inputs: bool,
     /// Parameter values as of the last activation.
     pub(super) values: BTreeMap<u32, f64>,
     /// The value, as bits, whose text was last asked for.

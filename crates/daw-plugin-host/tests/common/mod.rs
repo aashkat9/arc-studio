@@ -54,6 +54,7 @@ fn setup_gain(plugins: &'static TestPlugins, (stem, plugin_id): (&str, &str)) ->
         state: None,
         origin: PluginStateRef::default(),
         params: Vec::new(),
+        side_inputs: Vec::new(),
         has_editor: true,
     };
     let mut setup = Setup {

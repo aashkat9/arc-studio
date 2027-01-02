@@ -129,6 +129,12 @@ class_ids! {
     /// A twin gain that turns itself down once told about a file descriptor it registered with
     /// the factory's run loop, and stops watching it. Linux.
     TWIN_FD = "2D";
+    /// "Side Input": a stereo effect with a stereo side input, which is all it puts out.
+    SIDE_INPUT = "2E";
+    /// "Side Input" with a mono side input.
+    SIDE_INPUT_MONO = "2F";
+    /// "Side Input" with a side input of four channels.
+    SIDE_INPUT_QUAD = "30";
 }
 
 static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());

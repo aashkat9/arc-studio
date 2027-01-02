@@ -160,12 +160,16 @@ From Phase 10 on, every phase that bumps `SCHEMA_VERSION` also adds a step that 
 
 * **Goal:** Turn the stubbed `SidechainEdge` into a complete, PDC-aligned signal path for third-party CLAP and VST3 effects and, later, the stock Compressor.
 * **Deliverables:**
-  * Add `EditCommand::{RoutingAddSidechain, RoutingRemoveSidechain}` in `daw-model`, define `port: u32` semantics, implement handlers in `edit/`, and include `sidechains` in `integrity/`'s cycle check (plus duplicate and self-sidechain rejection).
-  * Extend `AudioProcessor::process` / `AudioBuffers` in `daw-dsp` to carry an optional sidechain input without allocating or breaking existing processors.
-  * Include `sidechains` in `compile.rs` topological sort, `collect_edges`, **PDC delay compensation**, and `graph.rs` routing, plus `rt_safety.rs` and `daw-cli` (`sidechain add/remove`) tests.
-  * Feed the sidechain into compatible **plugin** devices.
-  * Let a group or a single chain be a sidechain source, and let devices inside containers receive one, so one instrument on a track can duck another. Check for cycles between chains, not only tracks, and bump `SCHEMA_VERSION`.
-  * Add a sidechain source dropdown to the device card header/shell (filtering out cycle-causing tracks) and a subtle source indicator on feeding tracks/mixer strips.
+  * ✅ Prototype the card's Sidechain row, the source indicators and the removal dialog in FigCraft first.
+  * ✅ Add `EditCommand::{RoutingSetSidechain, RoutingRemoveSidechain}`: one source per side input (a track, a group or a chain), taken before or after its fader. Bump `SCHEMA_VERSION`.
+  * ✅ Refuse loops, between tracks and between the chains of one track, and name the sidechain in the way.
+  * ✅ Split a track's nodes in front of a device that receives a sidechain, so that `plan_delays` lines the two signals up, and carry the side signal in `AudioBuffers` without allocating.
+  * ✅ Let a muted or soloed-out source still trigger a sidechain without being heard.
+  * ✅ Feed the side inputs of CLAP and VST3 effects, and of instruments that have one. Switch an input on only while it has a source.
+  * ✅ Record the side inputs in the plugin list, without losing the list older versions wrote.
+  * ✅ Ask before removing something that a sidechain, output or send still uses. `daw-cli` refuses without `--force`.
+  * ✅ Add `daw-cli` subcommands (`sidechain set/remove`) and show sidechains in `inspect`.
+  * ✅ Add a source dropdown with a pre/post switch to the plugin card, leaving out sources that would make a loop, an icon on the mixer strips that feed a sidechain, and a list of what a track feeds in the inspector.
 
 ---
 
@@ -189,6 +193,7 @@ From Phase 10 on, every phase that bumps `SCHEMA_VERSION` also adds a step that 
   * **Delay:** Stereo feedback delay line with tempo sync (via `TransportInfo`), damping filter, wet/dry mix, `DelayProcessor`, `delay_card.rs`, CLI + golden render test.
   * **Compressor:** Peak/RMS envelope follower, threshold, ratio, attack, release, knee, makeup gain, wet/dry, optional gain-reduction meter readout, `CompressorProcessor`, `compressor_card.rs`. Its external detector takes the sidechain input from Phase 15.
   * **Reverb:** Zero-allocation algorithmic stereo reverb (room size, damping, pre-delay, width, wet/dry) with clean tail clearing in `reset()`, `ReverbProcessor`, `reverb_card.rs`, RT-safety test.
+  * **Drum Kit pad outputs:** let a single pad be a sidechain source, such as the kick of a kit.
 
 ---
 

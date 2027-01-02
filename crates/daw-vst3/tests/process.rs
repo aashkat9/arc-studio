@@ -27,7 +27,7 @@ struct Running {
 
 fn run(bundle: &mut Bundle, class: &str) -> Running {
     let mut instance = bundle.instance(class);
-    let processor = instance.activate(CONFIG).unwrap().processor;
+    let processor = instance.activate(CONFIG, &[]).unwrap().processor;
     let _ = bundle.probe.take_calls();
     Running {
         processor,
@@ -40,7 +40,12 @@ fn block(running: &mut Running, left: f32, right: f32) -> (Vec<f32>, Vec<f32>) {
     let (mut left, mut right) = (vec![left; FRAMES], vec![right; FRAMES]);
     running
         .processor
-        .process(&Transport::default(), &mut left, &mut right)
+        .process(
+            &Transport::default(),
+            &mut left,
+            &mut right,
+            std::iter::empty(),
+        )
         .unwrap();
     (left, right)
 }
@@ -123,7 +128,9 @@ fn the_context_is_always_complete() {
             ..Transport::default()
         };
         let (mut left, mut right) = ([0.5; FRAMES], [0.5; FRAMES]);
-        let result = gain.processor.process(&transport, &mut left, &mut right);
+        let result = gain
+            .processor
+            .process(&transport, &mut left, &mut right, std::iter::empty());
         assert_eq!(result, Ok(()));
     }
 }
@@ -149,9 +156,12 @@ fn a_failed_block_is_not_sent_again() {
 
     for _ in 0..2 {
         let (mut left, mut right) = ([0.5; FRAMES], [0.25; FRAMES]);
-        let result = failing
-            .processor
-            .process(&Transport::default(), &mut left, &mut right);
+        let result = failing.processor.process(
+            &Transport::default(),
+            &mut left,
+            &mut right,
+            std::iter::empty(),
+        );
         assert!(matches!(result, Err(ProcessError::Failed(_))), "{result:?}");
         assert_eq!((left, right), ([0.5; FRAMES], [0.25; FRAMES]));
     }
@@ -191,11 +201,17 @@ fn bad_blocks_are_refused() {
 
     for (left, right) in [(FRAMES, FRAMES - 1), (FRAMES + 1, FRAMES + 1)] {
         let (mut left, mut right) = (vec![0.5; left], vec![0.5; right]);
-        let result = gain.processor.process(&transport, &mut left, &mut right);
+        let result = gain
+            .processor
+            .process(&transport, &mut left, &mut right, std::iter::empty());
         assert_eq!(result, Err(ProcessError::BadBlock));
         assert!(left.iter().chain(&right).all(|sample| *sample == 0.5));
     }
-    assert_eq!(gain.processor.process(&transport, &mut [], &mut []), Ok(()));
+    assert_eq!(
+        gain.processor
+            .process(&transport, &mut [], &mut [], std::iter::empty()),
+        Ok(())
+    );
 }
 
 #[test]
@@ -304,7 +320,7 @@ impl AudioWork {
             self.synth.note_on(offset, 0, 60, 0.5, 1);
             self.synth.note_off(FRAMES as u32 - 1, 0, 60, 1);
             for running in [&mut self.gain, &mut self.synth, &mut self.edited] {
-                let result = running.process(&transport, left, right);
+                let result = running.process(&transport, left, right, std::iter::empty());
                 assert_eq!(result, Ok(()));
                 running.output_params(|_, _| {});
             }
@@ -312,12 +328,19 @@ impl AudioWork {
         // The first calls fill the pool; the later ones find no free message.
         for _ in 0..3 {
             for running in [&mut self.calling, &mut self.flooded] {
-                assert_eq!(running.process(&transport, left, right), Ok(()));
+                assert_eq!(
+                    running.process(&transport, left, right, std::iter::empty()),
+                    Ok(())
+                );
             }
         }
         self.gain.flush().unwrap();
         self.gain.stop();
-        assert!(self.failing.process(&transport, left, right).is_err());
+        assert!(
+            self.failing
+                .process(&transport, left, right, std::iter::empty())
+                .is_err()
+        );
 
         for _ in 0..3000 {
             self.synth.note_on(0, 0, 60, 0.5, 1);
@@ -326,10 +349,10 @@ impl AudioWork {
             self.gain.set_param(0, id, 0.5);
         }
         for running in [&mut self.gain, &mut self.synth, &mut self.flooding] {
-            let result = running.process(&transport, left, right);
+            let result = running.process(&transport, left, right, std::iter::empty());
             assert_eq!(result, Ok(()));
             assert!(running.take_refused() > 0);
-            let result = running.process(&transport, left, right);
+            let result = running.process(&transport, left, right, std::iter::empty());
             assert_eq!(result, Ok(()));
         }
     }
@@ -375,7 +398,12 @@ fn audio_goes_on_while_the_main_thread_is_stuck() {
             let (mut left, mut right) = ([0.0; FRAMES], [0.0; FRAMES]);
             while !done.load(Ordering::SeqCst) {
                 processor
-                    .process(&Transport::default(), &mut left, &mut right)
+                    .process(
+                        &Transport::default(),
+                        &mut left,
+                        &mut right,
+                        std::iter::empty(),
+                    )
                     .unwrap();
             }
         });

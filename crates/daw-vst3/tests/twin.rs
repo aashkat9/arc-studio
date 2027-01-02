@@ -19,14 +19,19 @@ fn the_twin_gain_keeps_its_level_delay_and_state_promises() {
     let saved = plugin::preset(plugin::TWIN_GAIN, -6.0, 32, false);
     instance.load_state(&saved, StateSource::Project).unwrap();
 
-    let mut activation = instance.activate(CONFIG).unwrap();
+    let mut activation = instance.activate(CONFIG, &[]).unwrap();
 
     assert_eq!(activation.latency, 32);
     assert_eq!(activation.tail, Tail::Samples(1000));
     let (mut left, mut right) = (vec![0.5; 64], vec![0.5; 64]);
     activation
         .processor
-        .process(&Transport::default(), &mut left, &mut right)
+        .process(
+            &Transport::default(),
+            &mut left,
+            &mut right,
+            std::iter::empty(),
+        )
         .unwrap();
     assert_eq!(left[31], 0.0);
     assert!(

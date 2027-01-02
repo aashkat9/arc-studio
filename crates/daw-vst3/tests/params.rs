@@ -25,7 +25,7 @@ struct Running {
 
 fn run(bundle: &mut Bundle, class: &str) -> Running {
     let mut instance = bundle.instance(class);
-    let processor = instance.activate(CONFIG).unwrap().processor;
+    let processor = instance.activate(CONFIG, &[]).unwrap().processor;
     let _ = bundle.probe.take_calls();
     Running {
         processor,
@@ -38,7 +38,12 @@ fn block(processor: &mut Vst3Processor) -> Vec<f32> {
     processor.apply_edits(|_| {});
     let (mut left, mut right) = (vec![0.5; FRAMES], vec![0.5; FRAMES]);
     processor
-        .process(&Transport::default(), &mut left, &mut right)
+        .process(
+            &Transport::default(),
+            &mut left,
+            &mut right,
+            std::iter::empty(),
+        )
         .unwrap();
     left
 }
@@ -224,7 +229,7 @@ fn edits_survive_a_restart() {
     edit(&bundle, 0.25);
     drop(gain.processor);
     bundle.probe.handler(HandlerCall::Perform, 0, 0.75);
-    gain.processor = gain.instance.activate(CONFIG).unwrap().processor;
+    gain.processor = gain.instance.activate(CONFIG, &[]).unwrap().processor;
     gain.instance.update();
 
     assert_agreed(&mut gain, 0.75);
@@ -237,7 +242,7 @@ fn an_edit_left_in_the_ring_reaches_the_next_processor() {
 
     edit(&bundle, 0.25);
     drop(gain.processor);
-    gain.processor = gain.instance.activate(CONFIG).unwrap().processor;
+    gain.processor = gain.instance.activate(CONFIG, &[]).unwrap().processor;
 
     assert_agreed(&mut gain, 0.25);
 }
@@ -287,7 +292,7 @@ fn a_loaded_state_reaches_both() {
     gain.instance
         .load_state(&preset, StateSource::Project)
         .unwrap();
-    gain.processor = gain.instance.activate(CONFIG).unwrap().processor;
+    gain.processor = gain.instance.activate(CONFIG, &[]).unwrap().processor;
     gain.instance.update();
 
     assert_agreed(&mut gain, 0.25);

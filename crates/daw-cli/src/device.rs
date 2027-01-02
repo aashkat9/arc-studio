@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use daw_core::{MAX_STATE_BYTES, Session, drum_kit_commands, read_project};
+use daw_core::{MAX_STATE_BYTES, Session, drum_kit_commands, plugin_catalog, read_project};
 use daw_model::{
     DeviceId, DeviceInstance, DeviceKind, EditCommand, ParamId, ProjectState, get_param,
     param_descriptors,
@@ -35,6 +35,27 @@ pub(crate) fn dropped_mixer_warning(state: &ProjectState, command: &EditCommand)
         "unwrapping drops chain {id}'s settings: {} dB, pan {}{muted}",
         chain.gain_db, chain.pan
     ))
+}
+
+/// For a sidechain into an input that the scan says the plugin does not have. It is saved all
+/// the same, as another version of the plugin may have it.
+pub(crate) fn missing_input_warning(state: &ProjectState, command: &EditCommand) -> Option<String> {
+    let EditCommand::RoutingSetSidechain {
+        to_device, port, ..
+    } = command
+    else {
+        return None;
+    };
+    let DeviceKind::External(external) = &state.devices.get(to_device)?.kind else {
+        return None;
+    };
+    let catalog = plugin_catalog();
+    let inputs = catalog
+        .find(external.format, &external.plugin_id)?
+        .side_inputs
+        .as_ref()?;
+    let missing = inputs.iter().all(|input| input.port != *port);
+    missing.then(|| format!("{} has no input {port}", external.plugin_name))
 }
 
 pub fn params(project: &Path, device: DeviceId) -> Result<()> {

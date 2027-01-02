@@ -11,7 +11,7 @@ pub(crate) const OLDEST_SCHEMA: u32 = 12;
 
 /// `STEPS[n]` turns format `OLDEST_SCHEMA + n` into the next one.
 const STEPS: [fn(&mut Value); (SCHEMA_VERSION - OLDEST_SCHEMA) as usize] =
-    [to_13, to_14, to_15, to_16, to_17];
+    [to_13, to_14, to_15, to_16, to_17, to_18];
 
 /// Brings project JSON in format `found` up to this build's. The JSON is untrusted: a step
 /// leaves anything it does not recognise, for the typed parse to refuse.
@@ -114,6 +114,23 @@ fn to_17(project: &mut Value) {
     for row in rows.values_mut() {
         if let Some(row) = row.as_object_mut() {
             row.entry("gain_db").or_insert_with(|| json!(0.0));
+        }
+    }
+}
+
+/// A sidechain names its source as a track, group or chain, and says where it is tapped.
+fn to_18(project: &mut Value) {
+    let sidechains = project
+        .get_mut("routing")
+        .and_then(|routing| routing.get_mut("sidechains"))
+        .and_then(Value::as_array_mut);
+    for sidechain in sidechains.into_iter().flatten() {
+        if let Some(sidechain) = sidechain.as_object_mut()
+            && !sidechain.contains_key("from")
+            && let Some(track) = sidechain.remove("from_track")
+        {
+            sidechain.insert("from".to_owned(), json!({ "track": track }));
+            sidechain.entry("pre_fader").or_insert_with(|| json!(true));
         }
     }
 }

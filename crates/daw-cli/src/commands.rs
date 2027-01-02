@@ -10,7 +10,8 @@ use daw_model::{
     ChainId, ClipId, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceCategory, DeviceId, DeviceKind,
     DeviceTarget, DrumKit, EditCommand, ExternalDevice, GainParams, GroupId, MixerChannel,
     MonitorMode, NoteId, OutputTarget, ParamId, ParametricEqParams, PartNumber, PlacementId,
-    PluginFormat, StockDevice, SubTrackId, SynthParams, Tick, TrackId, TrackInput, TrackKind,
+    PluginFormat, SidechainSource, StockDevice, SubTrackId, SynthParams, Tick, TrackId, TrackInput,
+    TrackKind,
 };
 
 /// The environment variable that names the project file. A test checks it matches
@@ -55,7 +56,12 @@ pub enum Command {
     /// other string starting with "$" is read as an alias; write "$$" for a literal "$" (so
     /// "$$cash" stores "$cash"). {"cmd":"undo"} and {"cmd":"redo"} step
     /// through this script's own history. If any entry fails, nothing is saved.
-    Batch { script: PathBuf },
+    Batch {
+        script: PathBuf,
+        /// Go ahead even when the script leaves something that others use disconnected
+        #[arg(long)]
+        force: bool,
+    },
     /// Render the whole project to a 32-bit float stereo WAV. Read-only, so it works while the
     /// GUI has the project open
     Render {
@@ -204,6 +210,9 @@ pub enum EditCommands {
     /// Route a track or a group to a bus with a send
     #[command(subcommand)]
     Send(SendCommands),
+    /// Feed a plugin's side input from a track, group or chain
+    #[command(subcommand)]
+    Sidechain(SidechainCommands),
 }
 
 #[derive(Debug, Subcommand)]
@@ -220,6 +229,9 @@ pub enum TrackCommands {
     },
     Remove {
         track: TrackId,
+        /// Go ahead even when other parts of the project use it
+        #[arg(long)]
+        force: bool,
     },
     Rename {
         track: TrackId,
@@ -283,6 +295,9 @@ pub enum GroupCommands {
     /// each and `group remove` in one `batch`
     Remove {
         group: GroupId,
+        /// Go ahead even when other parts of the project use it
+        #[arg(long)]
+        force: bool,
     },
     /// Move a group to a position in the top level, counting from 0
     Move {
@@ -685,6 +700,9 @@ pub enum DeviceCommands {
     },
     Remove {
         device: DeviceId,
+        /// Go ahead even when other parts of the project use it
+        #[arg(long)]
+        force: bool,
     },
     /// Swap the instrument of a track, or of `chain:<id>`, for a new one. Prints the device ID
     #[command(
@@ -776,7 +794,12 @@ pub enum ContainerCommands {
     },
     /// Put the devices of a container's only chain back where the container is. The chain's
     /// mixer settings go away
-    Unwrap { container: DeviceId },
+    Unwrap {
+        container: DeviceId,
+        /// Go ahead even when other parts of the project use it
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -804,6 +827,9 @@ pub enum ChainCommands {
     /// Remove a chain with its devices. Clips keep their notes
     Remove {
         chain: ChainId,
+        /// Go ahead even when other parts of the project use it
+        #[arg(long)]
+        force: bool,
     },
     /// Move a chain to a position in its container, counting from 0
     Move {
@@ -958,7 +984,62 @@ pub enum SendCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SidechainCommands {
+    /// Connect a plugin's side input, or give it another source
+    Set {
+        device: DeviceId,
+        /// A track ID, `group:<ID>` or `chain:<ID>`
+        source: SidechainSource,
+        /// Which input, counting the main one as 0. `plugin inspect` lists them
+        #[arg(long, default_value_t = 1)]
+        port: u32,
+        /// Take the source after its fader and pan instead of before them
+        #[arg(long)]
+        post_fader: bool,
+    },
+    Remove {
+        device: DeviceId,
+        #[arg(long, default_value_t = 1)]
+        port: u32,
+    },
+}
+
+impl SidechainCommands {
+    fn into_edit_command(self) -> EditCommand {
+        match self {
+            SidechainCommands::Set {
+                device,
+                source,
+                port,
+                post_fader,
+            } => EditCommand::RoutingSetSidechain {
+                to_device: device,
+                port,
+                from: source,
+                pre_fader: !post_fader,
+            },
+            SidechainCommands::Remove { device, port } => EditCommand::RoutingRemoveSidechain {
+                to_device: device,
+                port,
+            },
+        }
+    }
+}
+
 impl EditCommands {
+    /// Whether the user said to go ahead even when connections are lost.
+    pub fn forced(&self) -> bool {
+        matches!(
+            self,
+            EditCommands::Track(TrackCommands::Remove { force: true, .. })
+                | EditCommands::Group(GroupCommands::Remove { force: true, .. })
+                | EditCommands::Device(DeviceCommands::Remove { force: true, .. })
+                | EditCommands::Container(ContainerCommands::Unwrap { force: true, .. })
+                | EditCommands::Chain(ChainCommands::Remove { force: true, .. })
+        )
+    }
+
     /// # Errors
     ///
     /// Fails when the command names a plugin that is not in the catalog.
@@ -989,6 +1070,7 @@ impl EditCommands {
             EditCommands::Container(command) => command.into_edit_command(),
             EditCommands::Chain(command) => return command.into_edit_command(),
             EditCommands::Send(command) => command.into_edit_command(),
+            EditCommands::Sidechain(command) => command.into_edit_command(),
         };
         Ok(command)
     }
@@ -1005,7 +1087,7 @@ impl TrackCommands {
                     TrackKindArg::Instrument => TrackKind::Instrument,
                 },
             },
-            TrackCommands::Remove { track } => EditCommand::TrackRemove { track },
+            TrackCommands::Remove { track, .. } => EditCommand::TrackRemove { track },
             TrackCommands::Rename { track, name } => EditCommand::TrackRename { track, name },
             TrackCommands::Move {
                 track,
@@ -1059,7 +1141,7 @@ impl GroupCommands {
     fn into_edit_command(self) -> EditCommand {
         match self {
             GroupCommands::Add { tracks, name } => EditCommand::GroupAdd { name, tracks },
-            GroupCommands::Remove { group } => EditCommand::GroupRemove { group },
+            GroupCommands::Remove { group, .. } => EditCommand::GroupRemove { group },
             GroupCommands::Move { group, index } => EditCommand::GroupMove { group, index },
             GroupCommands::Rename { group, name } => EditCommand::GroupRename { group, name },
             GroupCommands::Mixer {
@@ -1294,7 +1376,7 @@ impl DeviceCommands {
                 name,
                 device: effect.new_device()?,
             },
-            DeviceCommands::Remove { device } => EditCommand::DeviceRemove { device },
+            DeviceCommands::Remove { device, .. } => EditCommand::DeviceRemove { device },
             DeviceCommands::Change { target, generator } => EditCommand::GeneratorReplace {
                 target,
                 device: generator.new_device()?,
@@ -1429,7 +1511,9 @@ impl ContainerCommands {
                 name,
             },
             ContainerCommands::Wrap { devices, name } => EditCommand::DeviceWrap { devices, name },
-            ContainerCommands::Unwrap { container } => EditCommand::ContainerUnwrap { container },
+            ContainerCommands::Unwrap { container, .. } => {
+                EditCommand::ContainerUnwrap { container }
+            }
         }
     }
 }
@@ -1448,7 +1532,7 @@ impl ChainCommands {
                 part,
                 device: generator.map(GeneratorChoice::new_device).transpose()?,
             },
-            ChainCommands::Remove { chain } => EditCommand::ChainRemove { chain },
+            ChainCommands::Remove { chain, .. } => EditCommand::ChainRemove { chain },
             ChainCommands::Move { chain, index } => EditCommand::ChainMove { chain, index },
             ChainCommands::Rename { chain, name } => EditCommand::ChainRename { chain, name },
             ChainCommands::Mixer {

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use daw_model::{PluginFormat, PluginInfo, PluginParamInfo, PluginRole};
+use daw_model::{PluginFormat, PluginInfo, PluginParamInfo, PluginRole, SideInput};
 use daw_vst3::{BusDirection, BusInfo, BusKind, RenderMode, Vst3Instance, Vst3Module};
 
 use crate::scan::ScanLine;
@@ -57,6 +57,22 @@ pub(crate) fn read_plugins(
         };
         let audio_inputs = channels(BusDirection::Input);
         let audio_outputs = channels(BusDirection::Output);
+        let side_inputs = instance
+            .side_inputs()
+            .into_iter()
+            .map(|(port, bus)| {
+                let name = clean(bus.name.as_bytes());
+                SideInput {
+                    port,
+                    name: if name.is_empty() {
+                        "Sidechain".to_owned()
+                    } else {
+                        name
+                    },
+                    channels: bus.channels,
+                }
+            })
+            .collect();
         let receives_midi = buses
             .iter()
             .any(|bus| bus.kind == BusKind::Event && bus.direction == BusDirection::Input);
@@ -80,6 +96,7 @@ pub(crate) fn read_plugins(
             bridged,
             audio_inputs,
             audio_outputs,
+            side_inputs: Some(side_inputs),
             receives_midi,
             has_gui,
             params,

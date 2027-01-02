@@ -74,9 +74,15 @@ pub fn scan(request: &ScanRequest) -> Result<ScanSummary, ScanError> {
             continue;
         }
         let (modified, size) = code_stamp(&path);
-        let unchanged = known
-            .remove(&path)
-            .filter(|old| !request.force && old.modified == modified && old.size == size);
+        let unchanged = known.remove(&path).filter(|old| {
+            // A list written before side inputs were recorded has to be read again.
+            let complete = old
+                .plugins
+                .iter()
+                .flatten()
+                .all(|plugin| plugin.side_inputs.is_some());
+            !request.force && complete && old.modified == modified && old.size == size
+        });
         match unchanged {
             Some(old) => {
                 summary.cached += 1;
@@ -248,6 +254,7 @@ mod tests {
             bridged: false,
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
+            side_inputs: Some(Vec::new()),
             receives_midi: false,
             has_gui: false,
             params: Vec::new(),

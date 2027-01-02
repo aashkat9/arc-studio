@@ -36,13 +36,13 @@ pub use params::{
 };
 pub use plugin::{
     BlockedBundle, PluginCatalog, PluginFormat, PluginInfo, PluginParamInfo, PluginRole,
-    ScanSummary,
+    ScanSummary, SideInput,
 };
 pub use project::{
     Asset, AudioClip, Clip, DEFAULT_BPM, DEFAULT_SAMPLE_RATE, DeviceTarget, EmptyClip,
     GAIN_DB_RANGE, Group, LayoutItem, MasterTrack, MixerChannel, MonitorMode, OutputTarget,
     PAN_RANGE, Placement, ProjectState, RoutingGraph, SAMPLE_RATE_RANGE, SCHEMA_VERSION, SendEdge,
-    SidechainEdge, SubTrack, Track, TrackInput, TrackKind,
+    SidechainEdge, SidechainSource, SubTrack, Track, TrackInput, TrackKind,
 };
 pub use telemetry::{
     AudioEvent, AudioOutputSettings, DEFAULT_BUFFER_FRAMES, EditorState, ExternalDeviceStatus,

@@ -28,7 +28,7 @@ const AUDIO: &str = "Audio Module Class";
 const CONTROLLER: &str = "Component Controller Class";
 
 /// Number, category, name, sub-categories.
-const CLASSES: [(u32, &str, &str, &str); 50] = [
+const CLASSES: [(u32, &str, &str, &str); 53] = [
     (1, AUDIO, "Test Gain", "Fx|Tools"),
     (2, AUDIO, "Test Synth", "Instrument|Synth"),
     (3, AUDIO, "Fails Init", "Fx"),
@@ -74,6 +74,9 @@ const CLASSES: [(u32, &str, &str, &str); 50] = [
     (43, AUDIO, "Twin Editor Leaves Timers", "Fx"),
     (44, AUDIO, "Twin Timer", "Fx"),
     (45, AUDIO, "Twin Fd", "Fx"),
+    (46, AUDIO, "Side Input", "Fx"),
+    (47, AUDIO, "Side Input Mono", "Fx"),
+    (48, AUDIO, "Side Input Quad", "Fx"),
     (GAIN_CONTROLLER, CONTROLLER, "Test Gain Controller", ""),
     (
         BROKEN_CONTROLLER_PART,
@@ -154,6 +157,8 @@ impl IPluginFactoryTrait for Factory {
         let editor = |view| ComWrapper::new(TwinGain::with_view(view)).to_com_ptr::<FUnknown>();
         let module =
             |test| ComWrapper::new(TwinGain::with_module_test(test)).to_com_ptr::<FUnknown>();
+        let side =
+            |channels| ComWrapper::new(TwinGain::with_side(channels)).to_com_ptr::<FUnknown>();
         let controller = |kind| ComWrapper::new(Controller::new(kind)).to_com_ptr::<FUnknown>();
         let instance = match number {
             1 => effect(Variant::Gain),
@@ -201,6 +206,9 @@ impl IPluginFactoryTrait for Factory {
             43 => editor(ViewKind::LeavesTimers),
             44 => module(ModuleTest::Timer),
             45 => module(ModuleTest::Fd),
+            46 => side(2),
+            47 => side(1),
+            48 => side(4),
             GAIN_CONTROLLER => controller(ControllerKind::Gain),
             BROKEN_CONTROLLER_PART => controller(ControllerKind::Broken),
             WILD_CONTROLLER => controller(ControllerKind::Wild),

@@ -29,6 +29,8 @@ pub enum EntityKind {
     SubTrack,
     /// A group of tracks.
     Group,
+    /// The source of a plugin's side input, named by the input's number.
+    Sidechain,
 }
 
 impl fmt::Display for EntityKind {
@@ -43,6 +45,7 @@ impl fmt::Display for EntityKind {
             EntityKind::Note => "note",
             EntityKind::Chain => "chain",
             EntityKind::SubTrack => "sub-track",
+            EntityKind::Sidechain => "sidechain",
         };
         f.write_str(name)
     }
@@ -188,6 +191,30 @@ pub enum CoreError {
         verb: &'static str,
         /// The track's name.
         track: String,
+    },
+    #[error(
+        "{source_name} already feeds the sidechain of {device} on {place}, so this would make a loop"
+    )]
+    /// A change would close a circle through a sidechain.
+    SidechainLoop {
+        /// The source's name.
+        source_name: String,
+        /// The receiving device's name.
+        device: String,
+        /// Where the device is.
+        place: String,
+    },
+    #[error(
+        "{source_name} cannot feed the sidechain of {device} on {place}, because it gets its sound from there"
+    )]
+    /// A source that the receiver already feeds.
+    SidechainSourceLoop {
+        /// The source's name.
+        source_name: String,
+        /// The receiving device's name.
+        device: String,
+        /// Where the device is.
+        place: String,
     },
     #[error("sub-track {sub_track} is not on track {track}")]
     /// A row was named together with a track that does not have it.

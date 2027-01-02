@@ -429,18 +429,23 @@ impl Vst3Instance {
     }
 
     /// Sets the buses and the processing up and switches the plugin on. An active plugin is
-    /// deactivated first.
+    /// deactivated first. `side_inputs` are the bus indexes of the auxiliary inputs to switch
+    /// on; the others are switched off.
     ///
     /// # Errors
     ///
     /// Returns an error when the plugin refuses the setup or refuses to become active, and
     /// [`Vst3Error::InUse`] while a processor of an earlier activation exists.
-    pub fn activate(&mut self, config: ActivateConfig) -> Result<Activation, Vst3Error> {
+    pub fn activate(
+        &mut self,
+        config: ActivateConfig,
+        side_inputs: &[u32],
+    ) -> Result<Activation, Vst3Error> {
         self.deactivate()?;
         self.arrange_buses();
         let buses = info::buses(&self.component);
         let max_frames = i32::try_from(config.max_frames).unwrap_or(i32::MAX);
-        let buffers = Buffers::new(&buses, max_frames as usize)?;
+        let buffers = Buffers::new(&buses, max_frames as usize, side_inputs)?;
 
         let process_mode = match self.mode {
             RenderMode::Live => ProcessModes_::kRealtime,
@@ -456,7 +461,7 @@ impl Vst3Instance {
         if unsafe { self.processor.setupProcessing(&mut setup) } != kResultOk {
             return Err(Vst3Error::Activate("it refused the setup".to_owned()));
         }
-        self.activate_buses(&buses);
+        self.activate_buses(&buses, side_inputs);
         // SAFETY: the component is live.
         if unsafe { self.component.setActive(1) } != kResultOk {
             return Err(Vst3Error::Activate("`setActive` failed".to_owned()));
@@ -559,24 +564,33 @@ impl Vst3Instance {
         }
     }
 
-    /// Switches on the first main audio bus each way, whether or not they say they are on by default, and
-    /// the first event input. Every other bus stays off.
-    fn activate_buses(&self, buses: &[Bus]) {
+    /// Switches on the first main audio bus each way, whether or not they say they are on by
+    /// default, the listed auxiliary inputs and the first event input. The other auxiliary
+    /// inputs are told to be off, and every other bus stays as it is.
+    fn activate_buses(&self, buses: &[Bus], side_inputs: &[u32]) {
         for bus in buses {
-            let wanted = match bus.info.kind {
-                BusKind::Audio => {
-                    info::main_audio_bus(buses, bus.info.direction) == Some(bus.index)
+            let state = match (bus.info.kind, bus.info.direction) {
+                (BusKind::Audio, direction)
+                    if info::main_audio_bus(buses, direction) == Some(bus.index) =>
+                {
+                    Some(1)
                 }
-                BusKind::Event => bus.info.direction == BusDirection::Input && bus.index == 0,
+                (BusKind::Audio, BusDirection::Input) => {
+                    Some(u8::from(side_inputs.contains(&bus.index.unsigned_abs())))
+                }
+                (BusKind::Event, BusDirection::Input) if bus.index == 0 => Some(1),
+                _ => None,
+            };
+            let Some(state) = state else {
+                continue;
             };
             // SAFETY: the component is live, and it reported this bus.
-            if wanted
-                && unsafe {
-                    self.component
-                        .activateBus(bus.media, bus.direction, bus.index, 1)
-                } != kResultOk
-            {
-                tracing::warn!(bus = %bus.info.name, "the plugin refused to activate a bus");
+            let result = unsafe {
+                self.component
+                    .activateBus(bus.media, bus.direction, bus.index, state)
+            };
+            if result != kResultOk {
+                tracing::warn!(bus = %bus.info.name, state, "the plugin refused to switch a bus");
             }
         }
     }
@@ -751,6 +765,21 @@ impl Vst3Instance {
 
     /// Empty for a plugin without a controller.
     #[must_use]
+    /// The audio inputs beside the main one, by bus index.
+    pub fn side_inputs(&self) -> Vec<(u32, BusInfo)> {
+        let buses = info::buses(&self.component);
+        let main = info::main_audio_bus(&buses, BusDirection::Input);
+        buses
+            .into_iter()
+            .filter(|bus| {
+                bus.info.kind == BusKind::Audio
+                    && bus.info.direction == BusDirection::Input
+                    && Some(bus.index) != main
+            })
+            .map(|bus| (bus.index.unsigned_abs(), bus.info))
+            .collect()
+    }
+
     pub fn params(&self) -> Vec<ParamInfo> {
         self.controller
             .as_ref()
@@ -839,10 +868,13 @@ mod tests {
         )
         .unwrap();
         let mut processor = instance
-            .activate(ActivateConfig {
-                sample_rate: 48_000.0,
-                max_frames: 512,
-            })
+            .activate(
+                ActivateConfig {
+                    sample_rate: 48_000.0,
+                    max_frames: 512,
+                },
+                &[],
+            )
             .unwrap()
             .processor;
         let _ = probe.take_calls();
@@ -851,7 +883,12 @@ mod tests {
             scope.spawn(|| {
                 let (mut left, mut right) = ([0.0; 512], [0.0; 512]);
                 processor
-                    .process(&Transport::default(), &mut left, &mut right)
+                    .process(
+                        &Transport::default(),
+                        &mut left,
+                        &mut right,
+                        std::iter::empty(),
+                    )
                     .unwrap();
             });
         });
@@ -907,13 +944,18 @@ mod tests {
                 if let Ok(mut instance) =
                     Vst3Instance::create(module, class, RenderMode::Live, Arc::new(|| {}))
                 {
-                    let mut processor = instance.activate(config).unwrap().processor;
+                    let mut processor = instance.activate(config, &[]).unwrap().processor;
                     // On a thread of its own, so that messages wait in the pool.
                     std::thread::scope(|scope| {
                         scope.spawn(|| {
                             let (mut left, mut right) = ([0.0; 512], [0.0; 512]);
                             processor
-                                .process(&Transport::default(), &mut left, &mut right)
+                                .process(
+                                    &Transport::default(),
+                                    &mut left,
+                                    &mut right,
+                                    std::iter::empty(),
+                                )
                                 .unwrap();
                         });
                     });

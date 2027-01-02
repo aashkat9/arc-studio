@@ -670,4 +670,54 @@ mod tests {
         choose(&mut rig.app, "Track", "Move Track Up");
         assert_eq!(listed(&rig.app), "[C B] A D");
     }
+
+    #[test]
+    fn a_track_that_triggers_its_group_cannot_join_it() {
+        let mut rig = rig();
+        let [_, _, _, d] = rig.tracks;
+        let info: daw_model::PluginInfo = serde_json::from_value(serde_json::json!({
+            "id": "test.absent", "name": "Absent", "vendor": "", "version": "1",
+            "description": "", "role": "effect", "features": [],
+            "format": "clap", "bundle_path": "/x.clap", "audio_inputs": [], "audio_outputs": [],
+            "receives_midi": false, "has_gui": false, "params": [],
+        }))
+        .unwrap();
+        let external = daw_model::ExternalDevice::new(&info, daw_model::DeviceCategory::Effect);
+        let insert = EditCommand::DeviceInsert {
+            target: daw_model::DeviceTarget::Track(d),
+            index: None,
+            name: None,
+            device: daw_model::DeviceKind::External(external),
+        };
+        let to_device = daw_model::DeviceId::new(edit(&mut rig.app, insert).unwrap());
+        let set = EditCommand::RoutingSetSidechain {
+            to_device,
+            port: 1,
+            from: daw_model::SidechainSource::Group(rig.group),
+            pre_fader: true,
+        };
+        edit(&mut rig.app, set);
+
+        let y = at(&rig.app, RowKind::Group(rig.group), 0.6);
+        send(&mut rig.app, Message::ReorderStart(RowKind::Track(d)));
+        send(&mut rig.app, Message::ReorderMove(Point::new(20.0, y)));
+        let drag = rig.app.view.track_drag.as_ref().unwrap();
+        let scrolled = y + rig.app.view.viewport.scroll_y_px;
+        let (drop, _) = drop_at(
+            state(&rig.app),
+            &rig.app.arrange_rows(),
+            &rig.app.view.folded_groups,
+            &drag.dragged,
+            scrolled,
+        )
+        .expect("over the group");
+        assert!(
+            refusal(state(&rig.app), &drag.dragged, drop).is_some(),
+            "while dragging"
+        );
+        send(&mut rig.app, Message::ReorderEnd);
+
+        assert_eq!(listed(&rig.app), "A [B C] D", "when dropped");
+        assert!(rig.app.status.as_deref().unwrap().contains("sidechain"));
+    }
 }

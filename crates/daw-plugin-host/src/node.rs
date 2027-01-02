@@ -7,7 +7,8 @@ use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 
 use daw_dsp::{
-    AudioBuffers, AudioProcessor, Event, EventBuffer, ProcessConfig, ProcessContext, TransportInfo,
+    AudioBuffers, AudioProcessor, Event, EventBuffer, ProcessConfig, ProcessContext, SideBuffer,
+    TransportInfo,
 };
 use daw_model::{DeviceCategory, NoteSupport};
 
@@ -221,7 +222,7 @@ impl PluginAudioNode {
         }
         let left = &mut buffers.left[..frames];
         let right = &mut buffers.right[..frames];
-        if !self.call_process(self.transport, left, right) {
+        if !self.call_process(self.transport, left, right, buffers.side) {
             return false;
         }
         // Without an output the block is the input, which is not the plugin's fault.
@@ -238,13 +239,20 @@ impl PluginAudioNode {
         transport: Option<TransportInfo>,
         left: &mut [f32],
         right: &mut [f32],
+        side: &[SideBuffer],
     ) -> bool {
         let Some(processor) = self.processor.as_mut() else {
             return false;
         };
         let began = now();
         self.health.0.block_began.store(began, Ordering::Relaxed);
-        let result = processor.process(transport.as_ref(), left, right, &mut self.output_events);
+        let result = processor.process(
+            transport.as_ref(),
+            left,
+            right,
+            side,
+            &mut self.output_events,
+        );
         self.health.0.block_began.store(0, Ordering::Relaxed);
         if taken_since(began) >= SLOW_BLOCK {
             self.health.0.slow.store(true, Ordering::Relaxed);
@@ -285,7 +293,7 @@ impl PluginAudioNode {
         });
         let mut left = [0.0; DRAIN_FRAMES];
         let mut right = [0.0; DRAIN_FRAMES];
-        self.call_process(transport, &mut left[..frames], &mut right[..frames]);
+        self.call_process(transport, &mut left[..frames], &mut right[..frames], &[]);
     }
 }
 

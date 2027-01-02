@@ -9,9 +9,11 @@
 //! Both run the same per-entity checks. They differ only in the [`Scope`] they hand them.
 
 mod devices;
+pub(crate) mod lost;
 mod media;
 pub(crate) mod routing;
 mod scope;
+pub(crate) mod sidechain;
 #[cfg(test)]
 mod tests;
 

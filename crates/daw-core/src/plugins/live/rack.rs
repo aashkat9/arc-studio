@@ -20,6 +20,7 @@ pub(crate) fn node_request(
     external: &ExternalDevice,
     info: &PluginInfo,
     state: Option<Arc<[u8]>>,
+    side_inputs: Vec<u32>,
 ) -> NodeRequest {
     NodeRequest {
         device: device.id,
@@ -34,8 +35,22 @@ pub(crate) fn node_request(
             .iter()
             .filter_map(|(id, param)| Some((*id, param.value?)))
             .collect(),
+        side_inputs,
         has_editor: info.has_gui,
     }
+}
+
+/// The side inputs of a device that have a source, in order. A bypassed device keeps them.
+pub(crate) fn connected_inputs(state: &ProjectState, device: DeviceId) -> Vec<u32> {
+    let mut ports: Vec<u32> = state
+        .routing
+        .sidechains
+        .iter()
+        .filter(|edge| edge.to_device == device)
+        .map(|edge| edge.port)
+        .collect();
+    ports.sort_unstable();
+    ports
 }
 
 impl LivePlugins {
@@ -214,7 +229,7 @@ impl LivePlugins {
         }
         let mut wanted = Vec::new();
         for (device, external) in devices {
-            let status = match self.request_for(device, external, states) {
+            let status = match self.request_for(state, device, external, states) {
                 Ok(request) => {
                     wanted.push(request);
                     continue;
@@ -253,6 +268,7 @@ impl LivePlugins {
     /// The request for a device's plugin, or why it gets none.
     fn request_for(
         &mut self,
+        state: &ProjectState,
         device: &DeviceInstance,
         external: &ExternalDevice,
         states: &PluginStateStore,
@@ -278,7 +294,7 @@ impl LivePlugins {
             .find(external.format, &external.plugin_id)
             .ok_or(ExternalDeviceStatus::Missing)?;
         let captured = self.captures.get(&(device.id, external.state.clone()));
-        let state = match &external.state.sha256 {
+        let saved = match &external.state.sha256 {
             _ if captured.is_some() => captured.map(Arc::clone),
             None => None,
             Some(sha256) => {
@@ -291,7 +307,8 @@ impl LivePlugins {
                 )
             }
         };
-        Ok(node_request(device, external, info, state))
+        let side_inputs = connected_inputs(state, device.id);
+        Ok(node_request(device, external, info, saved, side_inputs))
     }
 
     /// What every third-party device is doing.

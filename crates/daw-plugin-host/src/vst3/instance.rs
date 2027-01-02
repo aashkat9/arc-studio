@@ -110,6 +110,7 @@ impl Vst3Backend {
         &mut self,
         config: ProcessConfig,
         params: &[(u32, f64)],
+        side_inputs: &[u32],
     ) -> Result<Activation, PluginHostError> {
         let max_frames = u32::try_from(config.max_block_size)
             .map_err(|_| PluginHostError::Activate("the block is too long".to_owned()))?;
@@ -118,12 +119,12 @@ impl Vst3Backend {
             max_frames,
         };
 
-        let mut activation = self.activate_with(activate, params)?;
+        let mut activation = self.activate_with(activate, params, side_inputs)?;
         let mut requests = self.instance.update();
         // The latency is read before the plugin has its values, so it may have changed.
         if requests.restart {
             drop(activation.processor);
-            activation = self.activate_with(activate, params)?;
+            activation = self.activate_with(activate, params, side_inputs)?;
             requests = self.instance.update();
         }
         // A plugin that still asks goes to the rack, which limits how often it may.
@@ -148,6 +149,7 @@ impl Vst3Backend {
             receives_midi: has_bus(BusKind::Event, BusDirection::Input),
             note_support: self.note_support(),
             has_output: has_bus(BusKind::Audio, BusDirection::Output),
+            switches_inputs: true,
         })
     }
 
@@ -170,10 +172,11 @@ impl Vst3Backend {
         &mut self,
         config: ActivateConfig,
         params: &[(u32, f64)],
+        side_inputs: &[u32],
     ) -> Result<daw_vst3::Activation, PluginHostError> {
         let mut activation = self
             .instance
-            .activate(config)
+            .activate(config, side_inputs)
             .map_err(|error| PluginHostError::Activate(error.to_string()))?;
         send_values(&mut activation.processor, params);
         Ok(activation)

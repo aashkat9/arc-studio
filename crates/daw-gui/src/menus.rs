@@ -3,6 +3,7 @@
 
 use crate::dock::InsertAt;
 use crate::groups::GroupMessage;
+use crate::removal::Removal;
 use crate::track_style::parent_choice;
 use daw_core::{routing_targets, sends_from};
 use daw_model::SubTrackId;
@@ -522,7 +523,7 @@ fn rename_track(track: Option<TrackId>) -> Item {
 }
 
 fn delete_track(track: Option<TrackId>) -> Item {
-    let message = track.map(|track| Message::Edit(EditCommand::TrackRemove { track }));
+    let message = track.map(|track| Message::Remove(Removal::Track(track)));
     item("Delete Track", message)
 }
 

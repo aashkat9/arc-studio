@@ -1,7 +1,9 @@
 //! The audio buffers handed to a plugin, one per channel it declared. The first port is the
-//! main one and carries the track's stereo signal; any other gets silence and is not heard.
+//! main one and carries the track's stereo signal. Another gets the signal of its side input,
+//! or silence marked as constant.
 
 use clack_host::prelude::*;
+use daw_dsp::SideBuffer;
 
 /// The most channels one port may have.
 pub(crate) const MAX_CHANNELS_PER_PORT: u32 = 64;
@@ -9,6 +11,8 @@ pub(crate) const MAX_CHANNELS_PER_PORT: u32 = 64;
 pub(crate) struct Ports {
     buffers: Vec<Vec<Vec<f32>>>,
     ports: AudioPorts,
+    /// Whether the last block gave each port a signal.
+    fed: Vec<bool>,
 }
 
 impl Ports {
@@ -21,29 +25,38 @@ impl Ports {
         let total = buffers.iter().map(Vec::len).sum();
         Self {
             ports: AudioPorts::with_capacity(total, buffers.len()),
+            fed: vec![false; buffers.len()],
             buffers,
         }
     }
 
-    /// Fills the main port from a stereo block and silences the rest.
-    pub(crate) fn fill(&mut self, left: &[f32], right: &[f32]) {
+    /// Gives each port named in `side` that signal, the main port a stereo block otherwise,
+    /// and silences the rest.
+    pub(crate) fn fill(&mut self, left: &[f32], right: &[f32], side: &[SideBuffer]) {
         let frames = left.len();
         for (port_index, port) in self.buffers.iter_mut().enumerate() {
-            for (channel_index, channel) in port.iter_mut().enumerate() {
+            for channel in port.iter_mut() {
                 channel[..frames].fill(0.0);
-                if port_index != 0 {
-                    continue;
-                }
-                match channel_index {
-                    0 => channel[..frames].copy_from_slice(left),
-                    1 => channel[..frames].copy_from_slice(right),
-                    _ => {}
-                }
             }
-            // A mono port hears both sides.
-            if port_index == 0 && port.len() == 1 {
-                for ((sample, left), right) in port[0].iter_mut().zip(left).zip(right) {
-                    *sample = 0.5 * (left + right);
+            let source = match side.iter().find(|side| side.port as usize == port_index) {
+                Some(side) => Some((&side.left[..frames], &side.right[..frames])),
+                None => (port_index == 0).then_some((left, right)),
+            };
+            self.fed[port_index] = source.is_some();
+            let Some((left, right)) = source else {
+                continue;
+            };
+            match port.as_mut_slice() {
+                [] => {}
+                // A mono port hears both sides.
+                [mono] => {
+                    for ((sample, left), right) in mono.iter_mut().zip(left).zip(right) {
+                        *sample = 0.5 * (left + right);
+                    }
+                }
+                [first, second, ..] => {
+                    first[..frames].copy_from_slice(left);
+                    second[..frames].copy_from_slice(right);
                 }
             }
         }
@@ -58,15 +71,20 @@ impl Ports {
     }
 
     pub(crate) fn inputs(&mut self, frames: usize) -> InputAudioBuffers<'_> {
+        let ports = self.buffers.iter_mut().zip(&self.fed);
         self.ports
-            .with_input_buffers(self.buffers.iter_mut().map(|port| {
-                AudioPortBuffer {
-                    latency: 0,
-                    channels: AudioPortBufferType::f32_input_only(
-                        port.iter_mut()
-                            .map(move |channel| InputChannel::variable(&mut channel[..frames])),
-                    ),
-                }
+            .with_input_buffers(ports.map(|(port, &fed)| AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_input_only(port.iter_mut().map(
+                    move |channel| {
+                        let channel = &mut channel[..frames];
+                        if fed {
+                            InputChannel::variable(channel)
+                        } else {
+                            InputChannel::constant(channel)
+                        }
+                    },
+                )),
             }))
     }
 
@@ -105,7 +123,7 @@ mod tests {
     #[test]
     fn a_mono_port_hears_the_average() {
         let mut ports = Ports::new(&[1], 2);
-        ports.fill(&[1.0, 0.0], &[0.0, 0.5]);
+        ports.fill(&[1.0, 0.0], &[0.0, 0.5], &[]);
 
         let (left, right) = ports.main_output(2).unwrap();
 
@@ -116,9 +134,18 @@ mod tests {
     #[test]
     fn a_second_port_gets_silence() {
         let mut ports = Ports::new(&[2, 2], 1);
-        ports.fill(&[1.0], &[1.0]);
+        ports.fill(&[1.0], &[1.0], &[]);
 
         assert_eq!(ports.buffers[0], [[1.0], [1.0]]);
         assert_eq!(ports.buffers[1], [[0.0], [0.0]]);
+        let inputs = ports.inputs(1);
+        let constant: Vec<u64> = inputs
+            .as_raw_buffers()
+            .iter()
+            .map(|buffer| buffer.constant_mask)
+            .collect();
+        // clack-host 0.2.0 numbers the bits by port, not by channel, so only some are set.
+        assert_eq!(constant[0], 0);
+        assert_ne!(constant[1], 0);
     }
 }

@@ -181,3 +181,20 @@ pub fn test_plugin(plugins: &TestPlugins, plugin_id: &str) -> daw_model::DeviceK
         overlapping_notes: None,
     })
 }
+
+/// A third-party effect that no machine has, which a sidechain can go into.
+pub fn absent_plugin(category: daw_model::DeviceCategory) -> daw_model::DeviceKind {
+    daw_model::DeviceKind::External(daw_model::ExternalDevice {
+        format: PluginFormat::Clap,
+        plugin_id: "test.absent".to_owned(),
+        plugin_name: "Absent".to_owned(),
+        vendor: String::new(),
+        plugin_version: "1.0".to_owned(),
+        category,
+        bundle_hint: None,
+        state: Default::default(),
+        params: Default::default(),
+        pinned_params: Vec::new(),
+        overlapping_notes: None,
+    })
+}

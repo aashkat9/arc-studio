@@ -1,6 +1,7 @@
 use std::fmt::Display;
 use std::io::{self, Write};
 
+use daw_core::sidechain_source_name;
 use daw_model::{
     Clip, DeviceCategory, DeviceId, DeviceKind, GroupId, LayoutItem, MidiClip, PartNumber,
     Placement, ProjectState, TrackId, TrackKind,
@@ -191,6 +192,19 @@ fn print_chain(
             write!(out, " {category} container")?;
         }
         writeln!(out, "{}", flag(device.bypassed, " (bypassed)"))?;
+        for edge in &state.routing.sidechains {
+            if edge.to_device != *id {
+                continue;
+            }
+            let tap = if edge.pre_fader { "pre" } else { "post" };
+            writeln!(
+                out,
+                "{indent}  sidechain {}: {} ({}), {tap}-fader",
+                edge.port,
+                sidechain_source_name(state, edge.from),
+                edge.from,
+            )?;
+        }
         let DeviceKind::Container(container) = &device.kind else {
             continue;
         };

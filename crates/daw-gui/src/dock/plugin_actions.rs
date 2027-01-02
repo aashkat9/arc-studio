@@ -72,12 +72,31 @@ impl App {
 
     /// Scans off the UI thread. A second request while one runs does nothing.
     pub(crate) fn rescan_plugins(&mut self) -> Task<Message> {
+        self.start_scan(true)
+    }
+
+    /// Reads again, once per run of the app, the plugins an older list says too little about.
+    pub(crate) fn complete_plugin_list(&mut self) -> Task<Message> {
+        let plugins = &self.plugin_catalog.plugins;
+        // An empty list waits for the first tick that has one, and never starts a scan itself.
+        if plugins.is_empty() {
+            return Task::none();
+        }
+        self.side_inputs_looked_for = true;
+        if plugins.iter().all(|plugin| plugin.side_inputs.is_some()) {
+            return Task::none();
+        }
+        self.start_scan(false)
+    }
+
+    /// `force` reads every plugin again, the blocked ones included.
+    fn start_scan(&mut self, force: bool) -> Task<Message> {
         if self.scanning {
             return Task::none();
         }
         self.scanning = true;
-        let scan = on_thread(|| {
-            daw_core::scan_plugins(true)
+        let scan = on_thread(move || {
+            daw_core::scan_plugins(force)
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         });
@@ -183,10 +202,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use daw_model::{
-        DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice, PluginInfo,
+        DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice,
+        PluginCatalog, PluginInfo,
     };
     use tempfile::TempDir;
 
+    use crate::app::Message;
     use crate::app::tests::app_with_project;
 
     #[test]
@@ -196,6 +217,42 @@ mod tests {
         app.scanning = true;
 
         assert_eq!(app.rescan_plugins().units(), 0);
+    }
+
+    fn catalog_of(plugin: PluginInfo) -> PluginCatalog {
+        PluginCatalog {
+            plugins: vec![plugin],
+            blocked: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_list_without_side_inputs_is_completed_once() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        app.plugin_catalog = catalog_of(absent_plugin());
+
+        assert_eq!(app.complete_plugin_list().units(), 1);
+        app.plugins_scanned(Err("the scan stopped".to_owned()));
+
+        assert!(app.side_inputs_looked_for, "so the tick asks no more");
+        drop(app.update(Message::Tick));
+        assert!(!app.scanning);
+    }
+
+    #[test]
+    fn a_complete_or_empty_list_starts_no_scan() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+
+        assert_eq!(app.complete_plugin_list().units(), 0);
+        assert!(!app.side_inputs_looked_for, "a list may still arrive");
+
+        let mut plugin = absent_plugin();
+        plugin.side_inputs = Some(Vec::new());
+        app.plugin_catalog = catalog_of(plugin);
+        assert_eq!(app.complete_plugin_list().units(), 0);
+        assert!(!app.scanning);
     }
 
     #[test]

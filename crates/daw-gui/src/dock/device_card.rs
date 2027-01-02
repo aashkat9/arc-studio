@@ -17,6 +17,7 @@ use iced::{
 
 use crate::app::{App, Message, MeterKey};
 use crate::layout;
+use crate::removal::Removal;
 use crate::theme::{self, Icon};
 use crate::widgets::meter::level_meter;
 
@@ -466,7 +467,7 @@ fn effect_content<'a>(
     let remove = theme::card_icon_button(
         Icon::X,
         theme::flat_button(false),
-        Some(Message::Edit(EditCommand::DeviceRemove { device: id })),
+        Some(Message::Remove(Removal::Devices(vec![id]))),
     );
     let content = row![
         power_button(device, background),
@@ -514,9 +515,7 @@ pub(super) fn frame_header<'a>(
         theme::card_icon_button(
             Icon::X,
             theme::flat_button(false),
-            Some(Message::Edit(EditCommand::DeviceRemove {
-                device: device.id,
-            })),
+            Some(Message::Remove(Removal::Devices(vec![device.id]))),
         )
     });
     let content = row![

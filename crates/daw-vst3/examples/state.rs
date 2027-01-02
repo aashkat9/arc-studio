@@ -82,7 +82,7 @@ fn check(bundle: &Path, out: &Path) -> Result<usize, Box<dyn Error>> {
 
     let mut first = create(module, class)?;
     let params = first.params();
-    let mut processor = first.activate(CONFIG)?.processor;
+    let mut processor = first.activate(CONFIG, &[])?.processor;
     for param in params
         .iter()
         .filter(|param| param.automatable && !param.read_only && !param.bypass)
@@ -97,7 +97,12 @@ fn check(bundle: &Path, out: &Path) -> Result<usize, Box<dyn Error>> {
         scope
             .spawn(|| {
                 let (mut left, mut right) = ([0.0; 512], [0.0; 512]);
-                processor.process(&Transport::default(), &mut left, &mut right)
+                processor.process(
+                    &Transport::default(),
+                    &mut left,
+                    &mut right,
+                    std::iter::empty(),
+                )
             })
             .join()
     })

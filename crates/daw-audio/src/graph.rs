@@ -19,7 +19,9 @@ use crate::engine::HeldNotes;
 pub(crate) use self::delay::DelayLine;
 use self::midi::MidiPlayer;
 pub(crate) use self::midi::MidiSchedule;
-pub(crate) use self::node::{ChainEntry, ClipRegion, Node, NodeKey, NodeOwner, Output, RowGain};
+pub(crate) use self::node::{
+    ChainEntry, ClipRegion, Node, NodeInput, NodeKey, NodeOwner, Output, PieceStart, RowGain,
+};
 pub(crate) use self::pool::{PoolSlot, ProcessorPool};
 pub(crate) use self::render::InputBlock;
 pub(crate) use self::schedule::Schedule;
@@ -71,7 +73,7 @@ impl Graph {
             .schedule
             .nodes
             .iter()
-            .filter(|node| node.audible)
+            .filter(|node| node.heard)
             .flat_map(|node| node.chain.iter().map(move |entry| (node, entry)))
             .filter_map(|(node, entry)| {
                 let processor = self.pool.slots.get(entry.slot)?.processor.as_ref()?;

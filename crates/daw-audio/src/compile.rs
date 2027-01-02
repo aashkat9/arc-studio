@@ -17,11 +17,11 @@ use daw_model::{DeviceId, ProjectState, StockDevice, TrackId};
 
 pub(crate) use self::mirror::{Mirror, PluginValues, Plugins, PoolDevice};
 use self::mirror::{note_mode, stored_values};
-use self::mix::{build_nodes, set_audibility, set_faders, set_inputs};
+use self::mix::{build_nodes, set_audibility, set_faders, set_inputs, set_runs};
 use self::pdc::plan_delays;
-use self::pieces::split_into_pieces;
+use self::pieces::{sort_pieces, split_into_pieces};
 use self::regions::set_regions;
-use self::routing::{EdgeSpec, collect_edges, processing_order};
+use self::routing::{collect_edges, processing_order, side_edges};
 use self::slots::{assign_slots, build_packet, grown_pool_size};
 use crate::error::EngineError;
 use crate::graph::{DelayLine, Graph, NodeOwner, Output, ProcessorPool, Schedule, SwapPacket};
@@ -147,7 +147,11 @@ pub(crate) fn plan_swap(
     make_processor: &mut ProcessorFactory<'_>,
 ) -> Result<Planned, EngineError> {
     let channels = processing_order(state)?;
-    let pieces = split_into_pieces(state, &channels, plugins)?;
+    let mut pieces = split_into_pieces(state, &channels, plugins)?;
+    let mut edges = std::mem::take(&mut pieces.edges);
+    edges.extend(collect_edges(state, &channels, &pieces)?);
+    edges.extend(side_edges(state, &pieces));
+    let (pieces, edges) = sort_pieces(pieces, edges)?;
 
     let mut slots = assign_slots(
         mirror,
@@ -171,13 +175,12 @@ pub(crate) fn plan_swap(
             latencies.sum()
         })
         .collect();
-    let track_edges = collect_edges(state, &channels, &pieces)?;
-    let edges: Vec<&EdgeSpec> = pieces.edges.iter().chain(&track_edges).collect();
     let edge_pairs: Vec<(usize, usize)> = edges.iter().map(|e| (e.from, e.to)).collect();
     let plan = plan_delays(&piece_latency, &edge_pairs)?;
 
     let (mut nodes, layout, meter_count) = build_nodes(
         &pieces,
+        &edges,
         &next_mirror,
         &plan.in_latency,
         config.max_block_size,
@@ -186,6 +189,8 @@ pub(crate) fn plan_swap(
     for (edge, delay) in edges.iter().zip(&plan.edge_delay) {
         nodes[edge.from].outputs.push(Output {
             to: edge.to,
+            input: edge.input,
+            carries: true,
             gain: edge.gain,
             pre_fader: edge.pre_fader,
             delay: DelayLine::new(*delay),
@@ -203,6 +208,7 @@ pub(crate) fn plan_swap(
     )?;
     set_faders(state, &pieces, &mut nodes);
     set_audibility(state, &channels, &pieces, &mut nodes);
+    set_runs(state, &pieces, &mut nodes);
 
     let meters = Arc::new(MeterBank::new(meter_count));
     let latency_samples = u64::from(plan.out_latency[pieces.last[&NodeOwner::Master]]);

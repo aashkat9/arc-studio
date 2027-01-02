@@ -10,7 +10,12 @@ use daw_vst3_test_plugin as plugin;
 fn gain_of(processor: &mut Vst3Processor) -> f32 {
     let (mut left, mut right) = ([0.5; 64], [0.5; 64]);
     processor
-        .process(&Transport::default(), &mut left, &mut right)
+        .process(
+            &Transport::default(),
+            &mut left,
+            &mut right,
+            std::iter::empty(),
+        )
         .unwrap();
     left[63]
 }
@@ -18,7 +23,7 @@ fn gain_of(processor: &mut Vst3Processor) -> f32 {
 /// A preset of `class` with its Gain at 0.25.
 fn quiet_preset(bundle: &mut Bundle, class: &str) -> Vec<u8> {
     let mut instance = bundle.instance(class);
-    let mut processor = instance.activate(CONFIG).unwrap().processor;
+    let mut processor = instance.activate(CONFIG, &[]).unwrap().processor;
     assert!(processor.set_param(0, 0, 0.25));
     gain_of(&mut processor);
     let preset = instance.save_state().unwrap().unwrap();
@@ -36,7 +41,7 @@ fn a_state_survives_a_save_and_load() {
 
     instance.load_state(&preset, StateSource::Project).unwrap();
 
-    let mut processor = instance.activate(CONFIG).unwrap().processor;
+    let mut processor = instance.activate(CONFIG, &[]).unwrap().processor;
     assert_eq!(gain_of(&mut processor), 0.25);
     assert_eq!(instance.param_values()[0], (0, 0.25));
 }
@@ -60,7 +65,7 @@ fn state_is_loaded_in_order() {
     let mut bundle = Bundle::new();
     let preset = quiet_preset(&mut bundle, plugin::GAIN);
     let mut instance = bundle.instance(plugin::GAIN);
-    drop(instance.activate(CONFIG).unwrap());
+    drop(instance.activate(CONFIG, &[]).unwrap());
     let _ = bundle.probe.take_calls();
 
     instance.load_state(&preset, StateSource::Project).unwrap();
@@ -137,7 +142,7 @@ fn a_preset_of_another_class_is_refused() {
 fn state_is_saved_while_audio_runs() {
     let mut bundle = Bundle::new();
     let mut instance = bundle.instance(plugin::GAIN);
-    let mut processor = instance.activate(CONFIG).unwrap().processor;
+    let mut processor = instance.activate(CONFIG, &[]).unwrap().processor;
     gain_of(&mut processor);
 
     assert!(instance.save_state().unwrap().is_some());
@@ -157,7 +162,7 @@ fn loading_needs_the_processor_back() {
     let mut bundle = Bundle::new();
     let preset = quiet_preset(&mut bundle, plugin::GAIN);
     let mut instance = bundle.instance(plugin::GAIN);
-    let processor = instance.activate(CONFIG).unwrap().processor;
+    let processor = instance.activate(CONFIG, &[]).unwrap().processor;
     let _ = bundle.probe.take_calls();
 
     let result = instance.load_state(&preset, StateSource::Project);

@@ -1712,3 +1712,213 @@ fn spread_gives_overlapping_clips_their_own_rows() {
     let unknown = failure_text(&project_file, &["sub-track", "spread", "999"]);
     assert!(unknown.contains("track 999"), "{unknown}");
 }
+
+/// A project with a third-party effect on a track called Bass, which a sidechain can go into.
+/// The test gain has no side input, so every sidechain also warns about that.
+struct Sidechains {
+    setup: PluginSetup,
+    project: PathBuf,
+    effect: String,
+}
+
+impl Sidechains {
+    fn new() -> Self {
+        let setup = PluginSetup::new();
+        setup.ok(&["scan"]);
+        let project = setup.dir.path().join("sidechains.arc");
+        let mut this = Self {
+            setup,
+            project,
+            effect: String::new(),
+        };
+        this.ok(&["new"]);
+        let bass = this.ok(&["track", "add", "--name", "Bass"]);
+        this.effect = this.ok(&["device", "insert", &bass, "--clap", GAIN_ID]);
+        this
+    }
+
+    fn output(&self, args: &[&str]) -> Output {
+        self.setup.project_run("state", &self.project, args)
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.output(args);
+        assert!(
+            output.status.success(),
+            "CLI {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn track(&self, name: &str) -> String {
+        self.ok(&["track", "add", "--name", name])
+    }
+
+    /// A new track with a gain wrapped in a container, and the container's only chain.
+    fn container(&self) -> (String, String) {
+        let track = self.track("Layered");
+        let gain = self.ok(&["device", "insert", &track, "gain"]);
+        let container = self.ok(&["container", "wrap", &gain]);
+        let state = inspect_json(&self.project);
+        let chain = state["devices"][&container]["kind"]["container"]["chains"][0]
+            .as_u64()
+            .unwrap();
+        (container, chain.to_string())
+    }
+}
+
+#[test]
+fn a_sidechain_is_set_shown_and_removed() {
+    let project = Sidechains::new();
+    let effect = project.effect.clone();
+    let kick = project.track("Kick");
+    let snare = project.track("Snare");
+    let group = project.ok(&["group", "add", &snare, "--name", "Drums"]);
+    let (_, chain) = project.container();
+
+    let set = project.output(&["sidechain", "set", &effect, &kick]);
+    assert!(set.status.success(), "{set:?}");
+    let warning = String::from_utf8_lossy(&set.stderr).into_owned();
+    assert!(
+        warning.contains("warning: Test Gain has no input 1"),
+        "{warning}"
+    );
+    let group_source = format!("group:{group}");
+    project.ok(&[
+        "sidechain",
+        "set",
+        &effect,
+        &group_source,
+        "--port",
+        "2",
+        "--post-fader",
+    ]);
+
+    let text = project.ok(&["inspect"]);
+    let from_kick = format!("sidechain 1: Kick (track {kick}), pre-fader");
+    let from_group = format!("sidechain 2: Drums (group {group}), post-fader");
+    assert!(text.contains(&from_kick), "{text}");
+    assert!(text.contains(&from_group), "{text}");
+    let sidechains = &inspect_json(&project.project)["routing"]["sidechains"];
+    assert_eq!(sidechains[0]["to_device"].to_string(), effect);
+    assert_eq!(sidechains[1]["port"], 2);
+    assert_eq!(sidechains[1]["pre_fader"], false);
+
+    // Setting the same input again replaces its source.
+    let chain_source = format!("chain:{chain}");
+    project.ok(&["sidechain", "set", &effect, &chain_source]);
+    let text = project.ok(&["inspect"]);
+    assert!(
+        text.contains(&format!("(chain {chain}), pre-fader")),
+        "{text}"
+    );
+
+    project.ok(&["sidechain", "remove", &effect]);
+    project.ok(&["sidechain", "remove", &effect, "--port", "2"]);
+    assert!(!project.ok(&["inspect"]).contains("sidechain"));
+}
+
+#[test]
+fn removing_what_others_use_needs_force() {
+    let project = Sidechains::new();
+    let kick = project.track("Kick");
+    let snare = project.track("Snare");
+    let group = project.ok(&["group", "add", &snare, "--name", "Drums"]);
+    let (removed, removed_chain) = project.container();
+    let (unwrapped, unwrapped_chain) = project.container();
+    let (paired, paired_chain) = project.container();
+    project.ok(&["chain", "add", &paired]);
+
+    let cases = [
+        (vec!["track", "remove", &kick], kick.clone()),
+        (vec!["group", "remove", &group], format!("group:{group}")),
+        (
+            vec!["device", "remove", &removed],
+            format!("chain:{removed_chain}"),
+        ),
+        (
+            vec!["container", "unwrap", &unwrapped],
+            format!("chain:{unwrapped_chain}"),
+        ),
+        (
+            vec!["chain", "remove", &paired_chain],
+            format!("chain:{paired_chain}"),
+        ),
+    ];
+    for (mut command, source) in cases {
+        project.ok(&["sidechain", "set", &project.effect, &source]);
+        let before = fs::read(&project.project).unwrap();
+
+        let refused = project.output(&command);
+
+        assert!(!refused.status.success(), "{command:?}");
+        let text = String::from_utf8_lossy(&refused.stderr).into_owned();
+        for line in [
+            "other parts of the project use it, so nothing was changed:",
+            "\n  Test Gain on Bass loses its sidechain",
+            "run it again with --force to go ahead",
+        ] {
+            assert!(text.contains(line), "{command:?}: {text}");
+        }
+        assert_eq!(fs::read(&project.project).unwrap(), before, "{command:?}");
+
+        command.push("--force");
+        project.ok(&command);
+        assert!(
+            !project.ok(&["inspect"]).contains("sidechain"),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn a_batch_that_loses_connections_needs_force() {
+    let project = Sidechains::new();
+    let effect: u64 = project.effect.parse().unwrap();
+    let connect = write_script(
+        &project.setup.dir,
+        &serde_json::json!([
+            {"cmd": "track_add", "name": "Kick", "bind": "$kick"},
+            {"cmd": "routing_set_sidechain", "to_device": effect, "port": 1,
+             "from": {"track": "$kick"}},
+        ]),
+    );
+    let bound = project.ok(&["batch", &connect]);
+    let kick: u64 = bound.split_once('=').unwrap().1.parse().unwrap();
+
+    let remove = write_script(
+        &project.setup.dir,
+        &serde_json::json!([{"cmd": "track_remove", "track": kick}]),
+    );
+    let before = fs::read(&project.project).unwrap();
+    let refused = project.output(&["batch", &remove]);
+    assert!(!refused.status.success());
+    let text = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(text.contains("loses its sidechain"), "{text}");
+    assert_eq!(fs::read(&project.project).unwrap(), before);
+
+    // A script that gives the input another source first loses nothing.
+    let moved = write_script(
+        &project.setup.dir,
+        &serde_json::json!([
+            {"cmd": "track_add", "name": "Snare", "bind": "$snare"},
+            {"cmd": "routing_set_sidechain", "to_device": effect, "port": 1,
+             "from": {"track": "$snare"}},
+            {"cmd": "track_remove", "track": kick},
+        ]),
+    );
+    project.ok(&["batch", &moved]);
+
+    let snare = project.ok(&["inspect"]);
+    assert!(snare.contains("sidechain 1: Snare"), "{snare}");
+    let track = inspect_json(&project.project)["routing"]["sidechains"][0]["from"]["track"]
+        .as_u64()
+        .unwrap();
+    let remove = write_script(
+        &project.setup.dir,
+        &serde_json::json!([{"cmd": "track_remove", "track": track}]),
+    );
+    project.ok(&["batch", &remove, "--force"]);
+    assert!(!project.ok(&["inspect"]).contains("sidechain"));
+}

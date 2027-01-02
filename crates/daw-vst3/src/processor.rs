@@ -272,17 +272,20 @@ impl Vst3Processor {
             || !self.edits.is_empty(&self.shared)
     }
 
-    /// Processes the block in place, starting the plugin first if needed.
+    /// Processes the block in place, starting the plugin first if needed. `side` gives the
+    /// signal of side inputs by bus index, each as long as the block; one the activation did
+    /// not name is ignored.
     ///
     /// # Errors
     ///
     /// Returns an error when the block is not processed; `left` and `right` are then
     /// unchanged. What was queued is not sent again if the plugin failed with it.
-    pub fn process(
+    pub fn process<'a>(
         &mut self,
         transport: &Transport,
         left: &mut [f32],
         right: &mut [f32],
+        side: impl Iterator<Item = (u32, &'a [f32], &'a [f32])>,
     ) -> Result<(), ProcessError> {
         let frames = left.len();
         if right.len() != frames || frames > self.max_frames {
@@ -296,7 +299,7 @@ impl Vst3Processor {
         self.start()?;
         // `frames` is at most `max_frames`, which came from an `i32`.
         self.limit_offsets(frames as i32 - 1);
-        self.buffers.fill(left, right);
+        self.buffers.fill(left, right, side);
         self.call(frames as i32)?;
         self.buffers.copy_output(left, right);
         Ok(())

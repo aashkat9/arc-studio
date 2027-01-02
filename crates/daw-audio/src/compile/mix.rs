@@ -2,11 +2,13 @@
 
 use std::collections::BTreeSet;
 
+use daw_dsp::SideBuffer;
 use daw_model::{MixerChannel, ProjectState, StockDevice, TrackId};
 
 use super::mirror::Mirror;
 use super::pieces::Pieces;
-use crate::graph::{ChainEntry, Node, NodeOwner};
+use super::routing::EdgeSpec;
+use crate::graph::{ChainEntry, Node, NodeInput, NodeOwner, PieceStart};
 use crate::meter::MeterLayout;
 
 /// One node per piece, with the meter layout and the number of meters it needs. The last piece
@@ -14,6 +16,7 @@ use crate::meter::MeterLayout;
 /// container's.
 pub(super) fn build_nodes(
     pieces: &Pieces,
+    edges: &[EdgeSpec],
     mirror: &Mirror,
     in_latency: &[u32],
     max_block_size: usize,
@@ -26,11 +29,14 @@ pub(super) fn build_nodes(
     };
     let mut nodes = Vec::with_capacity(pieces.list.len());
     for (index, piece) in pieces.list.iter().enumerate() {
-        let input_meter = piece.key.after.map(|container| {
-            let meter = next_meter();
-            layout.devices.insert(container, meter);
-            meter
-        });
+        let input_meter = match piece.key.start {
+            PieceStart::After(container) => {
+                let meter = next_meter();
+                layout.devices.insert(container, meter);
+                Some(meter)
+            }
+            PieceStart::Owner | PieceStart::At(_) => None,
+        };
         let mut entries = Vec::with_capacity(piece.devices.len());
         let mut input_latency = u64::from(in_latency[index]);
         for device_id in &piece.devices {
@@ -42,6 +48,7 @@ pub(super) fn build_nodes(
                 meter,
                 input_latency,
                 one_shot: matches!(device.device.stock(), Some(StockDevice::DrumKit(_))),
+                takes_side: piece.key.start == PieceStart::At(*device_id),
             });
             input_latency += u64::from(device.latency);
         }
@@ -50,6 +57,22 @@ pub(super) fn build_nodes(
             node.track = Some(track);
         }
         node.input_meter = input_meter;
+        let ports: BTreeSet<u32> = edges
+            .iter()
+            .filter(|edge| edge.to == index)
+            .filter_map(|edge| match edge.input {
+                NodeInput::Side(port) => Some(port),
+                NodeInput::Main => None,
+            })
+            .collect();
+        node.side = ports
+            .into_iter()
+            .map(|port| SideBuffer {
+                port,
+                left: vec![0.0; max_block_size],
+                right: vec![0.0; max_block_size],
+            })
+            .collect();
         if pieces.last[&piece.key.owner] == index {
             let meter = next_meter();
             node.meter = Some(meter);
@@ -158,6 +181,44 @@ pub(super) fn set_audibility(
         let soloed_out = piece
             .channel
             .is_some_and(|channel| any_solo && !reached.contains(&channel));
-        node.audible = !muted && !soloed_out && piece.chains_play;
+        node.heard = !muted && !soloed_out && piece.chains_play;
+    }
+}
+
+/// Decides which nodes run although they are not heard, and which connections carry, once the
+/// outputs are in place. Every connection points forward, so one pass from the last node to the
+/// first is enough.
+///
+/// A node that is heard feeds everything it is connected to, even into something muted, so
+/// that unmuting does not play old sound from a delay line. One that is not heard only feeds
+/// what a side input needs, and for that a muted fader still counts: its own, and those further
+/// back.
+pub(super) fn set_runs(state: &ProjectState, pieces: &Pieces, nodes: &mut [Node]) {
+    for index in (0..nodes.len()).rev() {
+        let owner = nodes[index].key.owner;
+        // Only the last piece of an owner has its fader.
+        let muted = pieces.last[&owner] == index
+            && match owner {
+                NodeOwner::Track(id) => state.tracks[&id].mute,
+                NodeOwner::Group(id) => state.groups[&id].mute,
+                NodeOwner::Chain(id) => state.chains[&id].mute,
+                NodeOwner::Master => false,
+            };
+        let (before, after) = nodes.split_at_mut(index + 1);
+        let node = &mut before[index];
+        let mut needed_by_any = false;
+        for output in &mut node.outputs {
+            let to = &after[output.to - index - 1];
+            let needed = match output.input {
+                NodeInput::Side(_) => {
+                    let listens = to.chain.iter().any(|entry| entry.takes_side);
+                    to.runs && listens && (output.pre_fader || !muted)
+                }
+                NodeInput::Main => to.runs && !to.heard && !muted,
+            };
+            output.carries = node.heard || needed;
+            needed_by_any |= needed;
+        }
+        node.runs = node.heard || needed_by_any;
     }
 }

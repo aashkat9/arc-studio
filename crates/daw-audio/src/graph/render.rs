@@ -5,7 +5,7 @@ use daw_model::{TickRange, bar_beat_sixteenth, bar_start, sample_to_tick};
 
 use super::Graph;
 use super::midi::BlockSpan;
-use super::node::Node;
+use super::node::{Node, NodeInput};
 use super::pool::{PoolSlot, ProcessorPool};
 use super::schedule::Schedule;
 use crate::denormals::without_denormals;
@@ -152,6 +152,10 @@ fn process_block(
     for node in nodes.iter_mut() {
         node.left[..frames].fill(0.0);
         node.right[..frames].fill(0.0);
+        for side in &mut node.side {
+            side.left[..frames].fill(0.0);
+            side.right[..frames].fill(0.0);
+        }
     }
     for node_index in 0..nodes.len() {
         process_node(
@@ -208,7 +212,7 @@ fn process_node(
 ) {
     let (processed, downstream) = nodes.split_at_mut(index + 1);
     let node = &mut processed[index];
-    if !node.audible {
+    if !node.runs {
         node.snap_rows();
         return;
     }
@@ -229,7 +233,8 @@ fn process_node(
     run_chain(node, pool, meters, block, clips_play);
     send_outputs(node, downstream, index, block.frames, true);
     apply_fader(node, block.frames);
-    if let Some(meter) = node.meter {
+    // A meter shows what is heard.
+    if let Some(meter) = node.meter.filter(|_| node.heard) {
         record_level(meters, meter, node, block);
     }
     send_outputs(node, downstream, index, block.frames, false);
@@ -358,7 +363,13 @@ fn run_chain(
             events_in: events,
             events_out,
         };
+        let side = if entry.takes_side {
+            node.side.as_slice()
+        } else {
+            &[]
+        };
         let mut buffers = AudioBuffers {
+            side,
             left: &mut node.left[..block.frames],
             right: &mut node.right[..block.frames],
         };
@@ -407,15 +418,25 @@ fn send_outputs(
     frames: usize,
     pre_fader: bool,
 ) {
-    for output in node.outputs.iter_mut().filter(|o| o.pre_fader == pre_fader) {
+    let outputs = node.outputs.iter_mut();
+    for output in outputs.filter(|o| o.carries && o.pre_fader == pre_fader) {
         let destination = &mut downstream[output.to - node_index - 1];
+        let (to_left, to_right) = match output.input {
+            NodeInput::Main => (&mut destination.left, &mut destination.right),
+            NodeInput::Side(port) => {
+                let Some(side) = destination.side.iter_mut().find(|side| side.port == port) else {
+                    continue;
+                };
+                (&mut side.left, &mut side.right)
+            }
+        };
         for frame in 0..frames {
             let (left, right) = output.delay.exchange(
                 node.left[frame] * output.gain,
                 node.right[frame] * output.gain,
             );
-            destination.left[frame] += left;
-            destination.right[frame] += right;
+            to_left[frame] += left;
+            to_right[frame] += right;
         }
     }
 }

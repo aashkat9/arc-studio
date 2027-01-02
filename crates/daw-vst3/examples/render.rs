@@ -72,10 +72,13 @@ fn render(bundle: &Path, out: &Path) -> Result<f32, Box<dyn Error>> {
         tail,
         mut processor,
         ..
-    } = instance.activate(ActivateConfig {
-        sample_rate: f64::from(SAMPLE_RATE),
-        max_frames: FRAMES as u32,
-    })?;
+    } = instance.activate(
+        ActivateConfig {
+            sample_rate: f64::from(SAMPLE_RATE),
+            max_frames: FRAMES as u32,
+        },
+        &[],
+    )?;
     let tail_frames = match tail {
         Tail::None => 0,
         Tail::Samples(samples) => MAX_TAIL_FRAMES.min(samples as usize),
@@ -159,7 +162,7 @@ fn play(
             bar_start: (quarters / 4.0).floor() * 4.0,
             ..Transport::default()
         };
-        processor.process(&transport, left, right)?;
+        processor.process(&transport, left, right, std::iter::empty())?;
     }
     Ok((left, right))
 }

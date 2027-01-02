@@ -1,14 +1,16 @@
 //! Edits to tracks, their mixer and their sends.
 
 use super::clamp;
-use super::device::forget_device;
+use super::container::chain_entry;
+use super::device::{device_mut, forget_device};
 use super::group::group_mut;
 use super::track_mut;
 use crate::error::{CoreError, EntityKind};
 use crate::integrity::routing::can_join_group;
+use crate::integrity::sidechain::{device_place_name, sidechain_source_name, sidechain_sources};
 use daw_model::{
-    GAIN_DB_RANGE, GroupId, LayoutItem, MixerChannel, OutputTarget, PAN_RANGE, PlacementId,
-    ProjectState, SendEdge, Track, TrackId,
+    DeviceId, DeviceKind, GAIN_DB_RANGE, GroupId, LayoutItem, MixerChannel, OutputTarget,
+    PAN_RANGE, PlacementId, ProjectState, SendEdge, SidechainEdge, SidechainSource, Track, TrackId,
 };
 
 /// Changes the values that are given and leaves the rest.
@@ -86,7 +88,10 @@ pub(super) fn remove_track(state: &mut ProjectState, id: TrackId) -> Result<(), 
         .routing
         .sends
         .retain(|send| send.from != MixerChannel::Track(id) && send.to_bus != id);
-    state.routing.sidechains.retain(|tap| tap.from_track != id);
+    state
+        .routing
+        .sidechains
+        .retain(|tap| tap.from != SidechainSource::Track(id));
     for device in removed.device_chain {
         forget_device(state, device);
     }
@@ -198,6 +203,68 @@ pub(super) fn set_send(
     }
     if let Some(value) = pre_fader {
         send.pre_fader = value;
+    }
+    Ok(())
+}
+
+/// Connects a side input, in the place of what it had, so that the list keeps its order.
+pub(super) fn set_sidechain(
+    state: &mut ProjectState,
+    to_device: DeviceId,
+    port: u32,
+    from: SidechainSource,
+    pre_fader: bool,
+) -> Result<(), CoreError> {
+    match from {
+        SidechainSource::Track(track) => {
+            track_mut(state, track)?;
+        }
+        SidechainSource::Group(group) => {
+            group_mut(state, group)?;
+        }
+        SidechainSource::Chain(chain) => {
+            chain_entry(state, chain)?;
+        }
+    }
+    if !matches!(device_mut(state, to_device)?.kind, DeviceKind::External(_)) {
+        return Err(CoreError::NotAPlugin(to_device.get()));
+    }
+    if !sidechain_sources(state, to_device).contains(&from) {
+        return Err(CoreError::SidechainSourceLoop {
+            source_name: sidechain_source_name(state, from),
+            device: state.devices[&to_device].name.clone(),
+            place: device_place_name(state, to_device),
+        });
+    }
+    let edge = SidechainEdge {
+        from,
+        pre_fader,
+        to_device,
+        port,
+    };
+    let sidechains = &mut state.routing.sidechains;
+    match sidechains
+        .iter_mut()
+        .find(|tap| tap.to_device == to_device && tap.port == port)
+    {
+        Some(existing) => *existing = edge,
+        None => sidechains.push(edge),
+    }
+    Ok(())
+}
+
+pub(super) fn remove_sidechain(
+    state: &mut ProjectState,
+    to_device: DeviceId,
+    port: u32,
+) -> Result<(), CoreError> {
+    let before = state.routing.sidechains.len();
+    state
+        .routing
+        .sidechains
+        .retain(|tap| !(tap.to_device == to_device && tap.port == port));
+    if state.routing.sidechains.len() == before {
+        return Err(CoreError::not_found(EntityKind::Sidechain, port.into()));
     }
     Ok(())
 }

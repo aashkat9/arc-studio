@@ -10,7 +10,7 @@ use daw_core::{ProcessKind, RenderOptions, RenderReport, Session, render_mixdown
 use daw_model::{
     ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice,
     ExternalParam, GroupId, OutputTarget, PartNumber, PluginCatalog, PluginInfo, PluginParamInfo,
-    PluginRole, PluginStateRef, Tick, TrackId, TrackKind,
+    PluginRole, PluginStateRef, SidechainSource, Tick, TrackId, TrackKind,
 };
 use daw_test_plugins::{CLAP, Fault, TestPlugins, VST3, both_formats};
 use tempfile::TempDir;
@@ -45,6 +45,10 @@ fn setup(plugins: &'static TestPlugins, fault: Option<Fault>) -> Setup {
 impl Setup {
     fn created(&mut self, command: EditCommand) -> u64 {
         self.session.apply(command).unwrap().created.unwrap()
+    }
+
+    fn created_none(&mut self, command: EditCommand) {
+        self.session.apply(command).unwrap();
     }
 
     fn add_track(&mut self, kind: TrackKind) -> TrackId {
@@ -99,6 +103,7 @@ impl Setup {
             bridged: false,
             audio_inputs: Vec::new(),
             audio_outputs: vec![2],
+            side_inputs: Some(Vec::new()),
             receives_midi: false,
             has_gui: false,
             params: Vec::new(),
@@ -114,10 +119,14 @@ impl Setup {
 
     /// The report and the left channel.
     fn render(&self) -> (RenderReport, Vec<f32>) {
+        self.render_with(self.catalog())
+    }
+
+    fn render_with(&self, catalog: PluginCatalog) -> (RenderReport, Vec<f32>) {
         let out = self.dir.path().join("out.wav");
         let options = RenderOptions {
             states: self.session.plugin_states(),
-            catalog: Some(self.catalog()),
+            catalog: Some(catalog),
             ..RenderOptions::default()
         };
         let report = render_mixdown_cancellable(
@@ -443,7 +452,50 @@ fn a_plugin_on_a_group_is_exported(plugins: &'static TestPlugins) {
     assert!(close(left[CLICK_FRAME], expected), "{}", left[CLICK_FRAME]);
 }
 
+fn a_rendered_side_signal_is_the_source(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let (stem, side_id) = plugins.side_input(2);
+    // The CLAP "Side Input" is in a bundle of its own name.
+    let side_dir = setup.dir.path().join("side");
+    std::fs::create_dir(&side_dir).unwrap();
+    let side_bundle = plugins.install(&side_dir, stem).unwrap();
+    let kick = setup.add_click_track();
+    let (_, source) = setup.render();
+
+    let bass = setup.add_track(TrackKind::default());
+    let delay = (plugins.latency_param(), plugins.latency_value(64));
+    let device = setup.add_plugin(bass, side_id, &[delay]);
+    setup.created_none(EditCommand::RoutingSetSidechain {
+        to_device: device,
+        port: 1,
+        from: SidechainSource::Track(kick),
+        pre_fader: true,
+    });
+    setup.created_none(EditCommand::TrackSetMixer {
+        track: kick,
+        gain_db: None,
+        pan: None,
+        mute: Some(true),
+        solo: None,
+    });
+    let mut catalog = setup.catalog();
+    let mut side = catalog.plugins[0].clone();
+    side.id = side_id.to_owned();
+    side.bundle_path = side_bundle;
+    catalog.plugins.push(side);
+
+    let (report, bounced) = setup.render_with(catalog);
+
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(source.iter().any(|&sample| sample != 0.0));
+    // The plugin's delay is made up for, so the bounce lines up with the source.
+    let frames = source.len().min(bounced.len());
+    assert_eq!(bounced[..frames], source[..frames]);
+    assert!(bounced[frames..].iter().all(|&sample| sample == 0.0));
+}
+
 both_formats!(
+    a_rendered_side_signal_is_the_source,
     a_plugin_on_a_group_is_exported,
     a_plugin_in_a_bypassed_container_is_not_loaded,
     a_delayed_plugin_track_stays_aligned,

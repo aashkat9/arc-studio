@@ -49,6 +49,7 @@ fn request(bundle: &Path, plugin_id: &str) -> NodeRequest {
         state: None,
         origin: PluginStateRef::default(),
         params: Vec::new(),
+        side_inputs: Vec::new(),
         has_editor: false,
     }
 }
@@ -242,6 +243,7 @@ fn block(node: &mut PluginAudioNode) {
     node.process(
         &mut context,
         &mut AudioBuffers {
+            side: &[],
             left: &mut left,
             right: &mut right,
         },

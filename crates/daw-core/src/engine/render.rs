@@ -13,7 +13,7 @@ use daw_model::{
 };
 
 use crate::engine::stream_config;
-use crate::plugins::live::node_request;
+use crate::plugins::live::{connected_inputs, node_request};
 use crate::project::file::ProjectFile;
 use crate::{CoreError, plugin_catalog};
 
@@ -262,7 +262,8 @@ fn load_plugins(
                 },
             },
         };
-        let request = node_request(device, external, info, state_bytes);
+        let side_inputs = connected_inputs(state, device.id);
+        let request = node_request(device, external, info, state_bytes, side_inputs);
         let host = PluginHost::global();
         match host.create_recorded(request, config, options.blame.as_deref(), deadline) {
             Ok((node, health)) => {

@@ -12,7 +12,7 @@ fn the_classes_of_a_bundle_are_listed() {
 
     let classes = bundle.module().classes();
 
-    assert_eq!(classes.len(), 45, "controllers are not listed");
+    assert_eq!(classes.len(), 48, "controllers are not listed");
     let gain = &classes[0];
     assert_eq!(gain.id, id(plugin::GAIN));
     assert_eq!(gain.name, "Test Gain");
@@ -222,7 +222,7 @@ fn activation_follows_the_diagram() {
     let mut bundle = Bundle::new();
     let mut gain = bundle.instance(plugin::GAIN);
 
-    let activation = gain.activate(CONFIG).unwrap();
+    let activation = gain.activate(CONFIG, &[]).unwrap();
 
     assert_eq!(activation.latency, 64);
     assert_eq!(activation.tail, Tail::Samples(4800));
@@ -246,7 +246,7 @@ fn buses_are_activated_after_the_arrangement() {
     let mut bundle = Bundle::new();
     bundle
         .instance(plugin::RESETS_BUSES)
-        .activate(CONFIG)
+        .activate(CONFIG, &[])
         .unwrap();
 }
 
@@ -255,7 +255,7 @@ fn a_main_bus_without_the_default_flag_is_activated() {
     let mut bundle = Bundle::new();
     bundle
         .instance(plugin::QUIET_BUSES)
-        .activate(CONFIG)
+        .activate(CONFIG, &[])
         .unwrap();
 }
 
@@ -264,7 +264,7 @@ fn a_mono_plugin_stays_mono() {
     let mut bundle = Bundle::new();
     let mut mono = bundle.instance(plugin::MONO);
 
-    mono.activate(CONFIG).unwrap();
+    mono.activate(CONFIG, &[]).unwrap();
 
     assert!(mono.buses().iter().all(|bus| bus.channels == 1));
 }
@@ -274,7 +274,7 @@ fn a_refused_activation_still_closes_in_order() {
     let mut bundle = Bundle::new();
     let mut instance = bundle.instance(plugin::REFUSES_ACTIVE);
 
-    let error = instance.activate(CONFIG).unwrap_err();
+    let error = instance.activate(CONFIG, &[]).unwrap_err();
     assert!(matches!(error, Vst3Error::Activate(_)), "{error}");
     let _ = bundle.probe.take_calls();
     drop(instance);
@@ -288,23 +288,23 @@ fn activating_again_after_deactivating_works() {
     let mut bundle = Bundle::new();
     let mut gain = bundle.instance(plugin::GAIN);
 
-    gain.activate(CONFIG).unwrap();
+    gain.activate(CONFIG, &[]).unwrap();
     gain.deactivate().unwrap();
     let _ = bundle.probe.take_calls();
     gain.deactivate().unwrap();
     assert!(bundle.probe.take_calls().is_empty(), "it was not active");
-    gain.activate(CONFIG).unwrap();
+    gain.activate(CONFIG, &[]).unwrap();
 }
 
 #[test]
 fn an_instance_in_use_stays_active() {
     let mut bundle = Bundle::new();
     let mut gain = bundle.instance(plugin::GAIN);
-    let processor = gain.activate(CONFIG).unwrap().processor;
+    let processor = gain.activate(CONFIG, &[]).unwrap().processor;
     let _ = bundle.probe.take_calls();
 
     assert!(matches!(gain.deactivate(), Err(Vst3Error::InUse)));
-    assert!(matches!(gain.activate(CONFIG), Err(Vst3Error::InUse)));
+    assert!(matches!(gain.activate(CONFIG, &[]), Err(Vst3Error::InUse)));
     assert!(bundle.probe.take_calls().is_empty());
 
     drop(processor);
@@ -316,7 +316,7 @@ fn an_instance_in_use_stays_active() {
 fn dropping_an_instance_in_use_leaves_the_plugin_open() {
     let mut bundle = Bundle::new();
     let mut gain = bundle.instance(plugin::GAIN);
-    let mut processor = gain.activate(CONFIG).unwrap().processor;
+    let mut processor = gain.activate(CONFIG, &[]).unwrap().processor;
     let _ = bundle.probe.take_calls();
 
     drop(gain);
@@ -324,7 +324,12 @@ fn dropping_an_instance_in_use_leaves_the_plugin_open() {
     assert!(bundle.probe.take_calls().is_empty());
     let (mut left, mut right) = ([0.5; 64], [0.5; 64]);
     processor
-        .process(&Transport::default(), &mut left, &mut right)
+        .process(
+            &Transport::default(),
+            &mut left,
+            &mut right,
+            std::iter::empty(),
+        )
         .unwrap();
     assert_eq!(left, [0.5; 64]);
 }

@@ -14,6 +14,7 @@ use crate::theme;
 
 use super::DockMessage;
 use super::param_dial::plugin_dial;
+use super::sidechain_row;
 
 const DIALS_PER_ROW: usize = 4;
 const GAP: f32 = 6.0;
@@ -147,7 +148,11 @@ pub(super) fn body<'a>(
         top = top.push(editor_button(device.id, *editor));
         overlap = overlap_switch(*note_support, external.overlapping_notes);
     }
-    let mut body = column![top, content].spacing(GAP);
+    // Above a problem too, so a plugin that is missing still shows what feeds it.
+    let mut body = column![top]
+        .extend(sidechain_row::view(app, device, external))
+        .push(content)
+        .spacing(GAP);
     if let Some(switch) = overlap {
         body = body.push(overlap_view(device.id, switch));
     }

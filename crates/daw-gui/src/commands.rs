@@ -11,6 +11,7 @@ use crate::app::{App, ClipFade, ClipFadeKind, MenuMessage, MenuState, Message};
 use crate::control_bar::{signature_id, tempo_id};
 use crate::dialogs::{Dialog, Recovery};
 use crate::dock::{chain_of, selected_device_slot, selected_effects};
+use crate::removal::Removal;
 use crate::track_drag::Dragged;
 
 impl App {
@@ -194,7 +195,7 @@ impl App {
                     .is_some_and(|device| device.category() == DeviceCategory::Generator)
             });
             if !is_generator {
-                self.apply_edit(EditCommand::DeviceRemove { device });
+                self.request_removal(Removal::Devices(vec![device]));
             }
             return;
         }
@@ -216,14 +217,14 @@ impl App {
             return;
         }
         if let Some(group) = self.view.selected_group {
-            self.delete_group(group);
+            self.request_removal(Removal::Group(group));
             return;
         }
         // A clip selected in a folded group selects its track, which has no row to light.
         if let Some(track) = self.view.selected_track
             && !self.is_hidden(track)
         {
-            self.apply_edit(EditCommand::TrackRemove { track });
+            self.request_removal(Removal::Track(track));
         }
     }
 

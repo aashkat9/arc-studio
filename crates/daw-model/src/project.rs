@@ -16,7 +16,7 @@ use crate::{
 
 /// Version written to `project.json`. `daw-core` opens only this version, so bump it whenever
 /// an older file would no longer be valid.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 18;
 
 /// The sample rate of a new project, in Hz.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -703,15 +703,60 @@ pub struct SendEdge {
     pub pre_fader: bool,
 }
 
+/// What feeds a side input. The master cannot: everything it holds comes after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidechainSource {
+    /// A track.
+    Track(TrackId),
+    /// A group.
+    Group(GroupId),
+    /// One chain of a container.
+    Chain(ChainId),
+}
+
+impl FromStr for SidechainSource {
+    type Err = std::num::ParseIntError;
+
+    /// `group:` or `chain:` and an ID, or a track ID.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if let Some(chain) = text.strip_prefix("chain:") {
+            return chain.parse().map(SidechainSource::Chain);
+        }
+        text.parse::<MixerChannel>().map(SidechainSource::from)
+    }
+}
+
+impl From<MixerChannel> for SidechainSource {
+    fn from(channel: MixerChannel) -> Self {
+        match channel {
+            MixerChannel::Track(id) => SidechainSource::Track(id),
+            MixerChannel::Group(id) => SidechainSource::Group(id),
+        }
+    }
+}
+
+impl fmt::Display for SidechainSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SidechainSource::Track(id) => write!(f, "track {id}"),
+            SidechainSource::Group(id) => write!(f, "group {id}"),
+            SidechainSource::Chain(id) => write!(f, "chain {id}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// A track's signal fed to a device's side input.
+/// A signal fed to a plugin's side input.
 pub struct SidechainEdge {
-    /// The track that feeds.
-    pub from_track: TrackId,
+    /// What feeds it.
+    pub from: SidechainSource,
+    /// Whether the signal is taken before the source's fader.
+    pub pre_fader: bool,
     /// The device fed.
     pub to_device: DeviceId,
-    /// Which of its side inputs.
+    /// The input's index among the plugin's audio inputs, the main one included.
     pub port: u32,
 }
 

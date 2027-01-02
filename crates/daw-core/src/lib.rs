@@ -26,7 +26,12 @@ pub use engine::render::{
     PluginStates, RenderOptions, RenderReport, render_mixdown, render_mixdown_cancellable,
 };
 pub use error::{CoreError, EntityKind};
+pub use integrity::lost::{LostConnection, lost_connections};
 pub use integrity::routing::{bus_sources, can_join_group, routing_targets, sends_from};
+pub use integrity::sidechain::{
+    chains_within, channel_of_device, channel_of_source, device_place_name, sidechain_source_name,
+    sidechain_sources, sidechains_from,
+};
 pub use library::{
     Added, Category, Folder, Kit, Library, Sample, Sound, SoundGroup, add_to_library, check_kit,
     create_folder, drum_kit_commands, library_dir, library_search_dirs, load_sample, scan_library,

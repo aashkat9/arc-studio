@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use daw_dsp::Ramp;
+use daw_dsp::{Ramp, SideBuffer};
 use daw_math::{chain_pan_gains, db_to_gain, pan_gains};
 use daw_model::{
     ChainId, DeviceId, GroupId, MixerChannel, MonitorMode, SubTrackId, TrackId, TrackInput,
@@ -47,13 +47,25 @@ impl NodeOwner {
     }
 }
 
+/// Where a piece of an owner begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PieceStart {
+    /// The first piece.
+    Owner,
+    /// The piece behind a container, which has the container's meter.
+    After(DeviceId),
+    /// The piece that starts with a device that has a side signal, so that the delay planner
+    /// can line the two up.
+    At(DeviceId),
+}
+
 /// Names a node from one schedule to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NodeKey {
     pub(crate) owner: NodeOwner,
-    /// The container this piece comes after, or `None` for the first. A position would rename
-    /// every later piece when a container is added.
-    pub(crate) after: Option<DeviceId>,
+    /// Named by a device and not by a position, which would rename every later piece when a
+    /// container is added.
+    pub(crate) start: PieceStart,
 }
 
 pub(crate) struct Node {
@@ -73,7 +85,12 @@ pub(crate) struct Node {
     pub(crate) right: Vec<f32>,
     pub(crate) fader_left: Ramp,
     pub(crate) fader_right: Ramp,
-    pub(crate) audible: bool,
+    /// Whether mute and solo let its sound be heard.
+    pub(crate) heard: bool,
+    /// Whether it is processed at all: it is heard, or a sidechain needs it.
+    pub(crate) runs: bool,
+    /// What the side inputs of the device it starts with get.
+    pub(crate) side: Vec<SideBuffer>,
     /// The length in frames of the longest region, which bounds how far back a region that
     /// is still playing can have started.
     pub(crate) longest_region: u64,
@@ -103,7 +120,9 @@ impl Node {
             right: vec![0.0; max_block_size],
             fader_left: Ramp::new(1.0),
             fader_right: Ramp::new(1.0),
-            audible: true,
+            heard: true,
+            runs: true,
+            side: Vec::new(),
             longest_region: 0,
             meter: None,
             input_meter: None,
@@ -148,10 +167,24 @@ pub(crate) struct ChainEntry {
     pub(crate) input_latency: u64,
     /// Whether each note is one sound from its start, as in a Drum Kit.
     pub(crate) one_shot: bool,
+    /// Whether the node's side buffers are this device's.
+    pub(crate) takes_side: bool,
+}
+
+/// Which buffers of a node a connection adds to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeInput {
+    Main,
+    /// A side input, by its port.
+    Side(u32),
 }
 
 pub(crate) struct Output {
     pub(crate) to: usize,
+    pub(crate) input: NodeInput,
+    /// Whether anything needs what it carries. Its delay is planned either way, so that muting
+    /// never shifts the timing.
+    pub(crate) carries: bool,
     pub(crate) gain: f32,
     pub(crate) pre_fader: bool,
     pub(crate) delay: DelayLine,

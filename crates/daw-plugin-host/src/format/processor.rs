@@ -1,7 +1,7 @@
 //! The audio half of one plugin instance, in any format. Nothing here allocates, locks or
 //! waits.
 
-use daw_dsp::{Event, TransportInfo};
+use daw_dsp::{Event, SideBuffer, TransportInfo};
 
 use crate::clap::processor::ClapProcessor;
 use crate::events::PluginOutput;
@@ -56,11 +56,12 @@ impl Processor {
         transport: Option<&TransportInfo>,
         left: &mut [f32],
         right: &mut [f32],
+        side: &[SideBuffer],
         edits: &mut PluginOutput,
     ) -> Result<(), ProcessFault> {
         match self {
-            Self::Clap(processor) => processor.process(transport, left, right, edits),
-            Self::Vst3(processor) => processor.process(transport, left, right, edits),
+            Self::Clap(processor) => processor.process(transport, left, right, side, edits),
+            Self::Vst3(processor) => processor.process(transport, left, right, side, edits),
         }
     }
 

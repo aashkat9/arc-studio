@@ -1,7 +1,7 @@
 //! The audio half of a VST3 plugin in the engine's terms. Nothing here allocates, locks or
 //! waits.
 
-use daw_dsp::{Event, TransportInfo};
+use daw_dsp::{Event, SideBuffer, TransportInfo};
 use daw_model::{PPQN, ParamId, Tick};
 use daw_vst3::{ParamEdit, ProcessError, Transport, Vst3Processor};
 
@@ -104,12 +104,17 @@ impl Vst3NodeProcessor {
         transport: Option<&TransportInfo>,
         left: &mut [f32],
         right: &mut [f32],
+        side: &[SideBuffer],
         edits: &mut PluginOutput,
     ) -> Result<(), ProcessFault> {
         let transport = transport.map_or_else(Transport::default, |transport| {
             vst3_transport(transport, self.sample_rate)
         });
-        match self.processor.process(&transport, left, right) {
+        let frames = left.len();
+        let side = side
+            .iter()
+            .map(|side| (side.port, &side.left[..frames], &side.right[..frames]));
+        match self.processor.process(&transport, left, right, side) {
             Ok(()) => {
                 self.report_output(edits);
                 Ok(())
@@ -228,7 +233,7 @@ mod tests {
             sample_rate: 48_000.0,
             max_frames: FRAMES as u32,
         };
-        let activation = instance.activate(config).unwrap();
+        let activation = instance.activate(config, &[]).unwrap();
         let read_only = instance
             .params()
             .iter()
@@ -263,7 +268,7 @@ mod tests {
             self.node.queue(events, Notes::Send, &mut self.output);
             let result = self
                 .node
-                .process(None, &mut left, &mut right, &mut self.output);
+                .process(None, &mut left, &mut right, &[], &mut self.output);
             (result, left[FRAMES - 1])
         }
     }

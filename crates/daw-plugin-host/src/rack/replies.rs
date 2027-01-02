@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use daw_model::{DeviceId, EditorState};
 
-use crate::host::{Message, PluginHost, Reply, next_key};
+use crate::host::{Activate, Message, PluginHost, Reply, next_key};
 
 use super::{Captures, Phase, PluginRack, RackChange};
 
@@ -99,9 +99,11 @@ impl PluginRack {
                 values,
                 editor,
                 edits,
+                switches_inputs,
                 ..
             } => {
                 slot.loaded = true;
+                slot.switches_inputs = switches_inputs;
                 slot.values = values.into_iter().collect();
                 // Another activation may show them as other text.
                 slot.asked_texts.clear();
@@ -118,6 +120,8 @@ impl PluginRack {
                     generation: slot.generation,
                     params: params.into_iter().collect(),
                 });
+                // For an input connected while it was loading.
+                self.restart_if_inputs_changed(device);
                 self.send_editor(device);
             }
             Reply::Editor { state, .. } => {
@@ -192,13 +196,15 @@ impl PluginRack {
                 }
                 slot.phase = Phase::Loading;
                 slot.generation = next_key();
-                slot.unsent = Some(Message::Activate {
+                slot.sent_inputs = slot.request.side_inputs.clone();
+                slot.unsent = Some(Message::Activate(Box::new(Activate {
                     key,
                     config: self.config,
                     params: slot.request.params.clone(),
+                    side_inputs: slot.sent_inputs.clone(),
                     marker: self.marker.clone(),
                     blame: self.blame.clone(),
-                });
+                })));
             }
             Reply::RestartRequested { .. } => {
                 if !matches!(slot.phase, Phase::Active { .. })

@@ -5,7 +5,7 @@ mod instances;
 mod mailbox;
 mod thread;
 
-pub(crate) use mailbox::{Mailbox, Message, Open, Reply, next_key};
+pub(crate) use mailbox::{Activate, Mailbox, Message, Open, Reply, next_key};
 #[cfg(windows)]
 pub(crate) use thread::work_while_dragging;
 

@@ -26,6 +26,7 @@ mod plugin_actions;
 pub mod plugin_popup;
 mod rack_list;
 mod row_layout;
+mod sidechain_row;
 mod split_view;
 pub(crate) mod synth_card;
 

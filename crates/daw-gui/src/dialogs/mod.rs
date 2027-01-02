@@ -4,6 +4,7 @@ mod about;
 mod add_track;
 mod audio_output;
 mod audio_track_needed;
+mod confirm_removal;
 mod export;
 pub(crate) mod new_project;
 mod parts;
@@ -15,13 +16,15 @@ mod unsaved;
 pub(crate) use plugin_crash::{crashed, suspect_notice};
 use std::path::PathBuf;
 
+use daw_core::LostConnection;
 use daw_model::{DeviceId, DeviceKind, PartNumber, TrackKind};
-use iced::widget::{center, container, opaque, operation, stack};
+use iced::widget::{Space, center, container, opaque, operation, stack};
 use iced::{Color, Element, Task};
 
 use crate::app::{App, Message};
 use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
+use crate::removal::Removal;
 use crate::theme;
 
 pub use add_track::AddTrackForm;
@@ -65,6 +68,11 @@ pub enum Dialog {
         names: Vec<String>,
         /// Whether they were being called, and did not merely have their windows open.
         was_running: bool,
+    },
+    /// Something in use is about to be removed.
+    ConfirmRemoval {
+        removal: Removal,
+        lost: Vec<LostConnection>,
     },
 }
 
@@ -138,6 +146,8 @@ pub enum DialogMessage {
     ImportIntoNewAudioTrack,
     /// Cancel on the add-track and audio-track-needed cards.
     CloseCard,
+    /// The removal card's button that goes ahead.
+    RemoveAnyway,
     /// Where the Save As picker ended, `None` when it was closed.
     SaveAsPicked(Option<PathBuf>),
     /// Enter: presses the primary button of the open card.
@@ -159,9 +169,11 @@ impl Dialog {
             Dialog::SaveFailed { .. } => DialogMessage::ChooseSaveAs,
             Dialog::AddTrack(_) => DialogMessage::SubmitPick,
             Dialog::AudioTrackNeeded { .. } => DialogMessage::ImportIntoNewAudioTrack,
-            Dialog::About | Dialog::PluginCrash(_) | Dialog::PluginSuspect { .. } => {
-                DialogMessage::CloseCard
-            }
+            // Enter cancels a removal: it follows Delete too easily.
+            Dialog::About
+            | Dialog::PluginCrash(_)
+            | Dialog::PluginSuspect { .. }
+            | Dialog::ConfirmRemoval { .. } => DialogMessage::CloseCard,
         }
     }
 }
@@ -182,6 +194,10 @@ pub fn card<'a>(dialog: &'a Dialog, app: &'a App, project_name: &str) -> Element
         Dialog::PluginSuspect {
             names, was_running, ..
         } => plugin_crash::suspect_view(names, *was_running),
+        Dialog::ConfirmRemoval { removal, lost } => match &app.session {
+            Some(session) => confirm_removal::view(removal, lost, session.state()),
+            None => Space::new().into(),
+        },
     };
     let width = match dialog {
         Dialog::AudioOutput(_) => 560,
@@ -209,7 +225,8 @@ pub fn card<'a>(dialog: &'a Dialog, app: &'a App, project_name: &str) -> Element
         | Dialog::AddTrack(_)
         | Dialog::AudioTrackNeeded { .. }
         | Dialog::PluginCrash(_)
-        | Dialog::PluginSuspect { .. } => card.into(),
+        | Dialog::PluginSuspect { .. }
+        | Dialog::ConfirmRemoval { .. } => card.into(),
     }
 }
 
@@ -327,6 +344,11 @@ impl App {
             DialogMessage::CreateTrack => self.create_track_from_form(),
             DialogMessage::ImportIntoNewAudioTrack => self.import_into_new_audio_track(),
             DialogMessage::CloseCard => self.dialog = None,
+            DialogMessage::RemoveAnyway => {
+                if let Some(Dialog::ConfirmRemoval { removal, .. }) = self.dialog.take() {
+                    self.remove(removal);
+                }
+            }
             DialogMessage::TurnSuspectsOff => self.turn_suspects_off(),
         }
         Task::none()

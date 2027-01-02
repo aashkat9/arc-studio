@@ -19,8 +19,8 @@ use crate::node::{NodeHealth, NodeSetup, PluginAudioNode};
 use crate::platform::Windows;
 use crate::requests::{MainRequests, SharedRequests};
 
+use super::{Activate, Mailbox, Message, Open, Reply};
 use super::{Instance, Instances, Timed};
-use super::{Mailbox, Message, Open, Reply};
 
 /// The loading marker, removed again unless the process dies first.
 struct Marker(Option<PathBuf>);
@@ -53,24 +53,26 @@ impl Instances {
         // Only loading, activating and reading have to end; `open` times itself.
         let timed = matches!(
             message,
-            Message::Activate { .. } | Message::Capture { .. } | Message::Rescan { .. }
+            Message::Activate(_) | Message::Capture { .. } | Message::Rescan { .. }
         );
         let _guard = instance.map(|instance| instance.guard(timed.then_some(&self.busy)));
         match message {
             Message::Open(open) => self.open(*open),
-            Message::Activate {
-                key,
-                config,
-                params,
-                marker,
-                blame,
-            } => {
+            Message::Activate(activate) => {
+                let Activate {
+                    key,
+                    config,
+                    params,
+                    side_inputs,
+                    marker,
+                    blame,
+                } = *activate;
                 if let Some(instance) = self.live.get_mut(&key) {
                     instance.marker = marker;
                     instance.mark =
                         blame.map(|blame| Mark::new(blame, Caller::Main, instance.device));
                 }
-                self.activate(key, config, params);
+                self.activate(key, config, params, &side_inputs);
             }
             Message::Capture { key, replies } => self.capture(key, &replies),
             Message::Texts {
@@ -112,7 +114,7 @@ impl Instances {
             Ok(mut instance) => {
                 instance.mark = mark;
                 self.live.insert(key, instance);
-                self.activate(key, config, request.params);
+                self.activate(key, config, request.params, &request.side_inputs);
             }
             Err(error) => {
                 let _ = replies.send(Reply::Failed { key, error });
@@ -166,7 +168,13 @@ impl Instances {
 
     /// Sends the parameter values, activates, and replies with a node. An instance that cannot
     /// be activated is destroyed.
-    fn activate(&mut self, key: u64, config: ProcessConfig, params: Vec<(u32, f64)>) {
+    fn activate(
+        &mut self,
+        key: u64,
+        config: ProcessConfig,
+        params: Vec<(u32, f64)>,
+        side_inputs: &[u32],
+    ) {
         let Some(instance) = self.live.get_mut(&key) else {
             return;
         };
@@ -177,8 +185,8 @@ impl Instances {
         if instance.backend.has_editor() && self.windows.is_none() {
             self.windows = connect_windows();
         }
-        match activate(instance, key, config, &params, &self.mailbox) {
-            Ok((node, health, edits)) => {
+        match activate(instance, key, config, &params, side_inputs, &self.mailbox) {
+            Ok((node, health, edits, switches_inputs)) => {
                 instance.active = true;
                 let values = instance.backend.param_values();
                 let editor = instance.editor_state(self.windows.is_some());
@@ -196,6 +204,7 @@ impl Instances {
                     values,
                     editor,
                     edits,
+                    switches_inputs,
                 });
             }
             Err(error) => {
@@ -351,16 +360,18 @@ fn activate(
     key: u64,
     config: ProcessConfig,
     params: &[(u32, f64)],
+    side_inputs: &[u32],
     mailbox: &Mailbox,
-) -> Result<(Box<PluginAudioNode>, NodeHealth, PluginEdits), PluginHostError> {
-    let activation = instance.backend.activate(config, params)?;
+) -> Result<(Box<PluginAudioNode>, NodeHealth, PluginEdits, bool), PluginHostError> {
+    let activation = instance.backend.activate(config, params, side_inputs)?;
     let caller = if instance.offline {
         Caller::Render
     } else {
         Caller::Audio
     };
 
-    Ok(PluginAudioNode::new(NodeSetup {
+    let switches_inputs = activation.switches_inputs;
+    let (node, health, edits) = PluginAudioNode::new(NodeSetup {
         mark: instance.mark.as_ref().map(|mark| mark.for_caller(caller)),
         key,
         processor: activation.processor,
@@ -372,7 +383,8 @@ fn activate(
         category: instance.category,
         latency: activation.latency,
         editor_open: Arc::clone(&instance.editor_open),
-    }))
+    });
+    Ok((node, health, edits, switches_inputs))
 }
 
 fn save_state(instance: &mut Instance) -> Result<Option<Vec<u8>>, String> {

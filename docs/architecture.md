@@ -86,11 +86,11 @@ All crates live in `crates/`. The workspace is defined in `Cargo.toml`. The allo
 | `DeviceInstance` / `DeviceKind` | A device in a chain: a `StockDevice` (Basic Synth, Drum Kit, Gain, Parametric EQ), an `ExternalDevice`, a third-party plugin, or a `Container`. A Drum Kit maps notes to pads (`Pad`: name, 1 to 8 velocity layers (`PadLayer`: asset, file, first velocity), gain, pan, tune, choke, start, length, decay, gate). `DeviceCategory` says generator or effect. An installed plugin (`PluginInfo`) has a `PluginRole`, which can also be both; the place it is added to picks the category | `device.rs`, `plugin.rs` |
 | `Container`, `Chain` | A device holding chains side by side, as an instrument or an effect. `ProjectState::chains` is the registry of chains, each with a name, gain, pan, mute, solo, its devices and, in a track's own instrument container, the part it plays. `DeviceTarget::Chain` names one, so `DeviceInsert`, `DeviceRemove` and `DeviceMove` work inside it (see below) | `device.rs` |
 | `ExternalDevice`, `ExternalParam`, `PluginStateRef` | A plugin in a project: its ID and name, the hash of the state it starts from, and every parameter that was edited or pinned, with its range, so it can be edited while the plugin is missing | `device.rs` |
-| `RoutingGraph` (`SendEdge`, `SidechainEdge`) | Sends and routing between tracks | `project.rs` |
+| `RoutingGraph` (`SendEdge`, `SidechainEdge`) | Sends and sidechains. A `SidechainEdge` feeds one side input of a plugin (`to_device`, `port`: its index among the plugin's audio inputs, the main one included) from a `SidechainSource` (a track, a group or a chain), before or after the source's fader | `project.rs` |
 | `TempoMap`, `TimeSignatureMap`, `Tick` | Musical time at 960 PPQN; tick to sample conversion | `time.rs` |
 | `AssetId`, `ClipId`, `PlacementId`, `TrackId`, `GroupId`, `DeviceId`, `ChainId`, `SubTrackId`, `NoteId` | Typed IDs from one shared counter | `id.rs` |
 | `ParamId`, `ParamSpec`, `get_param` / `set_param` | Addressing and validating device params (all `f64`, as in CLAP). A Drum Kit pad's is `drum.<note>.<name>`, and only filled pads have any. A plugin parameter is `plugin.<id>` in every format, checked by `ExternalDevice::set_param`; a stepped one takes only multiples of its `step` | `params.rs` |
-| `EditCommand` | Undoable edits (track, group, sub-track, clip, MIDI note and controller, placement, device, container and chain, routing, tempo) | `command.rs` |
+| `EditCommand` | Undoable edits (track, group, sub-track, clip, MIDI note and controller, placement, device, container and chain, routing including `RoutingSetSidechain` and `RoutingRemoveSidechain`, tempo) | `command.rs` |
 | `RuntimeAction` | Transport, loop, render, start/stop audio, note audition, held keys. Never undoable | `command.rs` |
 | `Telemetry`, `AudioEvent`, `AudioOutputSettings` | What front ends read back from the engine | `telemetry.rs` |
 
@@ -127,7 +127,7 @@ The Arrange view draws them from one list of rows, `ArrangeRows` in `daw-gui/src
 
 `ProjectState::parts_played` is the one rule for who plays what: part 1 for a plain instrument, the parts of the chains for an instrument container, nothing for an audio track. The engine, the CLI and the GUI all use it. The piano roll and the typing keyboard take the part of the instrument chosen in the piano roll's list (the first one until another is chosen); the Drum Kit card plays the part of its own kit (`part_of_device`), and `.mid` import the chosen instrument's. Notes in a part that nothing plays are kept and silent (`ProjectState::parts_not_played`); the instrument list shows them as **No instrument** rows. After an edit or a batch script, `arc` warns about notes that became silent, and `inspect` marks their placements. Section 4.4 says how containers sound.
 
-The schema is 17. Formats 12 (0.1.0 and 0.1.1), 13 (0.2.0), 14 (up to 0.2.2), 15 (the last without groups) and 16 (the last without sub-track volume) are converted when they are read: saved projects, autosaves and read-only opening. Older and newer formats are refused with `CoreError::UnsupportedSchema` before parsing.
+The schema is 18. Formats 12 (0.1.0 and 0.1.1), 13 (0.2.0), 14 (up to 0.2.2), 15 (the last without groups), 16 (the last without sub-track volume) and 17 (the last without sidechains) are converted when they are read: saved projects, autosaves and read-only opening. Older and newer formats are refused with `CoreError::UnsupportedSchema` before parsing.
 
 `daw-core/src/project/convert.rs` holds one step per older format, each a function on the parsed JSON. To raise `SCHEMA_VERSION`, add a step to `STEPS` (the array length checks that none is missing) and a sample project of the previous format in `tests/fixtures/`, with a test in `tests/older_projects.rs`. Before the first write to an older file, `project/file.rs` copies it beside itself as `<name> (format <old>).arc`; if the copy fails, nothing is written (`CoreError::KeepOriginal`).
 
@@ -137,6 +137,7 @@ The schema is 17. Formats 12 (0.1.0 and 0.1.1), 13 (0.2.0), 14 (up to 0.2.2), 15
 | --- | --- | --- |
 | `Session` | Owns `ProjectState`, the undo/redo stacks (200 snapshots), transactions, the dirty flag, the lock and an optional engine | `crates/daw-core/src/session/` (`History` in `history.rs`) |
 | `edit::execute` | Pure state change for one `EditCommand` | `edit/` |
+| `lost_connections` / `Session::lost_connections` | The sidechains, outputs and sends that an edit would take from things that stay, found by comparing the states before and after, so that no list of removing commands can fall out of date. Front ends ask before they remove; `arc` refuses without `--force` | `integrity/lost.rs` |
 | `integrity::check` / `check_changes` | Validates a project on load (untrusted JSON) and after every edit | `integrity/` |
 | `routing_targets` / `bus_sources` / `sends_from` | Which tracks a track may output or send to without a circle, which tracks and groups feed a bus, and the sends a track or group has. The GUI menus and inspector offer only these, and the project check agrees with them. Deleting a bus puts the tracks and groups that output to it back on `parent` | `integrity/routing.rs`, `edit/` |
 | `ProjectFile` | The `.arc` SQLite file: tables `project` (JSON), `assets` (blobs + sha256), `plugin_states` (blobs by sha256), `history` (saves and autosaves) | `project/file.rs` |
@@ -381,6 +382,18 @@ While a plugin's window is open, the graph also runs while stopped (`AudioProces
 
 **Typing keyboard.** With Transport > Typing Keyboard on, the computer keys play the instrument chosen in the piano roll, on the selected track. The GUI sends every held note as one `RuntimeAction::HoldKeys`, which shares the audition's slot. Keys typed in a plugin window never reach iced: on X11 the plugin thread reads XInput2 raw key events, keeps those typed while an editor has the focus, and reports them as `AudioEvent::PluginKey`, so they play the track that holds that plugin. Windows has no plugin-window capture yet, and played notes are not recorded.
 
+**Sidechains.** `RoutingSetSidechain` gives a side input its one source, replacing the last. `integrity/sidechain.rs` refuses a loop, between tracks, groups and buses and between the chains of one track, and names the sidechain in the way. The master cannot be a source.
+
+- `split_into_pieces` starts a new node at a device that receives a sidechain (`PieceStart::At`), whether or not its plugin has loaded, so pieces keep their names and delays while it does. A bypassed receiver is not split. The source connects to that node's side input (`NodeInput::Side`), and `plan_delays` lines the main and side signals up like any two connections.
+- A connection can point from a later channel into an earlier one, so all pieces, across tracks, are ordered once by `sort_pieces`. It keeps the list order where it can, so a project without sidechains compiles as it did.
+- Mute and solo now decide two things (`compile/mix.rs`). `heard` is whether a node's sound reaches the mix. `runs` is whether it is processed at all: it is heard, or a sidechain needs it. So a muted or soloed-out source still triggers, and `Output::carries` keeps what it sends out of everything else. A muted fader still silences a post-fader tap.
+- Each receiving node holds one `SideBuffer` per connected port, allocated at compile time. The processor gets them in `AudioBuffers::side`, and an empty slice for every other device.
+- A plugin's inputs are switched when it is activated, not while it processes. `PluginRack` compares the ports that have a source with the ones it activated with and restarts the plugin when they differ. That goes through `audio-ports-activation` in CLAP and `activateBus` in VST3. A side input without a source is off, or fed silence marked as constant when the plugin has no switch.
+- The scan records each effect's side inputs, and an instrument's that has one, as `PluginInfo::side_inputs`. The field is optional, so a plugin list that an older version wrote still offers its plugins, and the next scan fills it in.
+- `arc sidechain set` and `remove` send the two commands, `inspect` lists them under the receiver, and `plugin inspect` lists a plugin's side inputs.
+- In the window, a plugin card's Sidechain row (`dock/sidechain_row.rs`) offers `sidechain_sources`, a source's mixer strip has an icon, and the inspector lists what a track or group and its chains feed.
+- Everything the window removes goes through `App::request_removal` (`removal.rs`), which asks first when `lost_connections` names something. Do not send a removing `EditCommand` from anywhere else.
+
 **Parameter changes** wait in the device's `EventBuffer` until the device runs, so a change made while it is bypassed, muted or stopped is not lost. Only the latest value of each parameter is kept.
 
 ### 4.5 Telemetry back to the screen
@@ -543,7 +556,7 @@ A writable session has `daw-plugin-main` write the device ID to `loading-plugin`
 #### Plugins in the window
 
 - The card (`daw-gui/src/dock/external_card.rs`) draws `Telemetry::plugins` and the project's `ExternalDevice`. A knob's text is the plugin's own: the rack asks for it when a pinned value changes and reports it in `Telemetry::plugin_texts`.
-- The browser (`dock/plugin_popup/browser.rs`, with search, kinds read from the plugin's features and a vendor list) and the pin list (`dock/plugin_popup.rs`) read the scan's catalog. Rescan runs `scan_plugins` on its own thread, then `Session::reread_plugin_catalog`.
+- The browser (`dock/plugin_popup/browser.rs`, with search, kinds read from the plugin's features and a vendor list) and the pin list (`dock/plugin_popup.rs`) read the scan's catalog. Rescan runs `scan_plugins` on its own thread, then `Session::reread_plugin_catalog`. Once per run, if an older list says nothing about some plugin's side inputs, the same happens without `force`.
 - Save state calls `Session::current_state`, which captures first and may wait up to 5 s.
 
 ## 5. Threads

@@ -170,6 +170,9 @@ unsafe fn fill_param(info: *mut ParameterInfo, id: u32, title: &str, units: &str
 pub(crate) struct TwinGain {
     fault: Fault,
     view: Option<ViewKind>,
+    /// The channels of the side input. With one, the output is what arrives there.
+    side: Option<u32>,
+    side_on: AtomicBool,
     /// Windows has no run loop to use.
     #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     module_test: Option<ModuleTest>,
@@ -200,6 +203,8 @@ impl TwinGain {
         Self {
             fault,
             view: None,
+            side: None,
+            side_on: AtomicBool::new(false),
             module_test: None,
             #[cfg(target_os = "linux")]
             registered: Mutex::new(None),
@@ -223,6 +228,14 @@ impl TwinGain {
     pub(crate) fn with_view(view: ViewKind) -> Self {
         Self {
             view: Some(view),
+            ..Self::new(Fault::None)
+        }
+    }
+
+    /// The "Side Input" effect: a second input of `channels`, which is all it puts out.
+    pub(crate) fn with_side(channels: u32) -> Self {
+        Self {
+            side: Some(channels),
             ..Self::new(Fault::None)
         }
     }
@@ -311,6 +324,11 @@ impl TwinGain {
     ///
     /// As [`Self::apply_params`].
     unsafe fn run_audio(&self, data: &ProcessData) {
+        if self.side.is_some() {
+            // SAFETY: the caller's promise.
+            unsafe { self.run_side(data) };
+            return;
+        }
         let db = load(&self.gain) * 72.0 - 60.0;
         let sign = if self.inverted.load(Ordering::SeqCst) {
             -1.0
@@ -336,6 +354,44 @@ impl TwinGain {
                         sample = f32::NAN;
                     }
                     to.add(frame).write(sample);
+                }
+            }
+        }
+        *write = (*write + frames) % length;
+    }
+
+    /// The side input, delayed as the gain delays: even channels on the left, odd ones on the
+    /// right, and a mono one on both. Silence while the input is off.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::apply_params`].
+    unsafe fn run_side(&self, data: &ProcessData) {
+        let on = self.side_on.load(Ordering::SeqCst);
+        let delay = self.active_latency.load(Ordering::SeqCst) as usize;
+        let frames = data.numSamples.max(0) as usize;
+        let length = MAX_DELAY as usize + 1;
+        let mut lines = locked(&self.lines);
+        let (lines, write) = &mut *lines;
+        // SAFETY: the caller's promise; every channel holds `frames` samples.
+        unsafe {
+            let side = audio::channels(data.inputs, data.numInputs, 1);
+            let output = audio::channels(data.outputs, data.numOutputs, 0);
+            for (index, (line, to)) in lines.iter_mut().zip(output).enumerate() {
+                for frame in 0..frames {
+                    let at = (*write + frame) % length;
+                    line[at] = if !on {
+                        0.0
+                    } else if let [mono] = side {
+                        mono.add(frame).read()
+                    } else {
+                        side.iter()
+                            .skip(index)
+                            .step_by(2)
+                            .map(|channel| channel.add(frame).read())
+                            .sum()
+                    };
+                    to.add(frame).write(line[(at + length - delay) % length]);
                 }
             }
         }
@@ -412,8 +468,12 @@ impl IComponentTrait for TwinGain {
         kNotImplemented
     }
 
-    unsafe fn getBusCount(&self, kind: MediaType, _: BusDirection) -> int32 {
-        int32::from(kind == MediaTypes_::kAudio as MediaType)
+    unsafe fn getBusCount(&self, kind: MediaType, direction: BusDirection) -> int32 {
+        if kind != MediaTypes_::kAudio as MediaType {
+            return 0;
+        }
+        let side = self.side.is_some() && direction == BusDirections_::kInput as BusDirection;
+        1 + int32::from(side)
     }
 
     unsafe fn getBusInfo(
@@ -423,18 +483,42 @@ impl IComponentTrait for TwinGain {
         index: int32,
         bus: *mut BusInfo,
     ) -> tresult {
-        if index != 0 || kind != MediaTypes_::kAudio as MediaType {
+        // SAFETY: `self` answers for itself.
+        if index < 0 || index >= unsafe { self.getBusCount(kind, direction) } {
             return kInvalidArgument;
         }
-        // SAFETY: the host gives a struct to fill.
-        unsafe { fill_bus(bus, kind, direction, 2, "Main") }
+        let Some(channels) = self.side.filter(|_| index == 1) else {
+            // SAFETY: the host gives a struct to fill.
+            return unsafe { fill_bus(bus, kind, direction, 2, "Main") };
+        };
+        // SAFETY: as above.
+        unsafe {
+            fill_bus(bus, kind, direction, channels as int32, "Sidechain");
+            (*bus).busType = BusTypes_::kAux as BusType;
+            (*bus).flags = 0;
+        }
+        kResultOk
     }
 
     unsafe fn getRoutingInfo(&self, _: *mut RoutingInfo, _: *mut RoutingInfo) -> tresult {
         kNotImplemented
     }
 
-    unsafe fn activateBus(&self, _: MediaType, _: BusDirection, _: int32, _: TBool) -> tresult {
+    unsafe fn activateBus(
+        &self,
+        kind: MediaType,
+        direction: BusDirection,
+        index: int32,
+        state: TBool,
+    ) -> tresult {
+        if self.side.is_some()
+            && index == 1
+            && kind == MediaTypes_::kAudio as MediaType
+            && direction == BusDirections_::kInput as BusDirection
+        {
+            self.side_on.store(state != 0, Ordering::SeqCst);
+            record(if state != 0 { "side on" } else { "side off" });
+        }
         kResultOk
     }
 
@@ -503,12 +587,21 @@ impl IAudioProcessorTrait for TwinGain {
 
     unsafe fn getBusArrangement(
         &self,
-        _: BusDirection,
-        _: int32,
+        direction: BusDirection,
+        index: int32,
         arrangement: *mut SpeakerArrangement,
     ) -> tresult {
+        let side = self
+            .side
+            .filter(|_| index == 1 && direction == BusDirections_::kInput as BusDirection);
         // SAFETY: the host gives room for one arrangement.
-        unsafe { *arrangement = SpeakerArr::kStereo };
+        unsafe {
+            *arrangement = match side {
+                // One speaker for each channel.
+                Some(channels) if channels != 2 => (1 << channels) - 1,
+                _ => SpeakerArr::kStereo,
+            };
+        }
         kResultOk
     }
 

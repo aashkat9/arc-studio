@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::audio_ports::{AudioPortFlags, AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::PluginGui;
 use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_host::prelude::{HostInfo, PluginEntry, PluginInstance, PluginMainThreadHandle};
 use daw_model::brand::APP_NAME;
-use daw_model::{PluginFormat, PluginInfo, PluginParamInfo, PluginRole};
+use daw_model::{PluginFormat, PluginInfo, PluginParamInfo, PluginRole, SideInput};
 
 use crate::ScanError;
 use crate::scan::ScanLine;
@@ -116,6 +116,13 @@ pub(crate) fn read_plugins(
         };
         let audio_inputs = channels(true);
         let audio_outputs = channels(false);
+        let effect = can_be_effect(
+            &features,
+            !audio_inputs.is_empty(),
+            !audio_outputs.is_empty(),
+        );
+        let side_inputs =
+            audio_ports.map_or_else(Vec::new, |ports| side_inputs(ports, &handle, effect));
 
         let receives_midi = note_ports.is_some_and(|ports| {
             let mut buffer = NotePortInfoBuffer::new();
@@ -185,6 +192,7 @@ pub(crate) fn read_plugins(
             bridged: false,
             audio_inputs,
             audio_outputs,
+            side_inputs: Some(side_inputs),
             receives_midi,
             has_gui,
             params: parameters,
@@ -209,6 +217,40 @@ pub(crate) fn port_channels(
             )
         })
         .collect()
+}
+
+/// The input ports beside the main one. Port 0 of a plugin that can be an effect is its main
+/// input; one that is only an instrument has a main input only when it says so.
+pub(crate) fn side_inputs(
+    ports: PluginAudioPorts,
+    handle: &PluginMainThreadHandle,
+    effect: bool,
+) -> Vec<SideInput> {
+    let mut buffer = AudioPortInfoBuffer::new();
+    (0..ports.count(handle, true).min(MAX_PORTS))
+        .filter_map(|index| {
+            let info = ports.get(handle, index, true, &mut buffer)?;
+            let main = index == 0 && (effect || info.flags.contains(AudioPortFlags::IS_MAIN));
+            (!main).then(|| SideInput {
+                port: index,
+                name: clean(info.name),
+                channels: info.channel_count,
+            })
+        })
+        .collect()
+}
+
+/// Whether the plugin can be put in a chain as an effect. Its note ports do not matter here.
+pub(crate) fn can_be_effect(features: &[String], audio_in: bool, audio_out: bool) -> bool {
+    let ports = Ports {
+        notes_in: false,
+        audio_in,
+        audio_out,
+    };
+    matches!(
+        role_of(features, ports),
+        Some(PluginRole::Effect | PluginRole::Both)
+    )
 }
 
 fn has_any(features: &[String], words: &[&str]) -> bool {

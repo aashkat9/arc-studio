@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_dsp::{
     AudioBuffers, AudioProcessor, Event, EventBuffer, PlayedNoteId, ProcessConfig, ProcessContext,
-    TransportInfo,
+    SideBuffer, TransportInfo,
 };
 use daw_model::{DeviceCategory, DeviceId, NoteSupport, ParamId, Tick, TimeSignature};
 use daw_plugin_host::{NodeHealth, NodeRequest, PluginAudioNode, PluginHost, PluginHostError};
@@ -49,6 +49,7 @@ fn request(plugins: &TestPlugins, bundle: &Bundle, plugin_id: &str) -> NodeReque
         state: None,
         origin: Default::default(),
         params: Vec::new(),
+        side_inputs: Vec::new(),
         has_editor: false,
     }
 }
@@ -78,6 +79,15 @@ struct Block {
 }
 
 fn process(node: &mut PluginAudioNode, input: f32, events: &EventBuffer) -> Block {
+    process_with(node, input, &[], events)
+}
+
+fn process_with(
+    node: &mut PluginAudioNode,
+    input: f32,
+    side: &[SideBuffer],
+    events: &EventBuffer,
+) -> Block {
     let mut block = Block {
         left: vec![input; FRAMES],
         right: vec![input; FRAMES],
@@ -101,6 +111,7 @@ fn process(node: &mut PluginAudioNode, input: f32, events: &EventBuffer) -> Bloc
         events_out: &mut events_out,
     };
     let mut buffers = AudioBuffers {
+        side,
         left: &mut block.left,
         right: &mut block.right,
     };
@@ -343,3 +354,79 @@ fn the_overlapping_variant_ends_each_note_of_one_key_by_its_id() {
     let peak = left.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
     assert!((0.2..=0.25).contains(&peak), "{peak}");
 }
+
+const SIDE_LEFT: f32 = 0.25;
+const SIDE_RIGHT: f32 = -0.125;
+
+fn side_buffer(port: u32) -> SideBuffer {
+    SideBuffer {
+        port,
+        left: vec![SIDE_LEFT; FRAMES],
+        right: vec![SIDE_RIGHT; FRAMES],
+    }
+}
+
+/// "Side Input" with `channels`, `delay` frames and the inputs in `connected`.
+fn side_request(
+    plugins: &TestPlugins,
+    channels: u32,
+    delay: u32,
+    connected: &[u32],
+) -> (Bundle, NodeRequest) {
+    let (stem, plugin_id) = plugins.side_input(channels);
+    let bundle = bundle(plugins, stem);
+    let mut request = request(plugins, &bundle, plugin_id);
+    request.params = vec![(plugins.latency_param(), plugins.latency_value(delay))];
+    request.side_inputs = connected.to_vec();
+    (bundle, request)
+}
+
+fn the_side_signal_arrives(plugins: &TestPlugins) {
+    let average = (SIDE_LEFT + SIDE_RIGHT) / 2.0;
+    // The two channels past the second get silence, so four put out what two would.
+    for (channels, left, right) in [
+        (1, average, average),
+        (2, SIDE_LEFT, SIDE_RIGHT),
+        (4, SIDE_LEFT, SIDE_RIGHT),
+    ] {
+        let (_bundle, request) = side_request(plugins, channels, 0, &[1]);
+        let (mut node, _) = create(request).unwrap();
+
+        let block = process_with(&mut node, 0.5, &[side_buffer(1)], &silence());
+
+        assert_eq!(block.left[FRAMES - 1], left, "{channels} channels");
+        assert_eq!(block.right[FRAMES - 1], right, "{channels} channels");
+    }
+}
+
+fn an_input_that_does_not_exist_is_ignored(plugins: &TestPlugins) {
+    let (_bundle, request) = side_request(plugins, 2, 0, &[1, 7]);
+    let (mut node, health) = create(request).unwrap();
+
+    let sides = [side_buffer(1), side_buffer(7)];
+    let block = process_with(&mut node, 0.5, &sides, &silence());
+
+    assert_eq!(block.left[FRAMES - 1], SIDE_LEFT);
+    assert!(!health.had_bad_block());
+}
+
+fn draining_sends_silence_to_the_side_input(plugins: &TestPlugins) {
+    // One block of delay, so what a block is given comes out of the next.
+    let delay = FRAMES as u32;
+    let (_bundle, request) = side_request(plugins, 2, delay, &[1]);
+    let (mut node, _) = create(request).unwrap();
+    process_with(&mut node, 0.0, &[side_buffer(1)], &silence());
+    let heard = process(&mut node, 0.0, &silence());
+    assert_eq!(heard.left[FRAMES - 1], SIDE_LEFT);
+
+    process_with(&mut node, 0.0, &[side_buffer(1)], &silence());
+    node.drain();
+
+    assert_eq!(process(&mut node, 0.0, &silence()).left[FRAMES - 1], 0.0);
+}
+
+both_formats!(
+    the_side_signal_arrives,
+    an_input_that_does_not_exist_is_ignored,
+    draining_sends_silence_to_the_side_input,
+);

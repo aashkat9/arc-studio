@@ -4,6 +4,7 @@ use std::io::{self, Write};
 
 use anyhow::Result;
 use daw_core::{inspect_plugin, plugin_catalog, scan_plugins};
+use daw_model::brand::CLI_NAME;
 use daw_model::{DeviceCategory, PluginFormat, PluginInfo, PluginParamInfo, PluginRole};
 
 use crate::commands::{FormatChoice, PluginCommands, PluginKind};
@@ -90,6 +91,21 @@ fn print_details(out: &mut impl Write, plugin: &PluginInfo) -> io::Result<()> {
         "  audio channels per port: in {:?}, out {:?}",
         plugin.audio_inputs, plugin.audio_outputs
     )?;
+    match &plugin.side_inputs {
+        None => writeln!(
+            out,
+            "  side inputs: not known yet; `{CLI_NAME} plugin scan` will find them"
+        )?,
+        Some(inputs) => {
+            for input in inputs {
+                writeln!(
+                    out,
+                    "  side input {} {:?}, {} channels",
+                    input.port, input.name, input.channels
+                )?;
+            }
+        }
+    }
     writeln!(out, "  takes notes: {}", yes_no(plugin.receives_midi))?;
     writeln!(out, "  own window:  {}", yes_no(plugin.has_gui))?;
     if !plugin.description.is_empty() {
