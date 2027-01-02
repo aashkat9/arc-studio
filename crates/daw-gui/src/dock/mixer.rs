@@ -23,6 +23,7 @@ use crate::widgets::effect_slot::effect_slot;
 use crate::widgets::fader::fader;
 use crate::widgets::knob::knob;
 use crate::widgets::meter::meter;
+use crate::widgets::pan_hint::pan_hint;
 
 use super::external_card::clipped;
 use super::{DockMessage, chain_of, slot_edge};
@@ -928,13 +929,14 @@ fn pan_knob<'a>(channel: Channel, pan: f32, rest: Color) -> Element<'a, Message>
         Channel::Group(_) => "Group pan",
         Channel::Track(_) | Channel::Master => "Track pan",
     };
-    knob(
+    let dial = knob(
         pan,
         rest,
         move |value| Message::DragEdit(label.to_owned(), channel.pan_command(value)),
         Message::EndGesture,
         Message::Edit(channel.pan_command(0.0)),
-    )
+    );
+    pan_hint(dial, pan)
 }
 
 fn buttons<'a>(

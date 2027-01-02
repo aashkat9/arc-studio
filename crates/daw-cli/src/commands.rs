@@ -333,9 +333,12 @@ pub enum SubTrackCommands {
         sub_track: SubTrackId,
         name: String,
     },
-    /// Set a sub-track's mute and solo. A setting left out keeps its value
+    /// Set a sub-track's volume, mute and solo. A setting left out keeps its value
     Mixer {
         sub_track: SubTrackId,
+        /// Volume in dB, for a sub-track of an audio track
+        #[arg(long, allow_negative_numbers = true)]
+        gain_db: Option<f32>,
         #[arg(long)]
         mute: Option<bool>,
         #[arg(long)]
@@ -1092,10 +1095,12 @@ impl SubTrackCommands {
             }
             SubTrackCommands::Mixer {
                 sub_track,
+                gain_db,
                 mute,
                 solo,
             } => EditCommand::SubTrackSetMixer {
                 sub_track,
+                gain_db,
                 mute,
                 solo,
             },

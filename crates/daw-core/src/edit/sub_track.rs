@@ -1,8 +1,8 @@
 //! Edits to sub-tracks, the extra rows of clips under a track.
 
-use super::{Applied, non_empty, track_mut};
+use super::{Applied, clamp, non_empty, track_mut};
 use crate::error::{CoreError, EntityKind};
-use daw_model::{ProjectState, SubTrack, SubTrackId, TrackId};
+use daw_model::{GAIN_DB_RANGE, ProjectState, SubTrack, SubTrackId, TrackId, TrackKind};
 use std::collections::HashSet;
 
 pub(super) fn add_sub_track(
@@ -17,6 +17,7 @@ pub(super) fn add_sub_track(
         name,
         mute: false,
         solo: false,
+        gain_db: 0.0,
     };
     state.sub_tracks.insert(id, row);
     track_mut(state, track)?.sub_tracks.push(id);
@@ -70,6 +71,32 @@ pub(super) fn move_sub_track(
     }
     rows.retain(|row| *row != id);
     rows.insert(index, id);
+    Ok(())
+}
+
+pub(super) fn set_sub_track_mixer(
+    state: &mut ProjectState,
+    id: SubTrackId,
+    gain_db: Option<f32>,
+    mute: Option<bool>,
+    solo: Option<bool>,
+) -> Result<(), CoreError> {
+    let gain_db = gain_db
+        .map(|value| clamp("gain_db", value, GAIN_DB_RANGE))
+        .transpose()?;
+    if gain_db.is_some() {
+        let track = track_of(state, id)?;
+        if track_mut(state, track)?.kind != TrackKind::Audio {
+            return Err(CoreError::WrongTrackKind {
+                track: track.get(),
+                reason: "an instrument track's sub-tracks have no volume of their own",
+            });
+        }
+    }
+    let row = sub_track_mut(state, id)?;
+    row.gain_db = gain_db.unwrap_or(row.gain_db);
+    row.mute = mute.unwrap_or(row.mute);
+    row.solo = solo.unwrap_or(row.solo);
     Ok(())
 }
 

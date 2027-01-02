@@ -175,6 +175,7 @@ fn base_project() -> ProjectState {
                 name: id.to_string(),
                 mute: false,
                 solo: false,
+                gain_db: 0.0,
             };
             state.sub_tracks.insert(id, row);
             state
@@ -1193,6 +1194,7 @@ fn damaged_sub_tracks_are_refused() {
                 name: "late".to_owned(),
                 mute: false,
                 solo: false,
+                gain_db: 0.0,
             };
             let id = SubTrackId::new(state.next_id);
             state.sub_tracks.insert(id, row);

@@ -706,6 +706,7 @@ fn sub_track_header_entries(state: &ProjectState, sub_track: SubTrackId) -> Vec<
             label,
             Some(Message::Edit(EditCommand::SubTrackSetMixer {
                 sub_track,
+                gain_db: None,
                 mute,
                 solo,
             })),

@@ -30,7 +30,10 @@ impl App {
     pub(crate) fn group_message(&mut self, message: GroupMessage) {
         match message {
             GroupMessage::ToggleFold(group) => self.toggle_group(group),
-            GroupMessage::Select(group) => self.select_group(group),
+            GroupMessage::Select(group) => {
+                self.view.rows_held = true;
+                self.select_group(group);
+            }
             GroupMessage::Open(group) => self.open_group(group),
             GroupMessage::OpenMenu(group) => {
                 self.select_group(group);

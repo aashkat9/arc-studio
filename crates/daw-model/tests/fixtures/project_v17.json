@@ -1,5 +1,5 @@
 {
-  "schema_version": 16,
+  "schema_version": 17,
   "next_id": 28,
   "project_sample_rate": 48000,
   "tempo_map": {
@@ -420,7 +420,8 @@
     "25": {
       "name": "Sub-track 1",
       "mute": true,
-      "solo": false
+      "solo": false,
+      "gain_db": -6.0
     }
   },
   "groups": {

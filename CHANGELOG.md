@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2
+
+- Projects from 0.4.1 and earlier open in a new project format, which older versions cannot open. The original is kept beside it, such as `<name> (format 16).arc`.
+- A selected sub-track grows to the height of a track. On an audio track it then shows a volume slider of its own, also set with `arc sub-track mixer <id> --gain-db -6`.
+- Pan dials say **Pan** on hover, and where the sound sits while you turn them.
+- The color bar of an instrument track is solid, without the piano keys.
+- A group header's buttons, icons and volume slider are the size of its pan dial.
+- The buttons that add an effect or a container have clear edges and read better against their card.
+
 ## 0.4.1
 
 - Add a track in a wider card: filter instruments by Built in or Plugins, and start with an **Instrument rack** of several, each with its own notes, as one undo step.

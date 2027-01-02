@@ -61,7 +61,7 @@ pub(crate) struct Node {
     /// The track this node is on, however deep in containers, or `None` on the master.
     pub(crate) track: Option<TrackId>,
     pub(crate) regions: Vec<ClipRegion>,
-    /// The mute of each row of the track, the main row first and the sub-tracks by ID. Only
+    /// The gain of each row of the track, the main row first and the sub-tracks by ID. Only
     /// the first piece of a track, which has the regions, holds any.
     pub(crate) rows: Vec<RowGain>,
     /// What the track's MIDI clips play in the parts this node gets, in project time. Nodes
@@ -133,7 +133,7 @@ impl Node {
     }
 }
 
-/// Whether one row is heard: 1 or 0, or on its way between them.
+/// The gain of one row, 0 when it is not heard, or on its way to a new one.
 pub(crate) struct RowGain {
     pub(crate) row: Option<SubTrackId>,
     pub(crate) gain: Ramp,

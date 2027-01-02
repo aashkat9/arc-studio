@@ -150,9 +150,15 @@ fn print_track(
             (false, true) => "  solo",
             (true, true) => "  muted, solo",
         };
+        // Said only when it is not the unity every row starts at.
+        let volume = if sub_track.gain_db == 0.0 {
+            String::new()
+        } else {
+            format!("  {} dB", sub_track.gain_db)
+        };
         writeln!(
             out,
-            "{indent}  sub-track {sub_id} {:?}{flags}",
+            "{indent}  sub-track {sub_id} {:?}{volume}{flags}",
             sub_track.name
         )?;
     }

@@ -24,6 +24,11 @@ pub(super) fn check_mixer_values(state: &ProjectState, scope: &Scope) -> Result<
         })?;
         check_range(group.pan, PAN_RANGE, || format!("group {id} pan"))?;
     }
+    for (id, row) in &state.sub_tracks {
+        check_range(row.gain_db, GAIN_DB_RANGE, || {
+            format!("sub-track {id} gain_db")
+        })?;
+    }
     check_range(state.master.gain_db, GAIN_DB_RANGE, || {
         "master gain_db".to_owned()
     })?;

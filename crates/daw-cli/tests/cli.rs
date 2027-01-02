@@ -1551,7 +1551,7 @@ fn sub_tracks_are_edited_one_command_at_a_time() {
     assert_eq!(rows(&project), json!([number(&second), number(&first)]));
     assert_eq!(
         project["sub_tracks"][&first],
-        json!({ "name": "Counter", "mute": true, "solo": true })
+        json!({ "name": "Counter", "mute": true, "solo": true, "gain_db": 0.0 })
     );
     let summary = ok(&project_file, &["inspect"]);
     assert!(

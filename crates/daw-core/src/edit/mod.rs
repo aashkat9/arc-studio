@@ -75,6 +75,7 @@ use placement::split_placements;
 use sub_track::add_sub_track;
 use sub_track::move_sub_track;
 use sub_track::remove_sub_track;
+use sub_track::set_sub_track_mixer;
 use sub_track::sub_track_mut;
 use track::add_send;
 use track::move_track;
@@ -232,13 +233,10 @@ fn run(
         }
         EditCommand::SubTrackSetMixer {
             sub_track,
+            gain_db,
             mute,
             solo,
-        } => {
-            let row = sub_track_mut(state, sub_track)?;
-            row.mute = mute.unwrap_or(row.mute);
-            row.solo = solo.unwrap_or(row.solo);
-        }
+        } => set_sub_track_mixer(state, sub_track, gain_db, mute, solo)?,
         EditCommand::GroupAdd { name, tracks } => return add_group(state, name, &tracks),
         EditCommand::GroupRemove { group } => remove_group(state, group)?,
         EditCommand::GroupMove { group, index } => move_group(state, group, index)?,

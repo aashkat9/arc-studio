@@ -61,7 +61,7 @@ pub(super) fn set_regions(
     Ok(length_samples)
 }
 
-/// The rows of `track`, each resting where its mute and solo put it.
+/// The rows of `track`, each resting at its volume, or at nothing when mute or solo silence it.
 fn row_gains(state: &ProjectState, track: TrackId) -> Vec<RowGain> {
     let playing = state.rows_playing(track);
     let sub_tracks = state.tracks.get(&track).into_iter();
@@ -76,7 +76,14 @@ fn row_gains(state: &ProjectState, track: TrackId) -> Vec<RowGain> {
     rows.sort_unstable();
     rows.into_iter()
         .map(|row| {
-            let gain = if playing.contains(&row) { 1.0 } else { 0.0 };
+            let volume_db = row
+                .and_then(|id| state.sub_tracks.get(&id))
+                .map_or(0.0, |sub| sub.gain_db);
+            let gain = if playing.contains(&row) {
+                db_to_gain(volume_db)
+            } else {
+                0.0
+            };
             RowGain {
                 row,
                 gain: Ramp::new(gain),

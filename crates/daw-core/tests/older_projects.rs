@@ -314,6 +314,8 @@ fn a_project_from_before_groups_keeps_its_order_and_routing() {
     let [drums, bus, vocals] = [1, 2, 3].map(TrackId::new);
     assert_eq!(state.tracks_in_order(), [vocals, drums, bus]);
     assert!(state.groups.is_empty());
+    assert!(state.sub_tracks.values().all(|row| row.gain_db == 0.0));
+    assert!(!state.sub_tracks.is_empty());
     assert_eq!(state.tracks[&drums].output, OutputTarget::Bus(bus));
     assert_eq!(state.tracks[&vocals].output, OutputTarget::Parent);
     assert_eq!(state.routing.sends[0].from, MixerChannel::Track(vocals));
@@ -351,4 +353,28 @@ fn a_damaged_track_order_or_send_is_refused() {
             "{opened:?}"
         );
     }
+}
+
+/// `format_16.arc` was written before sub-tracks had a volume: an audio track with a soloed
+/// sub-track that holds a clip.
+#[test]
+fn a_project_from_before_row_volumes_opens_with_them_at_unity() {
+    init_state_dir();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("Song.arc");
+    fs::copy(fixtures().join("format_16.arc"), &path).unwrap();
+    let before = project_json(&path);
+
+    let mut session = open(&path);
+
+    let state = session.state();
+    assert_eq!(state.schema_version, SCHEMA_VERSION);
+    let row = state.sub_tracks.values().next().expect("the sub-track");
+    assert_eq!((row.gain_db, row.solo), (0.0, true));
+    edit(&mut session);
+    session.save().unwrap();
+    assert_eq!(
+        project_json(&dir.path().join("Song (format 16).arc")),
+        before
+    );
 }

@@ -1614,6 +1614,20 @@ fn a_row_fades_out_and_in_without_touching_the_others() {
 }
 
 #[test]
+fn a_row_plays_at_its_volume_and_glides_to_a_new_one() {
+    let mut rig = RowRig::new();
+    rig.controller.play();
+    let mut out = rig.fill(4);
+    // -6.0206 dB is half.
+    rig.project.row(rig.row).gain_db = -6.020_6;
+    rig.sync();
+    let quieter = rig.fill(10);
+    assert_all_close(&quieter[ROW_FADE..], &[0.5; 10 * BLOCK - ROW_FADE], 1e-5);
+    out.extend(quieter);
+    assert_no_click(&out);
+}
+
+#[test]
 fn a_second_swap_continues_a_row_fade() {
     let mut rig = RowRig::new();
     rig.controller.play();

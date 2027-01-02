@@ -51,7 +51,13 @@ fn is_live_edit(command: &EditCommand) -> bool {
         | EditCommand::MidiNoteAdd { .. }
         | EditCommand::MidiNoteSet { .. }
         | EditCommand::MidiNoteRemove { .. }
-        | EditCommand::MidiControllerSet { .. } => true,
+        | EditCommand::MidiControllerSet { .. }
+        | EditCommand::SubTrackSetMixer {
+            gain_db: Some(_),
+            mute: None,
+            solo: None,
+            ..
+        } => true,
         EditCommand::TrackSetMixer {
             gain_db,
             pan,

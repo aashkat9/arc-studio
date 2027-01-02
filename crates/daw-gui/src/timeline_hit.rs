@@ -343,6 +343,7 @@ mod tests {
             name: "Fills".to_owned(),
             mute: false,
             solo: false,
+            gain_db: 0.0,
         };
         state.sub_tracks.insert(sub_track, sub);
         let track = state.tracks_in_order()[0];
