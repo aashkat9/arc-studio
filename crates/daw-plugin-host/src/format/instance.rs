@@ -44,10 +44,11 @@ impl Backend {
         &mut self,
         config: ProcessConfig,
         params: &[(u32, f64)],
+        side_inputs: &[u32],
     ) -> Result<Activation, PluginHostError> {
         match self {
-            Self::Clap(instance) => instance.activate(config, params),
-            Self::Vst3(instance) => instance.activate(config, params),
+            Self::Clap(instance) => instance.activate(config, params, side_inputs),
+            Self::Vst3(instance) => instance.activate(config, params, side_inputs),
         }
     }
 

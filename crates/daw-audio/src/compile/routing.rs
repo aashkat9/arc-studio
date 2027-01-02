@@ -3,15 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use daw_math::db_to_gain;
-use daw_model::{MixerChannel, ProjectState};
+use daw_model::{MixerChannel, ProjectState, SidechainSource};
 
 use super::pieces::Pieces;
 use crate::error::EngineError;
-use crate::graph::NodeOwner;
+use crate::graph::{NodeInput, NodeOwner};
 
 pub(super) struct EdgeSpec {
     pub(super) from: usize,
     pub(super) to: usize,
+    pub(super) input: NodeInput,
     pub(super) gain: f32,
     pub(super) pre_fader: bool,
 }
@@ -91,6 +92,7 @@ pub(super) fn collect_edges(
         edges.push(EdgeSpec {
             from: pieces.last[&NodeOwner::from(channel)],
             to,
+            input: NodeInput::Main,
             gain: 1.0,
             pre_fader: false,
         });
@@ -105,9 +107,32 @@ pub(super) fn collect_edges(
         edges.push(EdgeSpec {
             from,
             to,
+            input: NodeInput::Main,
             gain: db_to_gain(send.gain_db),
             pre_fader: send.pre_fader,
         });
     }
     Ok(edges)
+}
+
+/// The connections into side inputs. One whose source or receiver does not run, because it is
+/// bypassed or in a bypassed container, has no pieces to connect and is left out.
+pub(super) fn side_edges(state: &ProjectState, pieces: &Pieces) -> Vec<EdgeSpec> {
+    let sidechains = state.routing.sidechains.iter();
+    sidechains
+        .filter_map(|tap| {
+            let source = match tap.from {
+                SidechainSource::Track(id) => NodeOwner::Track(id),
+                SidechainSource::Group(id) => NodeOwner::Group(id),
+                SidechainSource::Chain(id) => NodeOwner::Chain(id),
+            };
+            Some(EdgeSpec {
+                from: *pieces.last.get(&source)?,
+                to: *pieces.receivers.get(&tap.to_device)?,
+                input: NodeInput::Side(tap.port),
+                gain: 1.0,
+                pre_fader: tap.pre_fader,
+            })
+        })
+        .collect()
 }

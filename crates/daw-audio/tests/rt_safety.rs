@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
-use common::{SAMPLE_RATE, TestProject, cc, note};
+use common::{SAMPLE_RATE, SideProbe, TestProject, cc, note};
 use daw_audio::{PluginNode, QueueSizes, compile, engine_pair, offline_config};
 use daw_dsp::{AudioBuffers, AudioProcessor, ProcessConfig, ProcessContext, create_processor};
 use daw_model::{
-    DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DrumParam, EQ_BAND_COUNT, EqParam,
-    ExternalDevice, GainParam, GainParams, NoteSupport, OutputTarget, ParamId, ParametricEqParams,
-    PluginFormat, PluginStateRef, StockDevice, SynthParam, SynthParams,
+    DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, DrumParam, EQ_BAND_COUNT,
+    EqParam, ExternalDevice, GainParam, GainParams, NoteSupport, OutputTarget, ParamId,
+    ParametricEqParams, PluginFormat, PluginStateRef, SidechainSource, StockDevice, SynthParam,
+    SynthParams,
 };
 use daw_test_plugins::{TestPlugins, both_formats};
 
@@ -450,6 +451,7 @@ fn a_graph_with_plugin_nodes_does_not_allocate(plugins: &TestPlugins) {
             state: None,
             origin: Default::default(),
             params: Vec::new(),
+            side_inputs: Vec::new(),
             has_editor: false,
         };
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -458,6 +460,58 @@ fn a_graph_with_plugin_nodes_does_not_allocate(plugins: &TestPlugins) {
             .unwrap();
         nodes.insert(id, node);
     }
+    // "Side Input" on a second track, fed by the first.
+    let (stem, plugin_id) = plugins.side_input(2);
+    let side_bundle = plugins.install(&dir.path().join("side"), stem).unwrap();
+    let receiver = project.add_track(OutputTarget::Parent);
+    let id = DeviceId::new(project.state.allocate_id());
+    let external = ExternalDevice {
+        format: plugins.format,
+        plugin_id: plugin_id.to_owned(),
+        plugin_name: plugin_id.to_owned(),
+        vendor: String::new(),
+        plugin_version: String::new(),
+        category: DeviceCategory::Effect,
+        bundle_hint: None,
+        state: PluginStateRef::default(),
+        params: Default::default(),
+        pinned_params: Vec::new(),
+        overlapping_notes: None,
+    };
+    project.state.devices.insert(
+        id,
+        DeviceInstance {
+            id,
+            name: "side".to_owned(),
+            bypassed: false,
+            kind: DeviceKind::External(external),
+        },
+    );
+    let chain = &mut project
+        .state
+        .tracks
+        .get_mut(&receiver)
+        .unwrap()
+        .device_chain;
+    chain.push(id);
+    project.add_sidechain(SidechainSource::Track(track), false, id, 1);
+    let request = NodeRequest {
+        device: id,
+        name: plugin_id.to_owned(),
+        bundle: side_bundle,
+        plugin_id: plugin_id.to_owned(),
+        category: DeviceCategory::Effect,
+        state: None,
+        origin: Default::default(),
+        params: Vec::new(),
+        side_inputs: vec![1],
+        has_editor: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (node, _) = PluginHost::global()
+        .create(request, config, deadline)
+        .unwrap();
+    nodes.insert(id, node);
     let notes: Vec<_> = (0..200)
         .map(|i| note(i * 70, 200, (i % 100) as u8 + 20))
         .collect();
@@ -579,6 +633,7 @@ fn flushing_and_swapping_plugins_does_not_allocate(plugins: &TestPlugins) {
             state: None,
             origin: Default::default(),
             params: Vec::new(),
+            side_inputs: Vec::new(),
             has_editor: false,
         };
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -895,6 +950,57 @@ fn groups_change_without_allocating() {
                 controller.sync(&project.state, &project.assets).unwrap();
             }
             _ => {}
+        }
+        controller
+            .maintain(&project.state, &project.assets)
+            .unwrap();
+
+        assert_no_alloc(|| engine.fill(&mut output, 2));
+        peak = output
+            .iter()
+            .fold(peak, |peak, sample| peak.max(sample.abs()));
+    }
+
+    assert!(peak > 0.0);
+}
+
+#[test]
+fn sidechains_play_and_change_without_allocating() {
+    let mut project = TestProject::new();
+    let [kick, snare, bass] = [(); 3].map(|()| project.add_track(OutputTarget::Parent));
+    let frames = BLOCK_FRAMES * BLOCKS;
+    for track in [kick, snare, bass] {
+        project.place_audio(track, sine(frames), 0, 100_000);
+    }
+    let receiver = project.add_plugin(DeviceTarget::Track(bass));
+    let (mut controller, mut engine) = engine_pair(
+        offline_config(SAMPLE_RATE),
+        SAMPLE_RATE,
+        QueueSizes::default(),
+    )
+    .unwrap();
+    let node = PluginNode {
+        processor: Box::new(SideProbe::new(32)),
+        generation: 0,
+        params: BTreeMap::new(),
+    };
+    controller.offer_plugin_node(receiver, node);
+    controller.sync(&project.state, &project.assets).unwrap();
+    controller.play();
+    let mut output = vec![0.0_f32; 256 * 2];
+    let mut peak = 0.0_f32;
+
+    for call in 0..500_usize {
+        match call % 60 {
+            5 => project.add_sidechain(SidechainSource::Track(kick), true, receiver, 1),
+            15 => project.state.routing.sidechains[0].pre_fader = false,
+            25 => project.state.routing.sidechains[0].from = SidechainSource::Track(snare),
+            35 => project.state.tracks.get_mut(&snare).unwrap().mute ^= true,
+            45 => project.state.routing.sidechains.clear(),
+            _ => {}
+        }
+        if matches!(call % 60, 5 | 15 | 25 | 35 | 45) {
+            controller.sync(&project.state, &project.assets).unwrap();
         }
         controller
             .maintain(&project.state, &project.assets)

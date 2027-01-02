@@ -5,8 +5,8 @@ mod common;
 use daw_core::{ProcessKind, Session};
 use daw_model::{
     Chain, ChainId, ClipId, DeviceCategory, DeviceId, DeviceKind, DeviceTarget, EditCommand,
-    GainParams, OutputTarget, PartNumber, ProjectState, SidechainEdge, StockDevice, Tick, TrackId,
-    TrackKind,
+    GainParams, OutputTarget, PartNumber, ProjectState, SidechainSource, StockDevice, Tick,
+    TrackId, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -44,6 +44,29 @@ fn add_gain(session: &mut Session, target: DeviceTarget) -> DeviceId {
             device: gain(),
         },
     ))
+}
+
+fn add_plugin(session: &mut Session, target: DeviceTarget) -> DeviceId {
+    DeviceId::new(created(
+        session,
+        EditCommand::DeviceInsert {
+            target,
+            index: None,
+            name: None,
+            device: common::absent_plugin(DeviceCategory::Effect),
+        },
+    ))
+}
+
+fn feed(session: &mut Session, from: SidechainSource, to_device: DeviceId) {
+    session
+        .apply(EditCommand::RoutingSetSidechain {
+            to_device,
+            port: 1,
+            from,
+            pre_fader: true,
+        })
+        .unwrap();
 }
 
 fn wrap(session: &mut Session, devices: &[DeviceId]) -> DeviceId {
@@ -283,24 +306,11 @@ fn removing_a_chain_drops_the_sidechains_into_it() {
     let dir = TempDir::new().unwrap();
     let mut session = new_session(&dir);
     let source = add_track(&mut session, "Kick", TrackKind::Audio);
-    let gain = add_gain(&mut session, DeviceTarget::Master);
-    let container = wrap(&mut session, &[gain]);
+    let plugin = add_plugin(&mut session, DeviceTarget::Master);
+    let container = wrap(&mut session, &[plugin]);
     let first = chains_of(session.state(), container)[0];
     add_chain(&mut session, container, None);
-    session.save().unwrap();
-    let path = common::project_path(&dir, "containers.arc");
-    drop(session);
-    // No command makes a sidechain yet.
-    common::edit_project_json(&path, |project| {
-        project["routing"]["sidechains"] = serde_json::to_value([SidechainEdge {
-            from_track: source,
-            to_device: gain,
-            port: 0,
-        }])
-        .unwrap();
-    });
-    let mut session = Session::open(&path, ProcessKind::Cli).unwrap().0;
-    assert_eq!(session.state().routing.sidechains.len(), 1);
+    feed(&mut session, SidechainSource::Track(source), plugin);
 
     session
         .apply(EditCommand::ChainRemove { chain: first })
@@ -502,21 +512,15 @@ fn a_moved_device_keeps_its_sidechain() {
     let dir = TempDir::new().unwrap();
     let mut session = new_session(&dir);
     let source = add_track(&mut session, "Kick", TrackKind::Audio);
-    let gain = add_gain(&mut session, DeviceTarget::Master);
-    session.save().unwrap();
-    drop(session);
-    let path = common::project_path(&dir, "containers.arc");
-    common::edit_project_json(&path, |project| {
-        project["routing"]["sidechains"] =
-            serde_json::json!([{ "from_track": source, "to_device": gain, "port": 0 }]);
-    });
-    let mut session = Session::open(&path, ProcessKind::Cli).unwrap().0;
+    let bass = add_track(&mut session, "Bass", TrackKind::Audio);
+    let plugin = add_plugin(&mut session, DeviceTarget::Master);
+    feed(&mut session, SidechainSource::Track(source), plugin);
 
     session
-        .apply(move_to(gain, DeviceTarget::Track(source), 0))
+        .apply(move_to(plugin, DeviceTarget::Track(bass), 0))
         .unwrap();
 
-    assert_eq!(session.state().routing.sidechains[0].to_device, gain);
+    assert_eq!(session.state().routing.sidechains[0].to_device, plugin);
 }
 
 #[test]
@@ -1084,4 +1088,160 @@ fn an_effect_chain_keeps_its_own_name() {
 
     let kept = ("Dry".to_owned(), "Trim".to_owned());
     assert_eq!(names(&session, only, effect), kept);
+}
+
+#[test]
+fn removing_a_source_removes_its_sidechains() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let kick = add_track(&mut session, "Kick", TrackKind::Audio);
+    let snare = add_track(&mut session, "Snare", TrackKind::Audio);
+    let group = daw_model::GroupId::new(created(
+        &mut session,
+        EditCommand::GroupAdd {
+            name: None,
+            tracks: vec![snare],
+        },
+    ));
+    // The receiver is on the master, which everything may feed.
+    let receiver = add_plugin(&mut session, DeviceTarget::Master);
+    let effect = add_gain(&mut session, DeviceTarget::Track(kick));
+    let inner = wrap(&mut session, &[effect]);
+    let chain = chains_of(session.state(), inner)[0];
+    let outer = wrap(&mut session, &[inner]);
+    // A container with two chains, as it keeps at least one.
+    let other = add_gain(&mut session, DeviceTarget::Track(kick));
+    let pair = wrap(&mut session, &[other]);
+    session
+        .apply(EditCommand::ChainAdd {
+            container: pair,
+            name: None,
+            part: None,
+            device: None,
+        })
+        .unwrap();
+    let spare = chains_of(session.state(), pair)[0];
+
+    let cases = [
+        (
+            SidechainSource::Track(kick),
+            EditCommand::TrackRemove { track: kick },
+        ),
+        (
+            SidechainSource::Group(group),
+            EditCommand::GroupRemove { group },
+        ),
+        (
+            SidechainSource::Chain(spare),
+            EditCommand::ChainRemove { chain: spare },
+        ),
+        (
+            SidechainSource::Chain(chain),
+            EditCommand::DeviceRemove { device: outer },
+        ),
+        (
+            SidechainSource::Chain(chain),
+            EditCommand::ContainerUnwrap { container: inner },
+        ),
+    ];
+    for (source, removal) in cases {
+        feed(&mut session, source, receiver);
+        let before = session.state().clone();
+
+        session.apply(removal).unwrap();
+
+        assert!(session.state().routing.sidechains.is_empty(), "{source}");
+        assert!(session.undo().unwrap());
+        assert_eq!(session.state(), &before, "{source}");
+    }
+}
+
+#[test]
+fn moving_either_end_keeps_the_sidechain() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let drums = add_track(&mut session, "Drums", TrackKind::Audio);
+    let bass = add_track(&mut session, "Bass", TrackKind::Audio);
+    let effect = add_gain(&mut session, DeviceTarget::Track(drums));
+    let container = wrap(&mut session, &[effect]);
+    let chain = chains_of(session.state(), container)[0];
+    add_chain(&mut session, container, None);
+    let receiver = add_plugin(&mut session, DeviceTarget::Track(bass));
+    feed(&mut session, SidechainSource::Chain(chain), receiver);
+    let edge = session.state().routing.sidechains.clone();
+
+    for command in [
+        move_to(receiver, DeviceTarget::Master, 0),
+        EditCommand::ChainMove { chain, index: 1 },
+        EditCommand::TrackMove {
+            track: drums,
+            index: 1,
+            group: None,
+        },
+        EditCommand::DeviceWrap {
+            devices: vec![receiver],
+            name: None,
+        },
+    ] {
+        session.apply(command).unwrap();
+        assert_eq!(session.state().routing.sidechains, edge);
+    }
+}
+
+#[test]
+fn setting_an_input_again_replaces_its_source() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let kick = add_track(&mut session, "Kick", TrackKind::Audio);
+    let snare = add_track(&mut session, "Snare", TrackKind::Audio);
+    let receiver = add_plugin(&mut session, DeviceTarget::Master);
+    feed(&mut session, SidechainSource::Track(kick), receiver);
+    let first = session.state().routing.sidechains.clone();
+
+    feed(&mut session, SidechainSource::Track(snare), receiver);
+
+    let sidechains = &session.state().routing.sidechains;
+    assert_eq!(sidechains.len(), 1);
+    assert_eq!(sidechains[0].from, SidechainSource::Track(snare));
+    assert!(session.undo().unwrap());
+    assert_eq!(session.state().routing.sidechains, first);
+    assert!(session.undo().unwrap());
+    assert!(session.state().routing.sidechains.is_empty());
+}
+
+#[test]
+fn an_input_without_a_source_cannot_be_disconnected() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let receiver = add_plugin(&mut session, DeviceTarget::Master);
+
+    let refused = session.apply(EditCommand::RoutingRemoveSidechain {
+        to_device: receiver,
+        port: 1,
+    });
+
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "sidechain 1 does not exist"
+    );
+}
+
+#[test]
+fn a_sidechain_into_a_built_in_device_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let kick = add_track(&mut session, "Kick", TrackKind::Audio);
+    let built_in = add_gain(&mut session, DeviceTarget::Master);
+
+    let refused = session.apply(EditCommand::RoutingSetSidechain {
+        to_device: built_in,
+        port: 1,
+        from: SidechainSource::Track(kick),
+        pre_fader: true,
+    });
+
+    assert!(
+        matches!(refused, Err(daw_core::CoreError::NotAPlugin(_))),
+        "{refused:?}"
+    );
 }

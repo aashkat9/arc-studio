@@ -9,6 +9,7 @@ use crate::app::App;
 use crate::arrange_rows::RowKind;
 use crate::context_menu::MenuSubject;
 use crate::dock::DockTab;
+use crate::removal::Removal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMessage {
@@ -42,8 +43,8 @@ impl App {
             }
             GroupMessage::GroupSelection => self.add_group(self.selected_track_list()),
             GroupMessage::Add => self.add_group(Vec::new()),
-            GroupMessage::Ungroup(group) => self.ungroup(group),
-            GroupMessage::Delete(group) => self.delete_group(group),
+            GroupMessage::Ungroup(group) => self.request_removal(Removal::Ungroup(group)),
+            GroupMessage::Delete(group) => self.request_removal(Removal::Group(group)),
         }
     }
 
@@ -171,52 +172,6 @@ impl App {
                 .unfolded_strips
                 .remove(&DeviceTarget::Group(group));
             self.select_group(group);
-        }
-    }
-
-    fn ungroup(&mut self, group: GroupId) {
-        let Some(found) = self.project().and_then(|state| state.groups.get(&group)) else {
-            return;
-        };
-        let (name, effects) = (found.name.clone(), found.device_chain.len());
-        if self
-            .apply_edit(EditCommand::GroupRemove { group })
-            .is_none()
-        {
-            return;
-        }
-        let message = match effects {
-            0 => return,
-            1 => format!("{name} was ungrouped and its 1 effect was removed"),
-            _ => format!("{name} was ungrouped and its {effects} effects were removed"),
-        };
-        if let Some(after) = self.project().cloned() {
-            self.offer_undo(message, after);
-        }
-    }
-
-    pub(crate) fn delete_group(&mut self, group: GroupId) {
-        let Some(found) = self.project().and_then(|state| state.groups.get(&group)) else {
-            return;
-        };
-        let name = found.name.clone();
-        let tracks = found.tracks.clone();
-        let message = match tracks.len() {
-            0 => format!("{name} was deleted"),
-            1 => format!("{name} and its 1 track were deleted"),
-            count => format!("{name} and its {count} tracks were deleted"),
-        };
-        self.begin_gesture("Delete group".to_owned());
-        if self.gesture.is_none() {
-            return;
-        }
-        for track in tracks {
-            self.apply_edit(EditCommand::TrackRemove { track });
-        }
-        self.apply_edit(EditCommand::GroupRemove { group });
-        self.end_gesture();
-        if let Some(after) = self.project().cloned() {
-            self.offer_undo(message, after);
         }
     }
 }

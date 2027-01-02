@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use common::{edit_project_json, init_state_dir, project_json};
 use daw_core::{CoreError, ProcessKind, Session, read_project, render_mixdown};
 use daw_model::{
-    Clip, ClipId, DeviceKind, EditCommand, MixerChannel, OutputTarget, PartNumber, SCHEMA_VERSION,
-    TrackId,
+    Clip, ClipId, DeviceId, DeviceKind, EditCommand, MixerChannel, OutputTarget, PartNumber,
+    SCHEMA_VERSION, SidechainEdge, SidechainSource, TrackId,
 };
 use tempfile::TempDir;
 
@@ -377,4 +377,29 @@ fn a_project_from_before_row_volumes_opens_with_them_at_unity() {
         project_json(&dir.path().join("Song (format 16).arc")),
         before
     );
+}
+
+/// `format_17.arc` was written before a sidechain said where it is tapped: an audio track
+/// "Kick" with one hand-written sidechain into a plugin on "Bass".
+#[test]
+fn a_format_17_sidechain_becomes_a_pre_fader_one() {
+    init_state_dir();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("Song.arc");
+    fs::copy(fixtures().join("format_17.arc"), &path).unwrap();
+
+    let session = open(&path);
+
+    assert_eq!(
+        session.state().routing.sidechains,
+        [SidechainEdge {
+            from: SidechainSource::Track(TrackId::new(1)),
+            pre_fader: true,
+            to_device: DeviceId::new(7),
+            port: 1,
+        }]
+    );
+    let out = dir.path().join("out.wav");
+    render_mixdown(&path, &read_project(&path).unwrap(), &out).unwrap();
+    assert!(fs::metadata(out).unwrap().len() > 10_000);
 }

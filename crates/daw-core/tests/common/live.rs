@@ -51,6 +51,9 @@ fn catalog(clap_pick: Pick, vst3_pick: Pick) {
         };
         let clap = install(&CLAP, "clap", clap_pick);
         let vst3 = install(&VST3, "vst3", vst3_pick);
+        // "Side Input", which for CLAP is only in a bundle with that name.
+        let side_input = CLAP.side_input(2);
+        let clap_side = install(&CLAP, "clap", side_input);
         write_catalog(&[
             Listed {
                 plugins: &CLAP,
@@ -60,6 +63,16 @@ fn catalog(clap_pick: Pick, vst3_pick: Pick) {
             Listed {
                 plugins: &VST3,
                 gain: vst3_pick.1,
+                bundle: &vst3,
+            },
+            Listed {
+                plugins: &CLAP,
+                gain: side_input.1,
+                bundle: &clap_side,
+            },
+            Listed {
+                plugins: &VST3,
+                gain: VST3.side_input(2).1,
                 bundle: &vst3,
             },
         ]);

@@ -15,10 +15,10 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use daw_core::{
     OpenReport, ProcessKind, RenderOptions, Session, apply_overlap_spread, export_midi,
-    read_project, render_mixdown_cancellable, spread_overlaps,
+    lost_connections, read_project, render_mixdown_cancellable, spread_overlaps,
 };
 use daw_model::brand::{APP_NAME, CLI_NAME, PROJECT_EXTENSION};
-use daw_model::{ClipId, EditCommand, TrackId};
+use daw_model::{ClipId, EditCommand, ProjectState, TrackId};
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use commands::{
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::New { sample_rate, bpm } => new_project(&project, sample_rate, bpm),
         Command::Inspect { json } => inspect_project(&project, json),
-        Command::Batch { script } => run_batch(&project, &script),
+        Command::Batch { script, force } => run_batch(&project, &script, force),
         Command::Render { out, no_plugins } => render(&project, &out, !no_plugins),
         Command::ExportMidi { clip, out, track } => export_midi_clip(&project, clip, track, &out),
         Command::Play {
@@ -125,7 +125,10 @@ fn main() -> Result<()> {
         Command::Edit(EditCommands::SubTrack(SubTrackCommands::Spread { track })) => {
             spread_to_sub_tracks(&project, track)
         }
-        Command::Edit(edit) => run_edit(&project, edit.into_edit_command()?),
+        Command::Edit(edit) => {
+            let forced = edit.forced();
+            run_edit(&project, edit.into_edit_command()?, forced)
+        }
     }
 }
 
@@ -193,12 +196,20 @@ fn export_midi_clip(
     Ok(())
 }
 
-fn run_edit(project: &Path, command: EditCommand) -> Result<()> {
+fn run_edit(project: &Path, command: EditCommand, forced: bool) -> Result<()> {
     let mut session = open_session(project)?;
     let silent_before = parts::silent_parts(session.state());
     let dropped = device::dropped_mixer_warning(session.state(), &command);
+    let missing_input = device::missing_input_warning(session.state(), &command);
+    let before = session.state().clone();
     let applied = session.apply(command)?;
+    if !forced {
+        refuse_losses(&before, session.state())?;
+    }
     save(&mut session)?;
+    if let Some(warning) = missing_input {
+        eprintln!("warning: {warning}");
+    }
     if let Some(warning) = dropped {
         eprintln!("warning: {warning}");
     }
@@ -232,10 +243,29 @@ fn spread_to_sub_tracks(project: &Path, track: TrackId) -> Result<()> {
     Ok(())
 }
 
-fn run_batch(project: &Path, script: &Path) -> Result<()> {
+/// Fails when the edits disconnected something that is still there, naming each.
+fn refuse_losses(before: &ProjectState, after: &ProjectState) -> Result<()> {
+    let lost = lost_connections(before, after);
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let lines: String = lost.iter().map(|lost| format!("\n  {lost}")).collect();
+    bail!(
+        "other parts of the project use it, so nothing was changed:{lines}\n\
+         run it again with --force to go ahead"
+    );
+}
+
+fn run_batch(project: &Path, script: &Path, forced: bool) -> Result<()> {
     let mut session = open_session(project)?;
     let silent_before = parts::silent_parts(session.state());
-    if let Err(error) = batch::run(&mut session, script) {
+    let before = session.state().clone();
+    let mut result = batch::run(&mut session, script);
+    // The whole script counts: it may give a connection another end before it saves.
+    if result.is_ok() && !forced {
+        result = refuse_losses(&before, session.state());
+    }
+    if let Err(error) = result {
         // An import may have brought an older project up to date before the script failed.
         report_kept_original(&mut session);
         if let Err(cleanup) = session.discard_unsaved_imports() {

@@ -24,6 +24,8 @@ pub struct NodeRequest {
     pub origin: PluginStateRef,
     /// Parameter values set after the state, by parameter ID.
     pub params: Vec<(u32, f64)>,
+    /// The side inputs that have a source, in order.
+    pub side_inputs: Vec<u32>,
     /// Whether the scan saw a window. A VST3 plugin is not asked again, as finding out may
     /// build the whole window; a CLAP plugin is.
     pub has_editor: bool,
@@ -37,6 +39,8 @@ pub(crate) struct Activation {
     pub(crate) note_support: NoteSupport,
     /// Whether the plugin replaces the block it processes.
     pub(crate) has_output: bool,
+    /// Whether the plugin has to be restarted to switch a side input.
+    pub(crate) switches_inputs: bool,
 }
 
 /// What kind of editor was created.

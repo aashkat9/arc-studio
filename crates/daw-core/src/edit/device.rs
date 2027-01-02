@@ -8,6 +8,7 @@ use crate::error::{CoreError, EntityKind};
 use daw_model::{
     ChainId, DeviceCategory, DeviceId, DeviceInstance, DeviceKind, DeviceTarget, ExternalDevice,
     ExternalParam, MAX_PINNED_PARAMS, ParamError, ParamId, PluginParamInfo, ProjectState,
+    SidechainSource,
 };
 
 /// Adds a device to a chain, at the end unless `index` says where.
@@ -125,9 +126,11 @@ pub(super) fn forget_device(state: &mut ProjectState, device: DeviceId) {
 
 /// Drops a chain that no container lists any more, with its devices.
 pub(super) fn forget_chain(state: &mut ProjectState, chain: ChainId) {
+    let source = SidechainSource::Chain(chain);
     let Some(chain) = state.chains.remove(&chain) else {
         return;
     };
+    state.routing.sidechains.retain(|tap| tap.from != source);
     for device in chain.devices {
         forget_device(state, device);
     }

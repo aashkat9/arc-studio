@@ -99,12 +99,26 @@ pub struct PluginInfo {
     pub audio_inputs: Vec<u32>,
     /// Channels of each audio output port.
     pub audio_outputs: Vec<u32>,
+    /// Its inputs beside the main one. `None` in a list written before Arc recorded them.
+    #[serde(default)]
+    pub side_inputs: Option<Vec<SideInput>>,
     /// Whether it has a note input Arc can send to.
     pub receives_midi: bool,
     /// Whether it has its own editor window.
     pub has_gui: bool,
     /// Its parameters.
     pub params: Vec<PluginParamInfo>,
+}
+
+/// An audio input of a plugin beside its main one, which another track can feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideInput {
+    /// The port in CLAP, the bus in VST3, counted from 0 among the audio inputs.
+    pub port: u32,
+    /// Display name.
+    pub name: String,
+    /// How many channels it has.
+    pub channels: u32,
 }
 
 /// One parameter of a plugin.
@@ -220,6 +234,7 @@ mod tests {
             bridged: false,
             audio_inputs: Vec::new(),
             audio_outputs: Vec::new(),
+            side_inputs: Some(Vec::new()),
             receives_midi: false,
             has_gui: false,
             params: Vec::new(),
@@ -298,6 +313,7 @@ mod tests {
                 bridged: false,
                 audio_inputs: vec![2],
                 audio_outputs: vec![2],
+                side_inputs: Some(Vec::new()),
                 receives_midi: false,
                 has_gui: true,
                 params: vec![PluginParamInfo {

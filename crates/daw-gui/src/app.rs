@@ -39,6 +39,7 @@ use crate::layout;
 use crate::library_drag::{self, DragMessage};
 use crate::menus;
 use crate::meter_ballistics::StereoMeter;
+use crate::removal::Removal;
 use crate::sub_tracks::SubTrackMessage;
 use crate::timeline_math::{EXIT_SECONDS, Snap, SnapSetting, Viewport};
 use crate::toolbar::Tool;
@@ -152,6 +153,8 @@ pub enum Message {
     Undo,
     Redo,
     Edit(EditCommand),
+    /// Removes something others may depend on, asking first when they do.
+    Remove(Removal),
     EndGesture,
     /// One step of a drag: the first one opens the gesture, `EndGesture` closes it.
     DragEdit(String, EditCommand),
@@ -518,6 +521,8 @@ pub struct App {
     pub(crate) plugin_catalog: PluginCatalog,
     /// A plugin scan is running. It outlives a change of project.
     pub(crate) scanning: bool,
+    /// Whether this run has filled in what an older plugin list lacks.
+    pub(crate) side_inputs_looked_for: bool,
     /// The device a state file picker was opened for.
     pub(crate) state_file_device: Option<DeviceId>,
 }
@@ -562,6 +567,7 @@ impl App {
             file_dialog_open: false,
             plugin_catalog: PluginCatalog::default(),
             scanning: false,
+            side_inputs_looked_for: false,
             state_file_device: None,
         }
     }
@@ -1039,6 +1045,7 @@ impl App {
                 self.redo();
             }
             Message::Edit(command) => self.apply_noting_arrival(command),
+            Message::Remove(removal) => self.request_removal(removal),
             Message::EndGesture => self.end_gesture(),
             Message::DragEdit(label, command) => {
                 self.drag_edit(label, command);
@@ -1164,8 +1171,14 @@ impl App {
 
     /// One read of the engine per tick: telemetry resets the meter peaks.
     fn tick(&mut self) -> Task<Message> {
+        // The plugin list is read on the way in, where no task can be returned.
+        let scan = if self.side_inputs_looked_for {
+            Task::none()
+        } else {
+            self.complete_plugin_list()
+        };
         let Some(session) = self.session.as_mut() else {
-            return Task::none();
+            return scan;
         };
         let events = match session.poll_audio() {
             Ok(events) => events,
@@ -1229,7 +1242,7 @@ impl App {
             self.release_piano_roll();
             self.caches.clear();
         }
-        follow_up
+        Task::batch([scan, follow_up])
     }
 
     /// Moves every meter on by `seconds`, with the peaks of the latest telemetry. A track the

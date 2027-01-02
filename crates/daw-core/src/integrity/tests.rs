@@ -7,7 +7,7 @@ use super::scope::Selection;
 use daw_model::{
     Asset, DeviceInstance, GainParams, Group, GroupId, LayoutItem, MidiController, MidiNote,
     MidiPart, MixerChannel, NoteId, ParametricEqParams, PartNumber, Placement, SendEdge,
-    SidechainEdge, SubTrack, SubTrackId, Tick, TickRange, Track,
+    SidechainEdge, SidechainSource, SubTrack, SubTrackId, Tick, TickRange, Track,
 };
 
 use super::*;
@@ -49,6 +49,13 @@ fn add_containers(state: &mut ProjectState, track: TrackId) {
         device: DeviceKind::Stock(StockDevice::Gain(GainParams::default())),
     };
     run(state, gain);
+}
+
+/// Turns a device into a third-party one of the same category, which a sidechain can go into.
+fn make_plugin(state: &mut ProjectState, id: DeviceId) {
+    let device = state.devices.get_mut(&id).unwrap();
+    let category = device.category();
+    device.kind = DeviceKind::External(super::sidechain::tests::plugin(category));
 }
 
 fn run(state: &mut ProjectState, command: EditCommand) -> u64 {
@@ -265,8 +272,10 @@ fn base_project() -> ProjectState {
         pre_fader: false,
     });
     let sidechain_target = *state.devices.keys().nth(1).unwrap();
+    make_plugin(&mut state, sidechain_target);
     state.routing.sidechains.push(SidechainEdge {
-        from_track: tracks[2],
+        from: SidechainSource::Track(tracks[2]),
+        pre_fader: true,
         to_device: sidechain_target,
         port: 0,
     });
@@ -391,6 +400,42 @@ impl Rng {
     fn float(&mut self) -> f32 {
         [0.0, -3.0, 12.0, 30.0, -200.0, f32::NAN, f32::INFINITY][self.below(7)]
     }
+}
+
+/// Removes a sidechain, or adds one that may be valid or not.
+fn mutate_sidechains(state: &mut ProjectState, rng: &mut Rng) {
+    if !state.routing.sidechains.is_empty() && rng.below(3) == 0 {
+        let index = rng.below(state.routing.sidechains.len());
+        state.routing.sidechains.remove(index);
+        return;
+    }
+    let from = match rng.below(4) {
+        0 => rng.key(&state.tracks).map(SidechainSource::Track),
+        1 => rng.key(&state.groups).map(SidechainSource::Group),
+        2 => rng.key(&state.chains).map(SidechainSource::Chain),
+        _ => Some(SidechainSource::Chain(ChainId::new(9_999))),
+    };
+    let to_device = if rng.below(8) == 0 {
+        Some(DeviceId::new(9_999))
+    } else {
+        rng.key(&state.devices)
+    };
+    let (Some(from), Some(to_device)) = (from, to_device) else {
+        return;
+    };
+    let is_container = state
+        .devices
+        .get(&to_device)
+        .is_none_or(|device| matches!(device.kind, DeviceKind::Container(_)));
+    if !is_container && rng.below(4) != 0 {
+        make_plugin(state, to_device);
+    }
+    state.routing.sidechains.push(SidechainEdge {
+        from,
+        pre_fader: rng.below(2) == 0,
+        to_device,
+        port: u32::try_from(rng.below(3)).unwrap(),
+    });
 }
 
 /// One random change to the project: some keep it valid, some break one rule.
@@ -522,20 +567,7 @@ fn mutate(state: &mut ProjectState, rng: &mut Rng) {
                 state.routing.sends.remove(index);
             }
         }
-        20 => {
-            let device = if rng.below(4) == 0 {
-                Some(DeviceId::new(9_999))
-            } else {
-                rng.key(&state.devices)
-            };
-            if let (Some(from_track), Some(to_device)) = (rng.key(&state.tracks), device) {
-                state.routing.sidechains.push(SidechainEdge {
-                    from_track,
-                    to_device,
-                    port: 0,
-                });
-            }
-        }
+        20 => mutate_sidechains(state, rng),
         21 => {
             if !state.routing.sends.is_empty() {
                 let index = rng.below(state.routing.sends.len());

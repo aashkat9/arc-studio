@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AudioOutputSettings, AuditionNote, ChainId, ClipId, DeviceId, DeviceKind, DeviceTarget,
     GroupId, MixerChannel, MonitorMode, NoteId, OutputTarget, ParamId, PartNumber, PlacementId,
-    SubTrackId, Tick, TickRange, TrackId, TrackInput, TrackKind,
+    SidechainSource, SubTrackId, Tick, TickRange, TrackId, TrackInput, TrackKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -737,6 +737,29 @@ pub enum EditCommand {
         /// A new tap point.
         pre_fader: Option<bool>,
     },
+    /// Connects a plugin's side input, or replaces what it has.
+    RoutingSetSidechain {
+        /// The plugin that receives.
+        to_device: DeviceId,
+        /// Which of its inputs, counting the main one.
+        port: u32,
+        /// What feeds it.
+        from: SidechainSource,
+        #[serde(default = "before_the_fader")]
+        /// Whether the signal is taken before the source's fader. True when left out.
+        pre_fader: bool,
+    },
+    /// Disconnects a plugin's side input.
+    RoutingRemoveSidechain {
+        /// The plugin.
+        to_device: DeviceId,
+        /// Which of its inputs.
+        port: u32,
+    },
+}
+
+fn before_the_fader() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

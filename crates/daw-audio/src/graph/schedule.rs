@@ -7,7 +7,7 @@ use std::sync::Arc;
 use daw_dsp::{ProcessConfig, ramp_frames};
 use daw_model::{DeviceId, TempoMap, TimeSignature, TimeSignatureMap};
 
-use super::node::{Node, NodeKey, NodeOwner};
+use super::node::{Node, NodeKey, NodeOwner, PieceStart};
 use crate::meter::MeterBank;
 
 /// Everything about how the processors are wired: the order of the nodes, their clips, faders,
@@ -34,7 +34,7 @@ pub(crate) struct Schedule {
 /// The master before its first container.
 const MASTER: NodeKey = NodeKey {
     owner: NodeOwner::Master,
-    after: None,
+    start: PieceStart::Owner,
 };
 
 impl Schedule {
@@ -45,7 +45,8 @@ impl Schedule {
     /// The last piece of a track, chain or the master is matched by owner, because that is
     /// where the fader is: a container added at the end moves the fader to a new piece, and it
     /// must not jump. The other pieces are matched by key. They have no fader, so they do not
-    /// take one over either. Connections are matched by the key of their destination.
+    /// take one over either. Connections are matched by the key of their destination and the
+    /// input they go to there.
     pub(super) fn carry_state_from(&mut self, old: &mut Schedule) {
         let glide_frames = ramp_frames(self.config.sample_rate);
         for node_index in 0..self.nodes.len() {
@@ -79,9 +80,11 @@ impl Schedule {
             }
 
             for output_index in 0..self.nodes[node_index].outputs.len() {
-                let destination = self.nodes[self.nodes[node_index].outputs[output_index].to].key;
+                let output = &self.nodes[node_index].outputs[output_index];
+                let (destination, input) = (self.nodes[output.to].key, output.input);
                 let old_output = (0..old.nodes[old_index].outputs.len()).find(|&candidate| {
-                    old.nodes[old.nodes[old_index].outputs[candidate].to].key == destination
+                    let output = &old.nodes[old_index].outputs[candidate];
+                    old.nodes[output.to].key == destination && output.input == input
                 });
                 let Some(old_output) = old_output else {
                     continue;
@@ -138,7 +141,7 @@ mod tests {
     use daw_model::TrackId;
 
     use super::*;
-    use crate::graph::{DelayLine, Output};
+    use crate::graph::{DelayLine, NodeInput, Output};
 
     /// Two tracks and the master, the tracks in the order given. Each track feeds the master.
     fn schedule(order: [u64; 2], fader: f32) -> Schedule {
@@ -152,11 +155,16 @@ mod tests {
         schedule.nodes.clear();
         for (index, id) in order.into_iter().enumerate() {
             let owner = NodeOwner::Track(TrackId::new(id));
-            let key = NodeKey { owner, after: None };
+            let key = NodeKey {
+                owner,
+                start: PieceStart::Owner,
+            };
             let mut node = Node::new(key, Vec::new(), config.max_block_size);
             node.fader_left = daw_dsp::Ramp::new(fader * id as f32);
             node.outputs.push(Output {
                 to: 2,
+                input: NodeInput::Main,
+                carries: true,
                 gain: 1.0,
                 pre_fader: false,
                 delay: DelayLine::new(1),
@@ -185,5 +193,40 @@ mod tests {
         assert!(new.nodes[1].fader_left.next_frame() > new.nodes[1].fader_left.target());
         assert_eq!(new.nodes[1].outputs[0].delay.exchange(0.0, 0.0), (0.5, 0.5));
         assert_eq!(new.nodes[0].outputs[0].delay.exchange(0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn each_side_input_keeps_its_own_delay() {
+        // Track 1 feeds two side inputs of one device on the master.
+        let two_side_inputs = |ports: [u32; 2]| {
+            let mut schedule = schedule([1, 2], 1.0);
+            schedule.nodes[0].outputs = ports
+                .into_iter()
+                .map(|port| Output {
+                    to: 2,
+                    input: NodeInput::Side(port),
+                    carries: true,
+                    gain: 1.0,
+                    pre_fader: true,
+                    delay: DelayLine::new(1),
+                })
+                .collect();
+            schedule
+        };
+        let mut old = two_side_inputs([1, 2]);
+        old.nodes[0].outputs[0].delay.exchange(0.25, 0.25);
+        old.nodes[0].outputs[1].delay.exchange(0.75, 0.75);
+        let mut new = two_side_inputs([2, 1]);
+
+        new.carry_state_from(&mut old);
+
+        assert_eq!(
+            new.nodes[0].outputs[0].delay.exchange(0.0, 0.0),
+            (0.75, 0.75)
+        );
+        assert_eq!(
+            new.nodes[0].outputs[1].delay.exchange(0.0, 0.0),
+            (0.25, 0.25)
+        );
     }
 }

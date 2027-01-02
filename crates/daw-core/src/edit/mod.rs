@@ -80,8 +80,10 @@ use sub_track::sub_track_mut;
 use track::add_send;
 use track::move_track;
 use track::remove_send;
+use track::remove_sidechain;
 use track::remove_track;
 use track::set_send;
+use track::set_sidechain;
 use track::set_track_mixer;
 
 /// The highest MIDI note.
@@ -563,6 +565,15 @@ fn run(
         } => set_send(state, from, to_bus, gain_db, pre_fader)?,
         EditCommand::RoutingRemoveSend { from, to_bus } => {
             remove_send(state, from, to_bus)?;
+        }
+        EditCommand::RoutingSetSidechain {
+            to_device,
+            port,
+            from,
+            pre_fader,
+        } => set_sidechain(state, to_device, port, from, pre_fader)?,
+        EditCommand::RoutingRemoveSidechain { to_device, port } => {
+            remove_sidechain(state, to_device, port)?;
         }
     }
     Ok(Applied::default())

@@ -123,7 +123,14 @@ mod tests {
     ) {
         let mut events_out = EventBuffer::new(0);
         let mut ctx = test_context(left.len(), events, &mut events_out);
-        processor.process(&mut ctx, &mut AudioBuffers { left, right });
+        processor.process(
+            &mut ctx,
+            &mut AudioBuffers {
+                side: &[],
+                left,
+                right,
+            },
+        );
     }
 
     fn pan_event(offset: u32, param: GainParam, value: f64) -> Event {

@@ -10,8 +10,8 @@ use daw_core::{
 };
 use daw_model::{
     Clip, ClipId, DeviceId, DeviceKind, DeviceTarget, EditCommand, EmptyClip, GainParams,
-    MixerChannel, OutputTarget, Pad, ParamId, PartNumber, PlacementId, SCHEMA_VERSION, StockDevice,
-    SynthParams, Tick, TrackId, TrackInput, TrackKind,
+    MixerChannel, OutputTarget, Pad, ParamId, PartNumber, PlacementId, SCHEMA_VERSION,
+    SidechainSource, StockDevice, SynthParams, Tick, TrackId, TrackInput, TrackKind,
 };
 use tempfile::TempDir;
 
@@ -887,6 +887,13 @@ fn replacing_the_generator_keeps_everything_else() {
     let audio = add_track(&mut session, "Audio");
     let bus = add_track(&mut session, "Bus");
     add_send(&mut session, keys, bus);
+    // Only a plugin has a side input.
+    session
+        .apply(EditCommand::GeneratorReplace {
+            target: DeviceTarget::Track(keys),
+            device: common::absent_plugin(daw_model::DeviceCategory::Generator),
+        })
+        .unwrap();
     let generator = chain(&session, keys)[0];
     let gain = add_gain(&mut session, keys);
     let clip = ClipId::new(
@@ -907,14 +914,14 @@ fn replacing_the_generator_keeps_everything_else() {
             channel: 0,
         })
         .unwrap();
-    // No command makes a sidechain yet, so write one into the file.
-    session.save().unwrap();
-    drop(session);
-    edit_project_json(&project_path(&dir), |project| {
-        project["routing"]["sidechains"] =
-            serde_json::json!([{ "from_track": audio, "to_device": generator, "port": 0 }]);
-    });
-    let (mut session, _) = Session::open(&project_path(&dir), ProcessKind::Cli).unwrap();
+    session
+        .apply(EditCommand::RoutingSetSidechain {
+            to_device: generator,
+            port: 1,
+            from: SidechainSource::Track(audio),
+            pre_fader: true,
+        })
+        .unwrap();
     let before = session.state().clone();
     assert_eq!(before.routing.sidechains.len(), 1);
 
@@ -2586,4 +2593,75 @@ fn pads_swap_with_their_settings_and_move_onto_an_empty_one() {
     assert!(session.apply(swap(37, 36)).is_err());
     session.undo().unwrap();
     assert_eq!(names(&session), [some("B"), some("A"), None]);
+}
+
+/// Goes through `Session::apply`, so it also covers what an edit has to check again.
+#[test]
+fn a_device_cannot_move_to_the_track_that_triggers_it() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let kick = add_track(&mut session, "Kick");
+    let bass = add_track(&mut session, "Bass");
+    let receiver = add_absent_plugin(&mut session, bass);
+    session
+        .apply(EditCommand::RoutingSetSidechain {
+            to_device: receiver,
+            port: 1,
+            from: SidechainSource::Track(kick),
+            pre_fader: true,
+        })
+        .unwrap();
+    let before = session.state().clone();
+
+    let refused = session.apply(EditCommand::DeviceMove {
+        device: receiver,
+        index: 0,
+        target: Some(DeviceTarget::Track(kick)),
+    });
+
+    assert!(
+        matches!(refused, Err(CoreError::SidechainLoop { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(session.state(), &before);
+}
+
+#[test]
+fn asking_what_a_removal_loses_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut session = new_session(&dir);
+    let kick = add_track(&mut session, "Kick");
+    let bass = add_track(&mut session, "Bass");
+    let receiver = add_absent_plugin(&mut session, bass);
+    session
+        .apply(EditCommand::RoutingSetSidechain {
+            to_device: receiver,
+            port: 1,
+            from: SidechainSource::Track(kick),
+            pre_fader: true,
+        })
+        .unwrap();
+    session.save().unwrap();
+    let before = session.state().clone();
+    let (can_undo, dirty) = (session.can_undo(), session.is_dirty());
+
+    let lost = session
+        .lost_connections(&[EditCommand::TrackRemove { track: kick }])
+        .unwrap();
+
+    assert_eq!(lost.len(), 1);
+    assert_eq!(session.state(), &before);
+    assert_eq!((session.can_undo(), session.is_dirty()), (can_undo, dirty));
+}
+
+fn add_absent_plugin(session: &mut Session, track: TrackId) -> DeviceId {
+    let applied = session
+        .apply(EditCommand::DeviceInsert {
+            target: DeviceTarget::Track(track),
+            index: None,
+            name: None,
+            device: common::absent_plugin(daw_model::DeviceCategory::Effect),
+        })
+        .unwrap();
+    DeviceId::new(applied.created.unwrap())
 }

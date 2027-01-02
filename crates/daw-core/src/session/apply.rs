@@ -4,7 +4,7 @@ use super::Session;
 use super::engine_sync::EngineNotice;
 use crate::edit::{self, Applied, MAX_NOTE};
 use crate::error::{CoreError, EntityKind};
-use crate::integrity;
+use crate::integrity::{self, lost::LostConnection};
 use crate::media::import::{self, ImportedAsset};
 use crate::plugins::new_param;
 use daw_model::{
@@ -147,6 +147,25 @@ impl Session {
             }
             _ => Ok(()),
         }
+    }
+
+    /// What `commands` would disconnect from things that stay in the project, for a front end
+    /// to ask about first. The session does not change.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a command cannot run, as [`Session::apply`] would. Commands that import a
+    /// file remove nothing and are not accepted.
+    pub fn lost_connections(
+        &self,
+        commands: &[EditCommand],
+    ) -> Result<Vec<LostConnection>, CoreError> {
+        let mut after = self.state.clone();
+        for command in commands {
+            let new_param = new_param(&after, command);
+            edit::execute(&mut after, command.clone(), None, new_param)?;
+        }
+        Ok(integrity::lost::lost_connections(&self.state, &after))
     }
 
     /// Applies one command. On error the project is left exactly as it was. A command that

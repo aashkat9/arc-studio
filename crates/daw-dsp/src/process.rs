@@ -55,11 +55,24 @@ pub struct ProcessContext<'a> {
     pub events_out: &'a mut EventBuffer,
 }
 
+/// A side input's audio for one block. Allocated when the graph is built.
+#[derive(Debug)]
+pub struct SideBuffer {
+    /// The input's index among the plugin's audio inputs, the main one included.
+    pub port: u32,
+    /// The left channel, a whole block long: read `[..num_frames]`.
+    pub left: Vec<f32>,
+    /// The right channel, likewise.
+    pub right: Vec<f32>,
+}
+
 /// Stereo audio, processed in place. Both slices hold `ProcessContext::num_frames` frames.
 ///
 /// shortcut: stereo only. Widen this when buses with more channels arrive.
 #[derive(Debug)]
 pub struct AudioBuffers<'a> {
+    /// The side inputs that have a source. Empty for most devices.
+    pub side: &'a [SideBuffer],
     /// The left channel, processed in place.
     pub left: &'a mut [f32],
     /// The right channel, processed in place.

@@ -15,7 +15,7 @@ const LOST: u32 = 100 - DELIVERED as u32 + 2;
 
 fn run(bundle: &mut Bundle, class: &str) -> (Vst3Instance, Vst3Processor) {
     let mut instance = bundle.instance(class);
-    let processor = instance.activate(CONFIG).unwrap().processor;
+    let processor = instance.activate(CONFIG, &[]).unwrap().processor;
     let _ = bundle.probe.take_calls();
     (instance, processor)
 }
@@ -26,7 +26,12 @@ fn block(processor: &mut Vst3Processor) {
         scope.spawn(|| {
             let (mut left, mut right) = (vec![0.5; 64], vec![0.5; 64]);
             processor
-                .process(&Transport::default(), &mut left, &mut right)
+                .process(
+                    &Transport::default(),
+                    &mut left,
+                    &mut right,
+                    std::iter::empty(),
+                )
                 .unwrap();
         });
     });

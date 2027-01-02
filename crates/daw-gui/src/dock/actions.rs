@@ -20,6 +20,7 @@ use crate::instruments::InstrumentFilter;
 use crate::instruments::{self, InstrumentChoice};
 use crate::layout;
 use crate::prefs::{self, ViewPrefs};
+use crate::removal::Removal;
 use crate::widgets::effect_slot::SLOT_HEIGHT;
 
 use super::piano_roll::InstrumentPick;
@@ -427,8 +428,7 @@ impl App {
             DockMessage::SlotMenu(at) => self.open_slot_menu(at),
             DockMessage::MoveChain { chain, by } => self.move_chain(chain, by),
             DockMessage::RemoveChain(chain) => {
-                self.release_piano_roll();
-                self.apply_edit(EditCommand::ChainRemove { chain });
+                self.request_removal(Removal::Chain(chain));
             }
             DockMessage::StopLayering(chain) => {
                 self.release_piano_roll();
@@ -984,11 +984,8 @@ impl App {
     }
 
     pub(crate) fn delete_selected_devices(&mut self) {
-        let commands = selected_effects(self)
-            .into_iter()
-            .map(|device| EditCommand::DeviceRemove { device })
-            .collect();
-        self.apply_as_one_step("Delete devices", commands);
+        let devices = selected_effects(self);
+        self.request_removal(Removal::Devices(devices));
     }
 
     fn group_selected_devices(&mut self) {
@@ -1044,23 +1041,7 @@ impl App {
         let Some(container) = self.view.selected_device else {
             return;
         };
-        let Some(state) = self.session.as_ref().map(|session| session.state()) else {
-            return;
-        };
-        let Some(DeviceKind::Container(found)) =
-            state.devices.get(&container).map(|device| &device.kind)
-        else {
-            return;
-        };
-        let mixer_lost = found
-            .chains
-            .iter()
-            .filter_map(|id| state.chains.get(id))
-            .any(|chain| !chain.has_default_mixer());
-        let applied = self.apply_edit(EditCommand::ContainerUnwrap { container });
-        if applied.is_some() && mixer_lost {
-            self.add_status("The chain's fader, pan and mute were dropped.");
-        }
+        self.request_removal(Removal::Unwrap(container));
     }
 
     fn move_selected_device(&mut self, step: isize) {
@@ -2032,5 +2013,62 @@ mod card_tests {
         let state = app.session.as_ref().unwrap().state();
         assert_eq!(state.chains[&first].devices, [gain]);
         assert!(app.view.folded_containers.contains(&container));
+    }
+
+    #[test]
+    fn a_device_dropped_where_it_would_loop_stays_put() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let add = EditCommand::TrackAdd {
+            name: "Bass".to_owned(),
+            output: Default::default(),
+            kind: TrackKind::Audio,
+        };
+        let track = DeviceTarget::Track(TrackId::new(edit(&mut app, add).unwrap()));
+        let add = EditCommand::ContainerAdd {
+            target: track,
+            index: None,
+            name: None,
+        };
+        let container = DeviceId::new(edit(&mut app, add).unwrap());
+        let DeviceKind::Container(found) = &state(&app).devices[&container].kind else {
+            panic!("a container");
+        };
+        let chain = found.chains[0];
+        let info: daw_model::PluginInfo = serde_json::from_value(serde_json::json!({
+            "id": "test.absent", "name": "Absent", "vendor": "", "version": "1",
+            "description": "", "role": "effect", "features": [],
+            "format": "clap", "bundle_path": "/x.clap", "audio_inputs": [], "audio_outputs": [],
+            "receives_midi": false, "has_gui": false, "params": [],
+        }))
+        .unwrap();
+        let external = daw_model::ExternalDevice::new(&info, daw_model::DeviceCategory::Effect);
+        let insert = EditCommand::DeviceInsert {
+            target: track,
+            index: None,
+            name: None,
+            device: DeviceKind::External(external),
+        };
+        let receiver = DeviceId::new(edit(&mut app, insert).unwrap());
+        let set = EditCommand::RoutingSetSidechain {
+            to_device: receiver,
+            port: 1,
+            from: daw_model::SidechainSource::Chain(chain),
+            pre_fader: true,
+        };
+        edit(&mut app, set);
+        let before = devices(&app, track);
+
+        let show = DockMessage::ShowDevice {
+            target: track,
+            device: receiver,
+        };
+        send(&mut app, show);
+        send(&mut app, DockMessage::MoveSelected(-1));
+
+        assert_eq!(devices(&app, track), before);
+        let notice = "Bass › Chain 1 already feeds the sidechain of Absent on Bass, \
+            so this would make a loop";
+        assert_eq!(app.status.as_deref(), Some(notice));
     }
 }

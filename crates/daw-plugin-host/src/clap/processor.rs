@@ -7,7 +7,7 @@ use clack_host::events::io::EventBuffer;
 use clack_host::events::{EventFlags, EventHeader};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
-use daw_dsp::{Event, TransportInfo};
+use daw_dsp::{Event, SideBuffer, TransportInfo};
 use daw_model::{PPQN, Tick};
 
 use crate::clap::events::{NoteInput, translate};
@@ -69,11 +69,12 @@ impl ClapProcessor {
         transport: Option<&TransportInfo>,
         left: &mut [f32],
         right: &mut [f32],
+        side: &[SideBuffer],
         edits: &mut PluginOutput,
     ) -> Result<(), ProcessFault> {
         let frames = left.len();
         let transport = transport.map(transport_event);
-        self.input.fill(left, right);
+        self.input.fill(left, right, side);
         let processor = self
             .processor
             .ensure_processing_started()

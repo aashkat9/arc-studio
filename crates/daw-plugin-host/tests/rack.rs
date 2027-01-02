@@ -49,6 +49,7 @@ fn request_of(plugins: &TestPlugins, dir: &Path, stem: &str, plugin_id: &str) ->
         origin: PluginStateRef::default(),
         // No delay, so output is in the same block as its input.
         params: vec![(plugins.latency_param(), plugins.latency_value(0))],
+        side_inputs: Vec::new(),
         has_editor: false,
     }
 }
@@ -103,6 +104,7 @@ fn process(node: &mut PluginAudioNode, events: &EventBuffer) -> f32 {
     node.process(
         &mut context,
         &mut AudioBuffers {
+            side: &[],
             left: &mut left,
             right: &mut right,
         },
@@ -717,3 +719,146 @@ fn a_plugin_that_changes_its_answer_is_heard() {
         })
     ));
 }
+
+/// "Side Input" with a stereo side input and no delay.
+fn side_request(plugins: &TestPlugins, dir: &Path) -> NodeRequest {
+    let (stem, plugin_id) = plugins.side_input(2);
+    request_of(plugins, dir, stem, plugin_id)
+}
+
+fn connected(request: &NodeRequest) -> NodeRequest {
+    let mut request = request.clone();
+    request.side_inputs = vec![1];
+    request
+}
+
+/// The switches the plugin was told of, in order. An activation that is done twice, as VST3
+/// ones may be, counts once.
+fn switches(plugins: &TestPlugins, bundle: &Path) -> Vec<String> {
+    let mut calls = plugins.calls(bundle);
+    calls.retain(|call| call.starts_with("side "));
+    calls.dedup();
+    calls
+}
+
+fn withdrawn(rack: &mut PluginRack) {
+    wait_for(rack, |change| {
+        matches!(change, RackChange::Withdraw { .. }).then_some(())
+    });
+}
+
+fn restarted(rack: &mut PluginRack, node: Box<PluginAudioNode>) -> Box<PluginAudioNode> {
+    withdrawn(rack);
+    drop(node);
+    ready(rack).0
+}
+
+fn connecting_an_input_restarts_the_plugin_once_and_keeps_its_settings(plugins: &TestPlugins) {
+    let dir = TempDir::new().unwrap();
+    let request = side_request(plugins, dir.path());
+    let mut rack = rack();
+    rack.set_wanted(vec![request.clone()]);
+    let (node, _) = ready(&mut rack);
+    assert_eq!(switches(plugins, &request.bundle), ["side off"]);
+    let delay = (plugins.latency_param(), plugins.latency_value(0));
+
+    rack.set_wanted(vec![connected(&request)]);
+    let _node = restarted(&mut rack, node);
+
+    assert_eq!(switches(plugins, &request.bundle), ["side off", "side on"]);
+    assert_eq!(
+        rack.value(DEVICE, &request.origin, delay.0),
+        Some(delay.1),
+        "its values stay"
+    );
+    assert!(
+        !plugins
+            .calls(&request.bundle)
+            .iter()
+            .any(|call| call == "plugin destroyed"),
+        "the instance stays"
+    );
+}
+
+fn another_source_does_not_restart_it(plugins: &TestPlugins) {
+    let dir = TempDir::new().unwrap();
+    let request = connected(&side_request(plugins, dir.path()));
+    let mut rack = rack();
+    rack.set_wanted(vec![request.clone()]);
+    let (_node, _) = ready(&mut rack);
+
+    // Which track feeds it is the engine's business: the list is the same.
+    rack.set_wanted(vec![request]);
+
+    assert!(rack.poll().is_empty());
+}
+
+fn switching_often_is_not_limited(plugins: &TestPlugins) {
+    let dir = TempDir::new().unwrap();
+    let request = side_request(plugins, dir.path());
+    let mut rack = rack();
+    rack.set_wanted(vec![request.clone()]);
+    let (mut node, _) = ready(&mut rack);
+
+    for _ in 0..5 {
+        rack.set_wanted(vec![connected(&request)]);
+        node = restarted(&mut rack, node);
+        rack.set_wanted(vec![request.clone()]);
+        node = restarted(&mut rack, node);
+    }
+
+    assert_eq!(switches(plugins, &request.bundle).len(), 11);
+}
+
+fn an_input_connected_while_loading_ends_up_on(plugins: &TestPlugins) {
+    let dir = TempDir::new().unwrap();
+    let request = side_request(plugins, dir.path());
+    let mut rack = rack();
+    rack.set_wanted(vec![request.clone()]);
+
+    rack.set_wanted(vec![connected(&request)]);
+    // The node it was loading with and the withdrawal may come in one poll.
+    let mut node = None;
+    wait_for(&mut rack, |change| match change {
+        RackChange::Ready { node: loaded, .. } => {
+            node = Some(loaded);
+            None
+        }
+        RackChange::Withdraw { .. } => Some(()),
+        _ => None,
+    });
+    drop(node);
+    let (node, _) = ready(&mut rack);
+    assert_eq!(switches(plugins, &request.bundle), ["side off", "side on"]);
+
+    // And while it restarts: the next activation is sent with what is wanted by then.
+    rack.set_wanted(vec![request.clone()]);
+    withdrawn(&mut rack);
+    rack.set_wanted(vec![connected(&request)]);
+    drop(node);
+    let (_node, _) = ready(&mut rack);
+    assert_eq!(switches(plugins, &request.bundle), ["side off", "side on"]);
+    assert!(rack.poll().is_empty(), "no further restart");
+}
+
+#[test]
+fn a_clap_plugin_without_switches_never_restarts() {
+    let dir = TempDir::new().unwrap();
+    let (stem, plugin_id) = CLAP.side_input_without_switch();
+    let request = request_of(&CLAP, dir.path(), stem, plugin_id);
+    let mut rack = rack();
+    rack.set_wanted(vec![request.clone()]);
+    let (_node, _) = ready(&mut rack);
+
+    rack.set_wanted(vec![connected(&request)]);
+
+    assert!(rack.poll().is_empty());
+    assert!(switches(&CLAP, &request.bundle).is_empty());
+}
+
+both_formats!(
+    connecting_an_input_restarts_the_plugin_once_and_keeps_its_settings,
+    another_source_does_not_restart_it,
+    switching_often_is_not_limited,
+    an_input_connected_while_loading_ends_up_on,
+);

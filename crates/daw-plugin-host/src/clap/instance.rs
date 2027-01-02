@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use clack_extensions::audio_ports::PluginAudioPorts;
+use clack_extensions::audio_ports_activation::{PluginAudioPortsActivation, SampleSize};
 use clack_extensions::gui::PluginGui;
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts};
@@ -30,7 +31,7 @@ use crate::clap::handlers::{ArcHost, ClapMain, ClapShared};
 use crate::clap::loader::ClapModule;
 use crate::clap::ports::MAX_CHANNELS_PER_PORT;
 use crate::clap::processor::{ClapProcessor, ClapSetup};
-use crate::clap::scan::port_channels;
+use crate::clap::scan::{can_be_effect, port_channels, side_inputs};
 use crate::format::NodeRequest;
 use crate::format::Processor;
 use crate::format::{Activation, EditorKind};
@@ -38,11 +39,16 @@ use crate::format::{Activation, EditorKind};
 use crate::platform::Ready;
 use crate::platform::{ResizeHints, Size, WindowId};
 use crate::requests::{MainRequests, SharedRequests};
+use crate::scan::{MAX_FEATURES, clean};
 
 pub(crate) struct ClapInstance {
     plugin: PluginInstance<ArcHost>,
     input_channels: Vec<u32>,
     output_channels: Vec<u32>,
+    /// The input ports beside the main one.
+    side_ports: Vec<u32>,
+    /// `None` for a plugin whose inputs cannot be switched.
+    activation: Option<PluginAudioPortsActivation>,
     notes: NoteInput,
     params: Option<PluginParams>,
     latency: Option<PluginLatency>,
@@ -67,14 +73,21 @@ impl ClapInstance {
         let entry = module.entry();
         let not_found = || PluginHostError::NotFound;
         let plugin_id = CString::new(request.plugin_id.as_str()).map_err(|_| not_found())?;
-        let offered = entry.get_plugin_factory().is_some_and(|factory| {
-            factory
-                .plugin_descriptors()
-                .any(|descriptor| descriptor.id() == Some(plugin_id.as_c_str()))
-        });
-        if !offered {
-            return Err(not_found());
-        }
+        let features: Vec<String> = entry
+            .get_plugin_factory()
+            .and_then(|factory| {
+                factory
+                    .plugin_descriptors()
+                    .find(|descriptor| descriptor.id() == Some(plugin_id.as_c_str()))
+                    .map(|descriptor| {
+                        descriptor
+                            .features()
+                            .take(MAX_FEATURES)
+                            .map(|feature| clean(feature.to_bytes()))
+                            .collect()
+                    })
+            })
+            .ok_or_else(not_found)?;
 
         let info = HostInfo::new(APP_NAME, APP_NAME, "", env!("CARGO_PKG_VERSION"))
             .map_err(|error| PluginHostError::Create(error.to_string()))?;
@@ -94,6 +107,7 @@ impl ClapInstance {
         let state = shared.get_extension::<PluginState>();
         let voice_info = shared.get_extension::<PluginVoiceInfo>();
         let render = shared.get_extension::<PluginRender>();
+        let activation = shared.get_extension::<PluginAudioPortsActivation>();
         let latency = shared.get_extension::<PluginLatency>();
         let tail = shared.get_extension::<PluginTail>();
         let timer = shared.get_extension::<PluginTimer>();
@@ -117,6 +131,17 @@ impl ClapInstance {
                 "a port has too many channels".to_owned(),
             ));
         }
+        let effect = can_be_effect(
+            &features,
+            !input_channels.is_empty(),
+            !output_channels.is_empty(),
+        );
+        let side_ports = audio_ports.map_or_else(Vec::new, |ports| {
+            side_inputs(ports, &handle, effect)
+                .into_iter()
+                .map(|input| input.port)
+                .collect()
+        });
         let notes = note_ports.map_or_else(NoteInput::default, |ports| note_input(ports, &handle));
         if request.category == DeviceCategory::Generator && notes.notes.is_none() {
             tracing::warn!(plugin = %request.plugin_id, "takes no notes Arc can send");
@@ -142,6 +167,8 @@ impl ClapInstance {
             plugin,
             input_channels,
             output_channels,
+            side_ports,
+            activation,
             notes,
             params,
             latency,
@@ -159,10 +186,12 @@ impl ClapInstance {
         &mut self,
         config: ProcessConfig,
         params: &[(u32, f64)],
+        side_inputs: &[u32],
     ) -> Result<Activation, PluginHostError> {
         if let (Some(extension), false) = (self.params, params.is_empty()) {
             flush_params(&mut self.plugin, extension, params);
         }
+        self.switch_inputs(side_inputs);
         let max_frames = u32::try_from(config.max_block_size)
             .map_err(|_| PluginHostError::Activate("the block is too long".to_owned()))?;
         let processor = self
@@ -198,7 +227,31 @@ impl ClapInstance {
             receives_midi: self.notes.notes.is_some() || self.notes.midi,
             note_support,
             has_output,
+            switches_inputs: self.activation.is_some(),
         })
+    }
+
+    /// Switches each side input on or off. Ports are on until told otherwise, so an off has
+    /// to be sent too. Only while the plugin is not active.
+    fn switch_inputs(&mut self, connected: &[u32]) {
+        let Some(extension) = self.activation else {
+            return;
+        };
+        let Some(mut handle) = self.plugin.inactive_plugin_handle() else {
+            return;
+        };
+        for &port in &self.side_ports {
+            let on = connected.contains(&port);
+            if !extension.set_active_audio_inactive(
+                &mut handle,
+                true,
+                port,
+                on,
+                SampleSize::Float32,
+            ) {
+                tracing::warn!(port, on, "a plugin did not switch a side input");
+            }
+        }
     }
 
     /// How the active plugin takes notes that overlap on one key.

@@ -27,6 +27,7 @@ mod meter_ballistics;
 mod older_project;
 pub mod piano_roll_math;
 pub mod prefs;
+mod removal;
 mod save;
 mod sub_tracks;
 pub mod theme;

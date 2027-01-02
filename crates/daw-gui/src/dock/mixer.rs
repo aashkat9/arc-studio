@@ -7,14 +7,17 @@ use std::collections::HashSet;
 use daw_core::sends_from;
 use daw_model::{
     Chain, ChainId, DeviceId, DeviceKind, DeviceTarget, EditCommand, GroupId, LayoutItem,
-    MixerChannel, OutputTarget, ProjectState, SendEdge, TrackId,
+    MixerChannel, OutputTarget, ProjectState, SendEdge, SidechainSource, TrackId,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
-use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text};
+use iced::widget::{
+    Space, button, column, container, hover, mouse_area, row, scrollable, stack, text, tooltip,
+};
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::app::{App, Message, MeterKey};
 use crate::groups::GroupMessage;
+use crate::inspector::{Feed, feeds_from};
 use crate::layout;
 use crate::theme::{self, Icon};
 use crate::track_style::{chain_color, chain_number, parent_name, track_color, track_icon};
@@ -784,6 +787,7 @@ fn title<'a>(
             .on_press(Message::Dock(DockMessage::ToggleStrip(target)))
     });
     let folded_count = (count > 0 && !unfolded).then(|| theme::small(count.to_string()));
+    let feeds = source_of(channel).map_or_else(Vec::new, |source| feeds_from(state, source));
     row![]
         .extend(arrow.map(Element::from))
         .extend(icon.map(|icon| Element::from(theme::icon(icon))))
@@ -791,12 +795,40 @@ fn title<'a>(
         .push(clipped(
             theme::body(name).size(text_size(channel, theme::BODY_SIZE)),
         ))
+        .extend((!feeds.is_empty()).then(|| feed_mark(&feeds)))
         .extend(folded_count.map(Element::from))
         .spacing(TITLE_GAP)
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .height(TITLE_HEIGHT)
         .into()
+}
+
+/// What the channel is as a sidechain's source. The master is none.
+fn source_of(channel: Channel) -> Option<SidechainSource> {
+    match channel {
+        Channel::Track(track) => Some(SidechainSource::Track(track)),
+        Channel::Group(group) => Some(SidechainSource::Group(group)),
+        Channel::Chain(chain) => Some(SidechainSource::Chain(chain)),
+        Channel::Master => None,
+    }
+}
+
+/// The icon of a strip that triggers something, which names what under the pointer.
+fn feed_mark<'a>(feeds: &[Feed]) -> Element<'a, Message> {
+    let glyph = |color| theme::icon(Icon::ArrowRightFromLine).color(color);
+    let mut lines = column![theme::small("Feeds the sidechain of")].spacing(2);
+    for feed in feeds {
+        lines = lines.push(theme::small(format!("{} on {}", feed.name, feed.place)));
+    }
+    tooltip(
+        hover(glyph(theme::TEXT_MUTED), glyph(theme::TEXT)),
+        container(lines)
+            .padding(6)
+            .style(theme::card(theme::RAISED, 6.0)),
+        tooltip::Position::Top,
+    )
+    .into()
 }
 
 /// `size`, or the small size on a chain's strip, which is narrow.
@@ -1139,5 +1171,52 @@ mod tests {
         assert_eq!(app.view.dock_tab, DockTab::Devices);
         assert_eq!(app.view.dock_target, Some(DeviceTarget::Group(group)));
         assert_eq!(app.view.selected_group, Some(group));
+    }
+
+    #[test]
+    fn only_a_source_has_the_icon() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (container, chain) = wrap(&mut app);
+        let other = add_chain(&mut app, container, "Bass", None, None);
+        let state = app.session.as_ref().unwrap().state();
+        let track = state.chain_owner(container).unwrap();
+        let DeviceTarget::Track(track) = track else {
+            panic!("on a track");
+        };
+        let info: daw_model::PluginInfo = serde_json::from_value(serde_json::json!({
+            "id": "test.absent", "name": "Absent", "vendor": "", "version": "1",
+            "description": "", "role": "effect", "features": [],
+            "format": "clap", "bundle_path": "/x.clap", "audio_inputs": [], "audio_outputs": [],
+            "receives_midi": false, "has_gui": false, "params": [],
+        }))
+        .unwrap();
+        let device = daw_model::ExternalDevice::new(&info, daw_model::DeviceCategory::Effect);
+        let insert = EditCommand::DeviceInsert {
+            target: DeviceTarget::Master,
+            index: None,
+            name: None,
+            device: DeviceKind::External(device),
+        };
+        let to_device = DeviceId::new(edit(&mut app, insert).unwrap());
+        let set = EditCommand::RoutingSetSidechain {
+            to_device,
+            port: 1,
+            from: SidechainSource::Chain(chain),
+            pre_fader: true,
+        };
+        edit(&mut app, set);
+
+        let state = app.session.as_ref().unwrap().state();
+        let marked = |channel| {
+            source_of(channel).is_some_and(|source| !feeds_from(state, source).is_empty())
+        };
+        assert!(marked(Channel::Chain(chain)));
+        assert!(!marked(Channel::Chain(other)));
+        assert!(
+            !marked(Channel::Track(track)),
+            "its chain has its own strip"
+        );
+        assert!(!marked(Channel::Master));
     }
 }

@@ -5,7 +5,7 @@ use super::{Applied, clamp, non_empty, track_mut};
 use crate::error::{CoreError, EntityKind};
 use daw_model::{
     GAIN_DB_RANGE, Group, GroupId, LayoutItem, MixerChannel, OutputTarget, PAN_RANGE, ProjectState,
-    TrackId,
+    SidechainSource, TrackId,
 };
 use std::collections::HashSet;
 
@@ -84,6 +84,10 @@ pub(super) fn remove_group(state: &mut ProjectState, id: GroupId) -> Result<(), 
         .routing
         .sends
         .retain(|send| send.from != MixerChannel::Group(id));
+    state
+        .routing
+        .sidechains
+        .retain(|tap| tap.from != SidechainSource::Group(id));
     for device in removed.device_chain {
         forget_device(state, device);
     }

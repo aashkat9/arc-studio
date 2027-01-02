@@ -39,6 +39,7 @@ fn request(
         state: None,
         origin: PluginStateRef::default(),
         params: Vec::new(),
+        side_inputs: Vec::new(),
         has_editor: false,
     }
 }

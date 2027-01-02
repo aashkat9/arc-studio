@@ -2,14 +2,17 @@
 //! control sends an existing edit message, so nothing here edits the project directly.
 
 use crate::groups::GroupMessage;
+use crate::removal::Removal;
 use crate::track_style::{channel_name, parent_choice};
 use std::fmt;
 
-use daw_core::{bus_sources, routing_targets, sends_from};
+use daw_core::{
+    bus_sources, chains_within, device_place_name, routing_targets, sends_from, sidechains_from,
+};
 use daw_model::{
-    Clip, ClipId, DeviceCategory, DeviceInstance, DeviceTarget, EditCommand, GroupId, MixerChannel,
-    MonitorMode, OutputTarget, PlacementId, ProjectState, SendEdge, TrackId, TrackInput, TrackKind,
-    bar_beat_sixteenth,
+    Clip, ClipId, DeviceCategory, DeviceId, DeviceInstance, DeviceTarget, EditCommand, GroupId,
+    MixerChannel, MonitorMode, OutputTarget, PlacementId, ProjectState, SendEdge, SidechainSource,
+    TrackId, TrackInput, TrackKind, bar_beat_sixteenth,
 };
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
@@ -19,6 +22,7 @@ use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::app::{App, Message, MeterKey};
 use crate::dock::device_card::mix;
+use crate::dock::external_card::clipped;
 use crate::dock::piano_roll::instruments::{self, InstrumentRow, instrument_container};
 use crate::dock::{DockMessage, chain_of, clamped_scroll, generator_of, slot_edge};
 use crate::layout;
@@ -394,13 +398,11 @@ fn track_view<'a>(app: &'a App, state: &'a ProjectState, id: TrackId) -> Element
         pan,
         divider(),
         sends_section(state, MixerChannel::Track(id)),
+        feeds_section(state, MixerChannel::Track(id)),
         divider(),
         chain_section(app, state, DeviceTarget::Track(id)),
         divider(),
-        destructive_button(
-            "Remove track",
-            Some(Message::Edit(EditCommand::TrackRemove { track: id }))
-        ),
+        destructive_button("Remove track", Some(Message::Remove(Removal::Track(id)))),
     ]
     .into()
 }
@@ -454,6 +456,7 @@ fn group_view<'a>(app: &'a App, state: &'a ProjectState, id: GroupId) -> Element
         pan,
         divider(),
         sends_section(state, channel),
+        feeds_section(state, channel),
         divider(),
         chain_section(app, state, DeviceTarget::Group(id)),
     ]
@@ -595,6 +598,89 @@ fn fed_by_section(state: &ProjectState, id: TrackId) -> Element<'_, Message> {
         );
     }
     list.push(Space::new().height(6)).into()
+}
+
+/// A device whose sidechain something feeds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Feed {
+    pub device: DeviceId,
+    pub name: String,
+    /// The channel the device is on.
+    pub place: String,
+    /// The chain that feeds it, when the channel itself does not.
+    pub chain: Option<String>,
+}
+
+pub(crate) fn feeds_from(state: &ProjectState, source: SidechainSource) -> Vec<Feed> {
+    let chain = match source {
+        SidechainSource::Chain(chain) => state.chains.get(&chain).map(|found| found.name.clone()),
+        SidechainSource::Track(_) | SidechainSource::Group(_) => None,
+    };
+    sidechains_from(state, source)
+        .into_iter()
+        .filter_map(|edge| {
+            let device = state.devices.get(&edge.to_device)?;
+            Some(Feed {
+                device: edge.to_device,
+                name: device.name.clone(),
+                place: device_place_name(state, edge.to_device),
+                chain: chain.clone(),
+            })
+        })
+        .collect()
+}
+
+/// What `channel` and the chains on it feed.
+fn channel_feeds(state: &ProjectState, channel: MixerChannel) -> Vec<Feed> {
+    let target = match channel {
+        MixerChannel::Track(track) => DeviceTarget::Track(track),
+        MixerChannel::Group(group) => DeviceTarget::Group(group),
+    };
+    let chains = chains_within(state, target)
+        .into_iter()
+        .map(|(chain, _)| SidechainSource::Chain(chain));
+    std::iter::once(SidechainSource::from(channel))
+        .chain(chains)
+        .flat_map(|source| feeds_from(state, source))
+        .collect()
+}
+
+/// The devices this channel triggers, each a button that shows it. Empty when there are none.
+fn feeds_section(state: &ProjectState, channel: MixerChannel) -> Element<'_, Message> {
+    let feeds = channel_feeds(state, channel);
+    if feeds.is_empty() {
+        return column![].into();
+    }
+    let count = feeds.len().to_string();
+    let mut list = column![divider(), section("Feeds sidechains", count)];
+    for feed in feeds {
+        let Some(target) = state.chain_owner(feed.device) else {
+            continue;
+        };
+        let device_row = row![
+            theme::icon(Icon::Plug),
+            clipped(theme::body(feed.name)),
+            theme::small(feed.place),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let mut entry = column![device_row].spacing(2);
+        if let Some(chain) = feed.chain {
+            entry = entry.push(theme::small(format!("from the {chain} chain")));
+        }
+        let show = DockMessage::ShowDevice {
+            target,
+            device: feed.device,
+        };
+        list = list.push(
+            button(entry)
+                .width(Length::Fill)
+                .padding([4, 4])
+                .style(theme::flat_button(false))
+                .on_press(Message::Dock(show)),
+        );
+    }
+    list.into()
 }
 
 fn sends_section(state: &ProjectState, from: MixerChannel) -> Element<'_, Message> {
@@ -1078,9 +1164,123 @@ fn placement_view(state: &ProjectState, id: PlacementId) -> Element<'_, Message>
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{OutputTarget, ProjectState, Track, TrackId};
+    use daw_model::{
+        ChainId, DeviceId, DeviceKind, DeviceTarget, EditCommand, ExternalDevice, MixerChannel,
+        OutputTarget, PluginInfo, ProjectState, Track, TrackId, TrackKind,
+    };
+    use tempfile::TempDir;
 
-    use super::{ellipsize_end, ellipsize_middle, routing_target_names};
+    use super::{channel_feeds, ellipsize_end, ellipsize_middle, routing_target_names};
+    use crate::app::tests::{add_chain, app_with_project, edit};
+    use crate::app::{App, Message};
+
+    fn state(app: &App) -> &ProjectState {
+        app.session.as_ref().unwrap().state()
+    }
+
+    fn add_track(app: &mut App, name: &str) -> TrackId {
+        let command = EditCommand::TrackAdd {
+            name: name.to_owned(),
+            output: Default::default(),
+            kind: TrackKind::Audio,
+        };
+        TrackId::new(edit(app, command).unwrap())
+    }
+
+    /// A plugin that is not installed, which takes a sidechain all the same.
+    fn plugin(app: &mut App, target: DeviceTarget) -> DeviceId {
+        let info: PluginInfo = serde_json::from_value(serde_json::json!({
+            "id": "test.absent", "name": "Absent", "vendor": "", "version": "1",
+            "description": "", "role": "effect", "features": [],
+            "format": "clap", "bundle_path": "/x.clap", "audio_inputs": [], "audio_outputs": [],
+            "receives_midi": false, "has_gui": false, "params": [],
+        }))
+        .unwrap();
+        let device = ExternalDevice::new(&info, daw_model::DeviceCategory::Effect);
+        let command = EditCommand::DeviceInsert {
+            target,
+            index: None,
+            name: None,
+            device: DeviceKind::External(device),
+        };
+        DeviceId::new(edit(app, command).unwrap())
+    }
+
+    /// A drum track with a container, whose chain and the track itself both trigger something
+    /// on a bass track, the chain's receiver inside a folded container.
+    fn triggering(app: &mut App) -> (TrackId, ChainId, DeviceId, DeviceId) {
+        let drums = add_track(app, "Drums");
+        let bass = add_track(app, "Bass");
+        let container = |app: &mut App, track| {
+            let command = EditCommand::ContainerAdd {
+                target: DeviceTarget::Track(track),
+                index: None,
+                name: None,
+            };
+            DeviceId::new(edit(app, command).unwrap())
+        };
+        let kit = container(app, drums);
+        let kick = add_chain(app, kit, "Kick", None, None);
+        let rack = container(app, bass);
+        let inside = add_chain(app, rack, "Wet", None, None);
+        let deep = plugin(app, DeviceTarget::Chain(inside));
+        let plain = plugin(app, DeviceTarget::Track(bass));
+        for (to_device, from) in [
+            (plain, daw_model::SidechainSource::Track(drums)),
+            (deep, daw_model::SidechainSource::Chain(kick)),
+        ] {
+            let command = EditCommand::RoutingSetSidechain {
+                to_device,
+                port: 1,
+                from,
+                pre_fader: true,
+            };
+            edit(app, command);
+        }
+        (drums, kick, plain, deep)
+    }
+
+    #[test]
+    fn the_inspector_lists_what_a_track_and_its_chains_feed() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (drums, _, plain, deep) = triggering(&mut app);
+
+        let feeds = channel_feeds(state(&app), MixerChannel::Track(drums));
+
+        let shown: Vec<_> = feeds
+            .iter()
+            .map(|feed| (feed.device, feed.place.as_str(), feed.chain.as_deref()))
+            .collect();
+        assert_eq!(shown[0], (plain, "Bass", None));
+        assert_eq!((shown[1].0, shown[1].2), (deep, Some("Kick")));
+        assert_eq!(shown.len(), 2);
+        drop(app.update(Message::SelectTrack(drums)));
+        drop(app.view());
+    }
+
+    #[test]
+    fn pressing_an_entry_opens_the_device() {
+        let dir = TempDir::new().unwrap();
+        let mut app = app_with_project(&dir);
+        let (drums, _, _, deep) = triggering(&mut app);
+        drop(app.update(Message::SelectTrack(drums)));
+        let target = state(&app).chain_owner(deep).unwrap();
+
+        let show = crate::dock::DockMessage::ShowDevice {
+            target,
+            device: deep,
+        };
+        drop(app.update(Message::Dock(show)));
+
+        let DeviceTarget::Chain(chain) = target else {
+            panic!("inside a container");
+        };
+        let container = state(&app).container_of(chain).unwrap();
+        let track = state(&app).chain_owner(container).unwrap();
+        assert_eq!(app.view.dock_target, Some(track), "the bass track");
+        assert_eq!(app.view.open_chains.get(&container), Some(&chain), "opened");
+    }
 
     #[test]
     fn the_chain_list_grows_with_its_effects_up_to_five_and_a_half() {

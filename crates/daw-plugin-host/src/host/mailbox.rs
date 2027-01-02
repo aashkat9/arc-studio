@@ -32,6 +32,8 @@ pub(crate) enum Reply {
         values: Vec<(u32, f64)>,
         editor: EditorState,
         edits: PluginEdits,
+        /// Whether the plugin has to be restarted to switch a side input.
+        switches_inputs: bool,
     },
     /// What an instance has now that its values changed by themselves.
     Rescanned {
@@ -94,6 +96,17 @@ pub(crate) enum Reply {
     },
 }
 
+pub(crate) struct Activate {
+    pub(crate) key: u64,
+    pub(crate) config: ProcessConfig,
+    pub(crate) params: Vec<(u32, f64)>,
+    /// The ports of the side inputs to switch on.
+    pub(crate) side_inputs: Vec<u32>,
+    /// The session may have moved to another file since the instance was opened.
+    pub(crate) marker: Option<PathBuf>,
+    pub(crate) blame: Option<Arc<Blame>>,
+}
+
 pub(crate) struct Open {
     pub(crate) key: u64,
     pub(crate) request: NodeRequest,
@@ -110,14 +123,7 @@ pub(crate) struct Open {
 pub(crate) enum Message {
     Open(Box<Open>),
     /// Makes a new node for an instance whose last one was dropped.
-    Activate {
-        key: u64,
-        config: ProcessConfig,
-        params: Vec<(u32, f64)>,
-        /// The session may have moved to another file since the instance was opened.
-        marker: Option<PathBuf>,
-        blame: Option<Arc<Blame>>,
-    },
+    Activate(Box<Activate>),
     /// Saves an instance's state. Answered even when the instance is gone.
     Capture {
         key: u64,
@@ -164,8 +170,8 @@ impl Message {
     /// The instance whose plugin handling this may call. `Open` records its own.
     pub(super) fn key(&self) -> Option<u64> {
         match self {
-            Self::Activate { key, .. }
-            | Self::Capture { key, .. }
+            Self::Activate(activate) => Some(activate.key),
+            Self::Capture { key, .. }
             | Self::Texts { key, .. }
             | Self::Rescan { key }
             | Self::OpenEditor { key, .. }

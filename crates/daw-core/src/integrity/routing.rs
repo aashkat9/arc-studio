@@ -3,10 +3,14 @@
 
 use super::broken;
 use super::scope::Scope;
+use super::sidechain::{
+    channel_of_device, channel_of_source, closes_loop, device_place_name, sidechain_source_name,
+};
 use crate::error::CoreError;
 use daw_model::SendEdge;
 use daw_model::{
-    GroupId, LayoutItem, MixerChannel, OutputTarget, ProjectState, TrackId, TrackKind,
+    DeviceKind, GroupId, LayoutItem, MixerChannel, OutputTarget, ProjectState, SidechainSource,
+    TrackId, TrackKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -150,26 +154,59 @@ pub(super) fn check_routing(state: &ProjectState, scope: &Scope) -> Result<(), C
             )));
         }
     }
+    check_sidechains(state)?;
+    check_no_cycle(state)
+}
+
+/// Each sidechain goes from something that exists to a plugin, one per input, and closes no
+/// circle. A circle through one is reported here, so that it can be named.
+fn check_sidechains(state: &ProjectState) -> Result<(), CoreError> {
+    let mut seen_inputs = BTreeSet::new();
     for tap in &state.routing.sidechains {
-        if !state.tracks.contains_key(&tap.from_track) {
-            return Err(broken(format!(
-                "a sidechain uses missing track {}",
-                tap.from_track
-            )));
+        let has_source = match tap.from {
+            SidechainSource::Track(id) => state.tracks.contains_key(&id),
+            SidechainSource::Group(id) => state.groups.contains_key(&id),
+            SidechainSource::Chain(id) => state.chains.contains_key(&id),
+        };
+        if !has_source {
+            return Err(broken(format!("a sidechain uses missing {}", tap.from)));
         }
-        if !state.devices.contains_key(&tap.to_device) {
+        let Some(device) = state.devices.get(&tap.to_device) else {
             return Err(broken(format!(
                 "a sidechain uses missing device {}",
                 tap.to_device
             )));
+        };
+        if !matches!(device.kind, DeviceKind::External(_)) {
+            return Err(CoreError::NotAPlugin(tap.to_device.get()));
+        }
+        if !seen_inputs.insert((tap.to_device, tap.port)) {
+            return Err(broken(format!(
+                "two sidechains feed input {} of device {}",
+                tap.port, tap.to_device
+            )));
         }
     }
-    check_no_cycle(state)
+    let looping = state
+        .routing
+        .sidechains
+        .iter()
+        .find(|tap| closes_loop(state, tap.from, tap.to_device));
+    match looping {
+        Some(tap) => Err(CoreError::SidechainLoop {
+            source_name: sidechain_source_name(state, tap.from),
+            device: state.devices[&tap.to_device].name.clone(),
+            place: device_place_name(state, tap.to_device),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Every connection of the routing graph as (from, to): bus outputs, sends, and each member
 /// to its group. Membership counts even while the track outputs to a bus, so that removing
-/// the bus can never close a loop. A grouped track on `Parent` is covered by it.
+/// the bus can never close a loop. A grouped track on `Parent` is covered by it. A sidechain
+/// connects the channels its two ends are on; one inside a channel, or into the master, adds
+/// nothing here.
 fn edges(state: &ProjectState) -> impl Iterator<Item = (MixerChannel, MixerChannel)> {
     let track_outputs = state
         .tracks
@@ -197,7 +234,12 @@ fn edges(state: &ProjectState) -> impl Iterator<Item = (MixerChannel, MixerChann
             .iter()
             .map(move |track| (MixerChannel::Track(*track), group_channel))
     });
-    outputs.chain(sends).chain(members)
+    let sidechains = state.routing.sidechains.iter().filter_map(|tap| {
+        let from = channel_of_source(state, tap.from)?;
+        let to = channel_of_device(state, tap.to_device)?;
+        (from != to).then_some((from, to))
+    });
+    outputs.chain(sends).chain(members).chain(sidechains)
 }
 
 /// Kahn's algorithm: if some channels can never be reached from one with no incoming signal,
@@ -248,10 +290,16 @@ pub fn can_join_group(
     }
     let outputs_there = state.output_of(channel) == Some(MixerChannel::Track(track));
     let mut sends = state.routing.sends.iter();
+    let triggers_there = state.routing.sidechains.iter().any(|tap| {
+        channel_of_source(state, tap.from) == Some(channel)
+            && channel_of_device(state, tap.to_device) == Some(MixerChannel::Track(track))
+    });
     let verb = if outputs_there {
         "outputs to"
     } else if sends.any(|send| send.from == channel && send.to_bus == track) {
         "sends to"
+    } else if triggers_there {
+        "feeds a sidechain on"
     } else {
         "feeds"
     };
@@ -356,10 +404,14 @@ pub(crate) fn channels_feeding(
 
 #[cfg(test)]
 mod tests {
-    use daw_model::{DeviceId, DeviceInstance, DeviceKind, Group, StockDevice, Track};
+    use daw_model::{
+        DeviceId, DeviceInstance, DeviceKind, DeviceTarget, Group, SidechainEdge, StockDevice,
+        Track,
+    };
 
     use super::*;
     use crate::integrity;
+    use crate::integrity::sidechain::{sidechain_sources, tests::Project};
 
     fn project_with_tracks(count: usize) -> (ProjectState, Vec<TrackId>) {
         let mut state = ProjectState::new(48_000, 120.0).unwrap();
@@ -489,7 +541,79 @@ mod tests {
                 state = before;
             }
         }
+        add_random_sidechains(dice, &mut state, &tracks);
         (state, tracks)
+    }
+
+    /// Plugins and containers in containers on random channels and the master, then random
+    /// sidechains, each kept only when the project check accepts it.
+    fn add_random_sidechains(dice: &mut Dice, state: &mut ProjectState, tracks: &[TrackId]) {
+        let mut project = Project(state.clone());
+        let mut targets = vec![DeviceTarget::Master];
+        targets.extend(state.groups.keys().map(|id| DeviceTarget::Group(*id)));
+        // The last track is the instrument one.
+        targets.extend(tracks[..5].iter().map(|id| DeviceTarget::Track(*id)));
+        for _ in 0..8 {
+            let target = targets[dice.below(targets.len())];
+            if dice.below(2) == 0 {
+                project.effect(target);
+            } else {
+                let (_, chain) = project.container(target);
+                targets.push(DeviceTarget::Chain(chain));
+            }
+        }
+        for _ in 0..6 {
+            let receivers = plugins(&project.0);
+            let sources = every_source(&project.0);
+            if receivers.is_empty() {
+                break;
+            }
+            let receiver = receivers[dice.below(receivers.len())];
+            let source = sources[dice.below(sources.len())];
+            let _refused = project.feed(source, receiver);
+        }
+        *state = project.0;
+    }
+
+    fn plugins(state: &ProjectState) -> Vec<DeviceId> {
+        state
+            .devices
+            .iter()
+            .filter(|(_, device)| matches!(device.kind, DeviceKind::External(_)))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn every_source(state: &ProjectState) -> Vec<SidechainSource> {
+        let tracks = state.tracks.keys().map(|id| SidechainSource::Track(*id));
+        let groups = state.groups.keys().map(|id| SidechainSource::Group(*id));
+        let chains = state.chains.keys().map(|id| SidechainSource::Chain(*id));
+        tracks.chain(groups).chain(chains).collect()
+    }
+
+    #[test]
+    fn the_sources_are_exactly_what_the_project_check_accepts() {
+        let mut dice = Dice(0x2545_F491_4F6C_DD1D);
+        for _ in 0..100 {
+            let (state, _) = random_valid_routing(&mut dice);
+            for device in plugins(&state) {
+                let offered = sidechain_sources(&state, device);
+                for source in every_source(&state) {
+                    let mut with_edge = state.clone();
+                    with_edge.routing.sidechains.push(SidechainEdge {
+                        from: source,
+                        pre_fader: true,
+                        to_device: device,
+                        port: 7,
+                    });
+                    assert_eq!(
+                        integrity::check(&with_edge).is_ok(),
+                        offered.contains(&source),
+                        "{source} into {device}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

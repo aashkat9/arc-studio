@@ -1,7 +1,9 @@
 //! What an edit touched, so that only that is checked again.
 
 use crate::error::CoreError;
-use daw_model::{AssetId, ChainId, ClipId, DeviceId, PlacementId, ProjectState, TrackId};
+use daw_model::{
+    AssetId, ChainId, ClipId, DeviceId, DeviceKind, PlacementId, ProjectState, TrackId,
+};
 use imbl::OrdMap;
 use imbl::ordmap::DiffItem;
 
@@ -83,7 +85,15 @@ impl Scope {
             clip_kind_changed |= std::mem::discriminant(old) != std::mem::discriminant(new);
         });
         let placements = RegistryChanges::between(&before.placements, &after.placements, |_, _| {});
-        let devices = RegistryChanges::between(&before.devices, &after.devices, |_, _| {});
+        let mut device_shape_changed = false;
+        let devices = RegistryChanges::between(&before.devices, &after.devices, |old, new| {
+            device_shape_changed |= match (&old.kind, &new.kind) {
+                (DeviceKind::Container(old), DeviceKind::Container(new)) => {
+                    old.chains != new.chains
+                }
+                (old, new) => std::mem::discriminant(old) != std::mem::discriminant(new),
+            };
+        });
         let mut chain_shape_changed = false;
         let chains = RegistryChanges::between(&before.chains, &after.chains, |old, new| {
             chain_shape_changed |= old.devices != new.devices || old.part != new.part;
@@ -155,7 +165,13 @@ impl Scope {
                 || tracks_added_or_removed
                 || devices_added_or_removed
                 || members_edited
-                || groups_added_or_removed,
+                || groups_added_or_removed
+                // Moving a device can close a loop through a sidechain.
+                || (!after.routing.sidechains.is_empty()
+                    && (chain_edited
+                        || chain_shape_changed
+                        || chains_added_or_removed
+                        || device_shape_changed)),
         }
     }
 }

@@ -29,6 +29,38 @@ const LABEL_ICON_GAP: f32 = 8.0;
 const SHADOW_ALPHA: f32 = 0.5;
 const SHADOW_OFFSET_Y: f32 = 4.0;
 const SHADOW_BLUR: f32 = 12.0;
+/// How far each level of indent moves a row's label.
+const INDENT: f32 = 16.0;
+
+/// How one row of the menu looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowLook {
+    pub indent: u8,
+    /// Muted, and a press on it does nothing.
+    pub heading: bool,
+}
+
+/// The look of row `index`: a dropdown without looks has only plain rows.
+fn look_of(looks: &[RowLook], index: usize) -> RowLook {
+    looks.get(index).copied().unwrap_or_default()
+}
+
+fn indent_of(looks: &[RowLook], index: usize) -> f32 {
+    f32::from(look_of(looks, index).indent) * INDENT
+}
+
+/// The width of the widest label with its indent.
+fn widest_row(label_widths: impl Iterator<Item = f32>, looks: &[RowLook]) -> f32 {
+    label_widths
+        .enumerate()
+        .map(|(index, width)| width + indent_of(looks, index))
+        .fold(0.0, f32::max)
+}
+
+/// The row a press or the pointer is on, unless it is a heading.
+fn pickable(looks: &[RowLook], row: Option<usize>) -> Option<usize> {
+    row.filter(|&index| !look_of(looks, index).heading)
+}
 
 /// A dropdown over `options`, showing `selected`. `on_select` makes the message for a pick.
 pub fn dropdown<'a, T, Message>(
@@ -49,6 +81,8 @@ where
         font: theme::BODY_FONT,
         width: Length::Shrink,
         enabled: true,
+        looks: Vec::new(),
+        selected_text: None,
     }
 }
 
@@ -82,9 +116,24 @@ pub struct Dropdown<'a, T, Message> {
     font: Font,
     width: Length,
     enabled: bool,
+    /// One per option, or empty when every row is plain.
+    looks: Vec<RowLook>,
+    selected_text: Option<String>,
 }
 
-impl<T, Message> Dropdown<'_, T, Message> {
+impl<'a, T, Message> Dropdown<'a, T, Message> {
+    /// Indents rows and makes headings of some. The chosen row then gets a check mark.
+    pub fn rows(mut self, look: impl Fn(&T) -> RowLook + 'a) -> Self {
+        self.looks = self.options.iter().map(look).collect();
+        self
+    }
+
+    /// What the closed button shows, when that is not the text of the chosen row.
+    pub fn selected_text(mut self, text: impl Into<String>) -> Self {
+        self.selected_text = Some(text.into());
+        self
+    }
+
     /// Shown, muted, while nothing is selected.
     pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
         self.placeholder = Some(placeholder.into());
@@ -151,11 +200,9 @@ impl State {
         }
     }
 
-    fn widest_label(&self) -> f32 {
-        self.option_text
-            .iter()
-            .map(|label| label.min_width())
-            .fold(0.0, f32::max)
+    fn widest_label(&self, looks: &[RowLook]) -> f32 {
+        let widths = self.option_text.iter().map(|label| label.min_width());
+        widest_row(widths, looks)
     }
 
     fn close(&mut self) {
@@ -292,7 +339,7 @@ where
                 ..measure
             });
         }
-        let mut widest = state.widest_label();
+        let mut widest = state.widest_label(&self.looks);
         if let Some(placeholder) = &self.placeholder {
             let _ = state.placeholder_text.update(Text {
                 content: placeholder,
@@ -404,9 +451,13 @@ where
             *viewport,
         );
 
-        let (label, color) = match (&self.selected, &self.placeholder) {
-            (Some(selected), _) if self.enabled => (selected.to_string(), theme::TEXT),
-            (Some(selected), _) => (selected.to_string(), theme::TEXT_MUTED),
+        let chosen = self.selected.as_ref().map(|selected| {
+            let text = self.selected_text.clone();
+            text.unwrap_or_else(|| selected.to_string())
+        });
+        let (label, color) = match (chosen, &self.placeholder) {
+            (Some(chosen), _) if self.enabled => (chosen, theme::TEXT),
+            (Some(chosen), _) => (chosen, theme::TEXT_MUTED),
             (None, Some(placeholder)) => (placeholder.clone(), theme::TEXT_MUTED),
             (None, None) => return,
         };
@@ -442,6 +493,7 @@ where
         let menu = Menu {
             state,
             options: &self.options,
+            looks: &self.looks,
             selected: self.selected_index(),
             on_select: &*self.on_select,
             button,
@@ -472,6 +524,7 @@ where
 struct Menu<'a, T, Message> {
     state: &'a mut State,
     options: &'a [T],
+    looks: &'a [RowLook],
     selected: Option<usize>,
     on_select: &'a dyn Fn(T) -> Message,
     button: Rectangle,
@@ -495,7 +548,13 @@ where
 {
     fn layout(&mut self, _renderer: &Renderer, window: Size) -> layout::Node {
         let geometry = self.geometry();
-        let wanted_width = self.state.widest_label() + 2.0 * ROW_PADDING_X + 2.0 * INSET;
+        let mark_width = if self.looks.is_empty() {
+            0.0
+        } else {
+            LABEL_ICON_GAP + ICON_SIZE
+        };
+        let label_width = self.state.widest_label(self.looks) + mark_width;
+        let wanted_width = label_width + 2.0 * ROW_PADDING_X + 2.0 * INSET;
         let wanted = Size::new(wanted_width.max(self.button.width), geometry.panel_height());
         let panel = place_menu(self.button, wanted, window);
 
@@ -524,6 +583,7 @@ where
         let row_under_cursor = cursor
             .position()
             .and_then(|point| geometry.row_at(panel, self.state.scroll, point));
+        let row_under_cursor = pickable(self.looks, row_under_cursor);
 
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
@@ -571,12 +631,11 @@ where
         cursor: mouse::Cursor,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        let on_row = cursor.position().is_some_and(|point| {
+        let row = cursor.position().and_then(|point| {
             self.geometry()
                 .row_at(layout.bounds(), self.state.scroll, point)
-                .is_some()
         });
-        if on_row {
+        if pickable(self.looks, row).is_some() {
             return mouse::Interaction::Pointer;
         }
         mouse::Interaction::default()
@@ -642,14 +701,34 @@ impl<T: ToString, Message> Menu<'_, T, Message> {
             };
             renderer.fill_quad(highlight, theme::WINDOW);
         }
+        let indent = indent_of(self.looks, index);
         let label = single_line(
             self.options[index].to_string(),
-            Size::new(row.width - 2.0 * ROW_PADDING_X, row.height),
+            Size::new(row.width - 2.0 * ROW_PADDING_X - indent, row.height),
             self.text_size,
             self.font,
         );
-        let at = Point::new(row.x + ROW_PADDING_X, row.center_y());
-        renderer.fill_text(label, at, theme::TEXT, rows_area);
+        let at = Point::new(row.x + ROW_PADDING_X + indent, row.center_y());
+        let color = if look_of(self.looks, index).heading {
+            theme::TEXT_MUTED
+        } else {
+            theme::TEXT
+        };
+        renderer.fill_text(label, at, color, rows_area);
+        if self.selected == Some(index) && !self.looks.is_empty() {
+            let mark = Text {
+                font: theme::ICON_FONT,
+                align_x: text::Alignment::Right,
+                ..single_line(
+                    Icon::Check.glyph().to_string(),
+                    Size::new(ICON_SIZE, row.height),
+                    Pixels(ICON_SIZE),
+                    self.font,
+                )
+            };
+            let at = Point::new(row.x + row.width - ROW_PADDING_X, row.center_y());
+            renderer.fill_text(mark, at, theme::TEXT, rows_area);
+        }
     }
 }
 
@@ -675,6 +754,31 @@ mod tests {
             Point::new(50.0, 100.0),
             Size::new(120.0, geometry.panel_height()),
         )
+    }
+
+    const HEADING: RowLook = RowLook {
+        indent: 0,
+        heading: true,
+    };
+    const INDENTED: RowLook = RowLook {
+        indent: 2,
+        heading: false,
+    };
+
+    #[test]
+    fn a_heading_cannot_be_picked() {
+        let looks = [RowLook::default(), HEADING, INDENTED];
+        assert_eq!(pickable(&looks, Some(0)), Some(0));
+        assert_eq!(pickable(&looks, Some(1)), None);
+        assert_eq!(pickable(&looks, Some(2)), Some(2));
+        assert_eq!(pickable(&[], Some(1)), Some(1), "without looks, every row");
+    }
+
+    #[test]
+    fn the_menu_is_wide_enough_for_an_indented_row() {
+        let looks = [RowLook::default(), INDENTED];
+        assert_eq!(widest_row([60.0, 40.0].into_iter(), &looks), 72.0);
+        assert_eq!(widest_row([60.0, 40.0].into_iter(), &[]), 60.0);
     }
 
     #[test]

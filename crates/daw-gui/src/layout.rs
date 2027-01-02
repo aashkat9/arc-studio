@@ -132,6 +132,11 @@ pub fn max_browser_width(window_width: f32, inspector_open: bool) -> f32 {
     room.clamp(MIN_BROWSER_WIDTH, MAX_BROWSER_WIDTH)
 }
 
+/// The column of a plugin card's sidechain labels.
+pub const SIDECHAIN_LABEL_WIDTH: f32 = 70.0;
+/// The most of the list of what a removal disconnects that shows before it scrolls.
+pub const LOST_LIST_HEIGHT: f32 = 200.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;

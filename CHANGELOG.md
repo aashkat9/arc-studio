@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.3
+
+- Projects from 0.4.2 and earlier open in a new project format, which older versions cannot open. The original is kept beside it, such as `<name> (format 17).arc`.
+- Sidechains: a track, group or chain can trigger a plugin somewhere else, such as a kick that ducks a bass. Pick the source in the **Sidechain** row of the plugin's card, before or after its fader. Some plugins also need their external sidechain switched on in their own window.
+- A muted or soloed-out source still triggers, without being heard.
+- A source's mixer strip has an icon that names what it feeds, and the inspector of a track or group lists the same under **Feeds sidechains**.
+- Arc asks before you delete, ungroup or unwrap something that a sidechain, output or send still uses.
+- `arc sidechain set` and `remove` do the same from the command line. **An `arc` command that removes something still in use now fails unless you add `--force`.**
+- Menus leave out choices that would make the signal flow in a circle through a sidechain, and a move that would is refused with the reason.
+- The first start reads your installed plugins once more, to find the ones with a side input.
+- On Linux, Windows plugins run through vstbridge did not react to a sidechain in testing.
+
 ## 0.4.2
 
 - Projects from 0.4.1 and earlier open in a new project format, which older versions cannot open. The original is kept beside it, such as `<name> (format 16).arc`.

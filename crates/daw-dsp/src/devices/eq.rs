@@ -334,6 +334,7 @@ mod tests {
         processor.process(
             &mut ctx,
             &mut AudioBuffers {
+                side: &[],
                 left: audio,
                 right: &mut right,
             },

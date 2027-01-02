@@ -22,6 +22,7 @@ use crate::dock::DockTab;
 use crate::dock::external_card::clipped;
 use crate::dock::generator_picker::PickerPurpose;
 use crate::layout;
+use crate::removal::Removal;
 use crate::theme::{self, Icon};
 use crate::track_style::{instrument_color, track_color};
 use crate::tracks::mute_solo_button;
@@ -438,10 +439,7 @@ impl App {
                     self.move_row_up(track, place + 1);
                 }
             }
-            InstrumentMessage::Remove(chain) => {
-                self.release_piano_roll();
-                self.apply_edit(EditCommand::ChainRemove { chain });
-            }
+            InstrumentMessage::Remove(chain) => self.request_removal(Removal::Chain(chain)),
             InstrumentMessage::ResizeHover(_)
             | InstrumentMessage::ResizeStart
             | InstrumentMessage::ResizeTo(_)

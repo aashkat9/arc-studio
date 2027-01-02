@@ -10,7 +10,7 @@ A digital audio workstation that doesn't compromise on design, for Linux and Win
 
 *Design preview: where Arc is heading. Some of what you see here isn't built yet.*
 
-> **Status:** early pre-alpha (0.4.2). Expect rough edges, and keep backups of projects you care about.
+> **Status:** early pre-alpha (0.4.3). Expect rough edges, and keep backups of projects you care about.
 
 ## Why I created Arc
 There are already a LOT of DAWs out there at this point, so why add to a growing list? There's a good answer for this: most of them lack something that was a deal breaker for me:
@@ -28,6 +28,7 @@ There are already a LOT of DAWs out there at this point, so why add to a growing
 - Record from the sound card with input monitoring.
 - Mixer with per-track gain, pan, mute, solo, live meters, buses and sends. A track with an instrument rack or parallel effects unfolds into a strip for each chain.
 - Put several instruments on a track in a rack, and run effects in parallel with containers. Both open in the device row as a list of chains, collapse, and take effects dragged between their chains. Show a rack as rows or as mixer strips and parallel effects as a signal split, or start a track with a rack already filled.
+- Sidechains: let a track, group or chain trigger a plugin somewhere else, such as a kick that ducks a bass. Pick the source on the plugin's card, before or after its fader; the mixer and inspector show what each source feeds. Arc asks before you remove something that is still in use.
 - Two kinds of device. Every instrument track has one generator, which you can swap, or put beside others in a rack, and any track or the master takes effects.
 - Generators: Basic Synth, a two-oscillator polyphonic instrument, a Drum Kit with sixteen pads to a bank that plays one sound per note, with velocity layers, start, length, decay and gate (load a kit on its card, or drag kits and single sounds from the library), or an installed instrument plugin, picked from a searchable list. Effects: gain and parametric EQ.
 - A resizable bottom dock with the device chain, the editor and the mixer.
@@ -106,6 +107,8 @@ arc -p MySong.arc sub-track add 1 --name Fills  # an extra row of clips under tr
 arc -p MySong.arc sub-track spread 1      # give each overlapping clip its own row
 arc -p MySong.arc group add 1 2 --name Drums  # prints the group ID, say 9
 arc -p MySong.arc device insert group:9 eq  # one effect over the whole group
+arc -p MySong.arc sidechain set 7 1      # plugin 7's side input listens to track 1 (or group:9, chain:12)
+arc -p MySong.arc sidechain remove 7
 arc -p MySong.arc export-midi 3 riff.mid --track 1  # one .mid track per part, named after track 1's instruments
 arc -p MySong.arc render --out mix.wav  # render the mix
 arc -p MySong.arc play                  # play through the sound card
@@ -124,7 +127,7 @@ arc -p MySong.arc device overlap 5 on    # two notes on one key at once: on, off
 arc -p MySong.arc render --out mix.wav --no-plugins   # render without loading any plugin
 ```
 
-`arc --help` lists every command.
+`arc --help` lists every command. An `arc` command that removes something another track or plugin still uses as a sidechain source, output or send fails without `--force`.
 
 The bundled sounds are read from the `library` folder beside the program, or from `../share/arc/library` next to it. Set `ARC_LIBRARY` to use another folder, laid out as `<kit>/<category>/<sound>.flac` (WAV, OGG and MP3 also work).
 

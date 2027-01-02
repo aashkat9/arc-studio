@@ -80,7 +80,14 @@ fn render(synth: &mut SynthProcessor, events: &[Event], frames: usize, block: us
         }
         let mut events_out = EventBuffer::new(0);
         let mut ctx = test_context(l.len(), &events_in, &mut events_out);
-        synth.process(&mut ctx, &mut AudioBuffers { left: l, right: r });
+        synth.process(
+            &mut ctx,
+            &mut AudioBuffers {
+                side: &[],
+                left: l,
+                right: r,
+            },
+        );
     }
     assert_eq!(left, right, "the synth is mono");
     left
@@ -215,6 +222,7 @@ fn the_synth_adds_to_its_input() {
     synth.process(
         &mut ctx,
         &mut AudioBuffers {
+            side: &[],
             left: &mut left,
             right: &mut right,
         },

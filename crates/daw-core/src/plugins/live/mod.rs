@@ -16,7 +16,7 @@ mod rack;
 
 pub use blame::PluginSuspect;
 pub(crate) use captures::Reading;
-pub(crate) use rack::node_request;
+pub(crate) use rack::{connected_inputs, node_request};
 
 use blame::disabled_file;
 use blame::read_devices;

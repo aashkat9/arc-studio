@@ -65,10 +65,12 @@ mod editor;
 #[cfg(target_os = "linux")]
 mod fd;
 mod gain;
+mod side;
 mod synth;
 
 use editor::{EditorMain, EditorShared};
 use gain::GainProcessor;
+use side::{Side, SideFixed};
 use synth::SynthProcessor;
 
 pub use editor::{EDITOR_SIZE, calls, perform};
@@ -76,6 +78,11 @@ pub use gain::FLOOD_EVENTS;
 
 pub const GAIN_ID: &str = "arc.test.gain-delay";
 pub const SYNTH_ID: &str = "arc.test.sine-synth";
+/// "Side Input": an effect with a side input that the host can switch. It is only in bundles
+/// whose name begins with `side`, `monoside` or `quadside`.
+pub const SIDE_ID: &str = "arc.test.side-input";
+/// "Side Input" without the extension that switches its inputs.
+pub const SIDE_FIXED_ID: &str = "arc.test.side-input-fixed";
 
 const STATE_MAGIC: &[u8; 4] = b"ATST";
 const STATE_BYTES: usize = 17;
@@ -223,6 +230,7 @@ impl Entry for TestEntry {
         Ok(Self {
             factory: PluginFactoryWrapper::new(TestFactory::new(
                 fault,
+                stem.and_then(side_channels),
                 bundle.map(Path::to_path_buf),
             )),
         })
@@ -234,6 +242,13 @@ impl Entry for TestEntry {
 }
 
 clack_export_entry!(TestEntry);
+
+/// The channels of the side input of the bundle's "Side Input" plugins, if it has them.
+fn side_channels(stem: &str) -> Option<u32> {
+    [("side", 2), ("monoside", 1), ("quadside", 4)]
+        .into_iter()
+        .find_map(|(name, channels)| (stem == name).then_some(channels))
+}
 
 #[cfg(unix)]
 fn leave_a_process(bundle: Option<&Path>) -> Result<(), EntryLoadError> {
@@ -248,12 +263,21 @@ fn leave_a_process(bundle: Option<&Path>) -> Result<(), EntryLoadError> {
 struct TestFactory {
     gain: PluginDescriptor,
     synth: PluginDescriptor,
+    sides: [PluginDescriptor; 2],
+    /// The channels of their side input. `None` for a bundle without them.
+    side_channels: Option<u32>,
     fault: Fault,
     bundle: Option<PathBuf>,
 }
 
 impl TestFactory {
-    fn new(fault: Fault, bundle: Option<PathBuf>) -> Self {
+    fn new(fault: Fault, side_channels: Option<u32>, bundle: Option<PathBuf>) -> Self {
+        let side = |id, name| {
+            PluginDescriptor::new(id, name)
+                .with_vendor("Arc")
+                .with_version("1.0.0")
+                .with_features([AUDIO_EFFECT, STEREO])
+        };
         let mut gain = PluginDescriptor::new(GAIN_ID, "Test Gain")
             .with_vendor("Arc")
             .with_version("1.0.0")
@@ -273,6 +297,11 @@ impl TestFactory {
                 .with_vendor("Arc")
                 .with_version("1.0.0")
                 .with_features([INSTRUMENT, STEREO]),
+            sides: [
+                side(SIDE_ID, "Side Input"),
+                side(SIDE_FIXED_ID, "Side Input Fixed"),
+            ],
+            side_channels,
             fault,
             bundle,
         }
@@ -281,13 +310,14 @@ impl TestFactory {
 
 impl PluginFactoryImpl for TestFactory {
     fn plugin_count(&self) -> u32 {
-        2
+        if self.side_channels.is_some() { 4 } else { 2 }
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
         match index {
             0 => Some(&self.gain),
             1 => Some(&self.synth),
+            2 | 3 if self.side_channels.is_some() => self.sides.get(index as usize - 2),
             _ => None,
         }
     }
@@ -325,12 +355,38 @@ impl PluginFactoryImpl for TestFactory {
                         host,
                         shared,
                         instrument: false,
+                        side: None,
                         editor: EditorMain::default(),
                         #[cfg(target_os = "linux")]
                         pipe,
                     })
                 },
             ))
+        } else if let Some(channels) = self.side_channels
+            && let Some(index) = self
+                .sides
+                .iter()
+                .position(|side| side.id() == Some(plugin_id))
+        {
+            let bundle = self.bundle.clone();
+            let shared = move |_host| Ok(Shared::new(fault, bundle));
+            let main = move |host, shared| {
+                Ok(MainThread {
+                    host,
+                    shared,
+                    instrument: false,
+                    side: Some(channels),
+                    editor: EditorMain::default(),
+                    #[cfg(target_os = "linux")]
+                    pipe: None,
+                })
+            };
+            let descriptor = &self.sides[index];
+            Some(if index == 0 {
+                PluginInstance::new::<Side>(host_info, descriptor, shared, main)
+            } else {
+                PluginInstance::new::<SideFixed>(host_info, descriptor, shared, main)
+            })
         } else if Some(plugin_id) == self.synth.id() {
             Some(PluginInstance::new::<Synth>(
                 host_info,
@@ -341,6 +397,7 @@ impl PluginFactoryImpl for TestFactory {
                         host,
                         shared,
                         instrument: true,
+                        side: None,
                         editor: EditorMain::default(),
                         #[cfg(target_os = "linux")]
                         pipe: None,
@@ -363,6 +420,8 @@ pub struct Shared {
     /// What the synth of `overlap.clap` answers, and whether the host has to hear of it.
     overlapping: AtomicBool,
     overlapping_changed: AtomicBool,
+    /// Whether the side input is on. It starts on, as CLAP says.
+    side_on: AtomicBool,
     editor: EditorShared,
 }
 
@@ -377,6 +436,7 @@ impl Shared {
             inverted: AtomicBool::new(false),
             overlapping: AtomicBool::new(fault == Fault::Overlap),
             overlapping_changed: AtomicBool::new(false),
+            side_on: AtomicBool::new(true),
         }
     }
 
@@ -415,6 +475,8 @@ pub struct MainThread<'a> {
     host: HostMainThreadHandle<'a>,
     shared: &'a Shared,
     instrument: bool,
+    /// The channels of the "Side Input" plugin's second input.
+    side: Option<u32>,
     editor: EditorMain,
     #[cfg(target_os = "linux")]
     pipe: Option<fd::Pipe>,
@@ -558,10 +620,26 @@ impl PluginStateImpl for MainThread<'_> {
 /// Both plugins have a stereo output; only the gain has an input.
 impl PluginAudioPortsImpl for MainThread<'_> {
     fn count(&self, is_input: bool) -> u32 {
+        if is_input && self.side.is_some() {
+            return 2;
+        }
         u32::from(!(is_input && self.instrument))
     }
 
     fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        if index == 1
+            && is_input
+            && let Some(channel_count) = self.side
+        {
+            writer.set(&AudioPortInfo {
+                id: ClapId::new(2),
+                name: b"Sidechain",
+                channel_count,
+                flags: AudioPortFlags::empty(),
+                port_type: None,
+                in_place_pair: None,
+            });
+        }
         if index != 0 {
             return;
         }

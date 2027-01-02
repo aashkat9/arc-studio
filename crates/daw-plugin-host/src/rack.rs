@@ -104,10 +104,15 @@ impl PluginRack {
             }
             self.close(device);
         }
+        let mut kept = Vec::new();
         for (device, slot) in &mut self.slots {
             if let Some(request) = wanted.remove(device) {
                 slot.request = request;
+                kept.push(*device);
             }
+        }
+        for device in kept {
+            self.restart_if_inputs_changed(device);
         }
         for (device, request) in wanted {
             self.open(request);
@@ -116,6 +121,22 @@ impl PluginRack {
             }
         }
         self.send_waiting();
+    }
+
+    /// Has a running plugin activated again when other side inputs have a source than it was
+    /// activated with. The instance stays, with its state and its window. This is the user's
+    /// doing, so it does not count against the restarts a plugin may ask for.
+    fn restart_if_inputs_changed(&mut self, device: DeviceId) {
+        let Some(slot) = self.slots.get_mut(&device) else {
+            return;
+        };
+        if matches!(slot.phase, Phase::Active { .. })
+            && slot.switches_inputs
+            && slot.sent_inputs != slot.request.side_inputs
+        {
+            slot.phase = Phase::Restarting;
+            self.changes.push(RackChange::Withdraw { device });
+        }
     }
 
     /// The device now starts from `origin`, which its plugin already has: these are its values.
@@ -244,6 +265,8 @@ impl PluginRack {
             request.device,
             Slot {
                 key,
+                sent_inputs: request.side_inputs.clone(),
+                switches_inputs: false,
                 request,
                 generation: key,
                 phase: Phase::Loading,

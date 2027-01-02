@@ -169,6 +169,7 @@ pub enum Icon {
     FolderInput,
     Info,
     Plug,
+    ArrowRightFromLine,
 }
 
 impl Icon {
@@ -197,6 +198,7 @@ impl Icon {
             Icon::Check => '\u{e06c}',
             Icon::Info => '\u{e0f9}',
             Icon::Plug => '\u{e37f}',
+            Icon::ArrowRightFromLine => '\u{e458}',
             Icon::ChevronLeft => '\u{e06e}',
             Icon::ChevronRight => '\u{e06f}',
             Icon::ChevronDown => '\u{e06d}',

@@ -4,13 +4,14 @@ mod common;
 
 use daw_test_plugins::{TestPlugins, both_formats};
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use common::live::{NOTE, assert_level, centred, setup};
 use common::test_plugin;
 use daw_core::{Session, owner_file_for, render_mixdown_cancellable};
 use daw_model::{
     AudioEvent, DeviceId, DeviceKind, DeviceTarget, EditCommand, EditorState, ExternalDeviceStatus,
-    NoteSupport, ParamId,
+    NoteSupport, ParamId, SidechainSource, TrackId,
 };
 
 fn plugins_load_and_follow_their_parameters(plugins: &'static TestPlugins) {
@@ -212,7 +213,62 @@ fn wrapping_while_playing_keeps_the_plugins(plugins: &'static TestPlugins) {
     assert!(loaded(setup.status()));
 }
 
+fn connecting_during_playback_is_heard(plugins: &'static TestPlugins) {
+    let mut setup = setup(plugins, None);
+    let add = EditCommand::TrackAdd {
+        name: "Receiver".to_owned(),
+        output: Default::default(),
+        kind: Default::default(),
+    };
+    let receiver = TrackId::new(setup.session.apply(add).unwrap().created.unwrap());
+    let insert = EditCommand::DeviceInsert {
+        target: DeviceTarget::Track(receiver),
+        index: None,
+        name: None,
+        device: test_plugin(plugins, plugins.side_input(2).1),
+    };
+    let device = DeviceId::new(setup.session.apply(insert).unwrap().created.unwrap());
+    let delay = EditCommand::SetDeviceParam {
+        device,
+        param: ParamId::Plugin(plugins.latency_param()),
+        value: plugins.latency_value(0),
+    };
+    setup.session.apply(delay).unwrap();
+    // Only what goes through the receiver is heard.
+    let mute = EditCommand::TrackSetMixer {
+        track: setup.track,
+        gain_db: None,
+        pan: None,
+        mute: Some(true),
+        solo: None,
+    };
+    setup.session.apply(mute).unwrap();
+    let (mut engine, _) = setup.start();
+    assert_eq!(setup.peak(&mut engine), 0.0);
+
+    let connect = EditCommand::RoutingSetSidechain {
+        to_device: device,
+        port: 1,
+        from: SidechainSource::Track(setup.track),
+        pre_fader: true,
+    };
+    setup.session.apply(connect).unwrap();
+
+    // The engine has to run for the old node to be given back, so this plays until the
+    // plugin is there again.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let heard = loop {
+        let peak = setup.peak(&mut engine);
+        if peak > 0.0 {
+            break peak;
+        }
+        assert!(Instant::now() < deadline, "the side signal was not heard");
+    };
+    assert_level(heard, centred(NOTE));
+}
+
 both_formats!(
+    connecting_during_playback_is_heard,
     wrapping_while_playing_keeps_the_plugins,
     plugins_load_and_follow_their_parameters,
     plugins_off_loads_nothing,

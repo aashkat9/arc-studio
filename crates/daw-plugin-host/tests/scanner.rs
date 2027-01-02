@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use daw_clap_test_plugin::{GAIN_ID, SYNTH_ID};
-use daw_model::{PluginFormat, PluginInfo, PluginRole, ScanSummary};
+use daw_model::{PluginFormat, PluginInfo, PluginRole, ScanSummary, SideInput};
 use daw_plugin_host::{ScanRequest, load_catalog, run_scan_child, scan};
 use daw_test_plugins::{CLAP, TestPlugins, VST3};
 use daw_vst3_test_plugin as vst3;
@@ -18,6 +18,14 @@ fn main() {
         std::process::exit(code);
     }
     for (name, test) in [
+        (
+            "a_scan_lists_the_side_inputs",
+            a_scan_lists_the_side_inputs as fn(),
+        ),
+        (
+            "a_list_without_side_inputs_still_offers_its_plugins_and_one_scan_completes_it",
+            a_list_without_side_inputs_still_offers_its_plugins_and_one_scan_completes_it as fn(),
+        ),
         (
             "a_bundle_is_scanned_once_until_forced",
             a_bundle_is_scanned_once_until_forced as fn(),
@@ -153,6 +161,61 @@ fn summary(found: usize, cached: usize, blocked: usize) -> ScanSummary {
         cached,
         blocked,
     }
+}
+
+fn a_scan_lists_the_side_inputs() {
+    for plugins in [CLAP, VST3] {
+        let fixture = Fixture::new();
+        // The CLAP "Side Input" is only in a bundle with that name.
+        let (stem, id) = plugins.side_input(2);
+        let stem = match plugins.format {
+            PluginFormat::Clap => stem,
+            PluginFormat::Vst3 => "good",
+        };
+        fixture.install_as(&plugins, stem);
+
+        fixture.scan();
+
+        let side = fixture.plugin(plugins.format, id);
+        assert_eq!(
+            side.side_inputs,
+            Some(vec![SideInput {
+                port: 1,
+                name: "Sidechain".to_owned(),
+                channels: 2,
+            }]),
+            "{}",
+            plugins.format
+        );
+        let gain = fixture.plugin(plugins.format, plugins.gain);
+        assert_eq!(gain.side_inputs, Some(Vec::new()), "{}", plugins.format);
+    }
+}
+
+fn a_list_without_side_inputs_still_offers_its_plugins_and_one_scan_completes_it() {
+    let fixture = Fixture::new();
+    fixture.install("good");
+    let found = fixture.scan().found;
+    let before = fixture.ids();
+
+    let written = std::fs::read(fixture.catalog_file()).unwrap();
+    let mut list: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    for bundle in list["bundles"].as_array_mut().unwrap() {
+        for plugin in bundle["plugins"]["Ok"].as_array_mut().unwrap() {
+            assert!(
+                plugin
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("side_inputs")
+                    .is_some()
+            );
+        }
+    }
+    std::fs::write(fixture.catalog_file(), serde_json::to_vec(&list).unwrap()).unwrap();
+
+    assert_eq!(fixture.ids(), before);
+    assert_eq!(fixture.scan(), summary(found, 0, 0), "read again");
+    assert_eq!(fixture.scan(), summary(found, 1, 0));
 }
 
 fn a_bundle_is_scanned_once_until_forced() {

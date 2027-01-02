@@ -449,6 +449,7 @@ mod tests {
         processor.process(
             &mut test_context(frames, &input, &mut output),
             &mut AudioBuffers {
+                side: &[],
                 left: &mut left,
                 right: &mut right,
             },

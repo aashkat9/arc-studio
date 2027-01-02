@@ -1,18 +1,20 @@
 //! Builds small projects in memory, with audio that never touches the disk.
 #![allow(dead_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use daw_audio::{AssetCache, RamSource};
 use daw_dsp::{AudioBuffers, AudioProcessor, Event, PlayedNoteId, ProcessConfig, ProcessContext};
 use daw_model::{
     Asset, AssetId, AudioClip, Chain, ChainId, Clip, ClipId, Container, DeviceCategory, DeviceId,
-    DeviceInstance, DeviceKind, DeviceTarget, DrumKit, Group, GroupId, LayoutItem, MidiClip,
-    MidiController, MidiNote, MidiPart, MixerChannel, NoteId, NoteSupport, OutputTarget, Pad,
-    PadLayer, PartNumber, Placement, PlacementId, ProjectState, SendEdge, StockDevice, SubTrack,
-    SubTrackId, Tick, TickRange, Track, TrackId, TrackKind,
+    DeviceInstance, DeviceKind, DeviceTarget, DrumKit, ExternalDevice, Group, GroupId, LayoutItem,
+    MidiClip, MidiController, MidiNote, MidiPart, MixerChannel, NoteId, NoteSupport, OutputTarget,
+    Pad, PadLayer, PartNumber, Placement, PlacementId, PluginFormat, ProjectState, SendEdge,
+    SidechainEdge, SidechainSource, StockDevice, SubTrack, SubTrackId, Tick, TickRange, Track,
+    TrackId, TrackKind,
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -118,6 +120,41 @@ impl TestProject {
             to_bus,
             gain_db: 0.0,
             pre_fader,
+        });
+    }
+
+    /// Adds a third-party effect that no machine has. It plays when it is given a ready node.
+    pub fn add_plugin(&mut self, target: DeviceTarget) -> DeviceId {
+        let external = ExternalDevice {
+            format: PluginFormat::Clap,
+            plugin_id: "test.absent".to_owned(),
+            plugin_name: "Absent".to_owned(),
+            vendor: String::new(),
+            plugin_version: "1.0".to_owned(),
+            category: DeviceCategory::Effect,
+            bundle_hint: None,
+            state: Default::default(),
+            params: Default::default(),
+            pinned_params: Vec::new(),
+            overlapping_notes: None,
+        };
+        let id = self.register_device(DeviceKind::External(external));
+        self.devices_of(target).push(id);
+        id
+    }
+
+    pub fn add_sidechain(
+        &mut self,
+        from: SidechainSource,
+        pre_fader: bool,
+        to_device: DeviceId,
+        port: u32,
+    ) {
+        self.state.routing.sidechains.push(SidechainEdge {
+            from,
+            pre_fader,
+            to_device,
+            port,
         });
     }
 
@@ -587,6 +624,50 @@ impl Drop for AudioThread {
         self.requests = closed;
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+/// Puts the main input on the left and the first side input on the right, both late by its
+/// latency, and counts how often it runs.
+pub struct SideProbe {
+    left: VecDeque<f32>,
+    right: VecDeque<f32>,
+    latency: u32,
+    pub runs: Arc<AtomicUsize>,
+}
+
+impl SideProbe {
+    pub fn new(latency: u32) -> Self {
+        // Room for the one frame pushed before one is taken, so it never allocates.
+        let silence = || {
+            let mut line = VecDeque::with_capacity(latency as usize + 1);
+            line.resize(latency as usize, 0.0);
+            line
+        };
+        Self {
+            left: silence(),
+            right: silence(),
+            latency,
+            runs: Arc::default(),
+        }
+    }
+}
+
+impl AudioProcessor for SideProbe {
+    fn prepare(&mut self, _config: ProcessConfig) {}
+    fn reset(&mut self) {}
+    fn latency_samples(&self) -> u32 {
+        self.latency
+    }
+    fn process(&mut self, _ctx: &mut ProcessContext, buffers: &mut AudioBuffers) {
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        for (frame, left) in buffers.left.iter_mut().enumerate() {
+            let side = buffers.side.first().map_or(0.0, |side| side.left[frame]);
+            self.left.push_back(*left);
+            self.right.push_back(side);
+            *left = self.left.pop_front().unwrap();
+            buffers.right[frame] = self.right.pop_front().unwrap();
         }
     }
 }
